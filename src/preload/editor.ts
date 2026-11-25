@@ -1,9 +1,13 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
+export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
+
 export interface ProjectSettings {
   activePanelRatio: number
+  editorSplitRatio?: number
   collapsedWidthPx: number
   fileTreeWidth: number
+  editorSaveMode?: EditorSaveMode
 }
 
 // Matches TreeNode in env.d.ts
@@ -42,6 +46,8 @@ export interface EditorConfig {
   wordWrap: string
   lineNumbers: string
   tabSize: number
+  swapPanelsOnFocus: boolean
+  saveMode: EditorSaveMode
 }
 
 interface ToolbarButton {
@@ -83,6 +89,9 @@ export interface EditorAPI {
   getProjectPath: () => Promise<string | null>
   getProjectSettings: () => Promise<ProjectSettings>
   saveFileTreeWidth: (width: number) => Promise<void>
+  savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
+  saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
+  onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
   saveLogPanelHeight: (height: number) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   getConfig: () => Promise<{
@@ -288,6 +297,13 @@ const editorApi: EditorAPI = {
   getProjectPath: () => ipcRenderer.invoke('editor:get-project-path'),
   getProjectSettings: () => ipcRenderer.invoke('editor:get-project-settings'),
   saveFileTreeWidth: (width: number) => ipcRenderer.invoke('editor:save-file-tree-width', width),
+  savePanelSplit: (payload) => ipcRenderer.invoke('editor:save-panel-split', payload),
+  saveProjectSaveMode: (mode) => ipcRenderer.invoke('editor:save-project-save-mode', mode),
+  onEditorConfigChanged: (cb: (config: EditorConfig) => void) => {
+    const handler = (_: unknown, config: EditorConfig): void => cb(config)
+    ipcRenderer.on('editor:config-changed', handler)
+    return () => ipcRenderer.removeListener('editor:config-changed', handler)
+  },
   saveLogPanelHeight: (height: number) => ipcRenderer.invoke('editor:save-log-panel-height', height),
   getReasoningConfig: () => ipcRenderer.invoke('settings:get-reasoning'),
   getConfig: () => ipcRenderer.invoke('config:get'),

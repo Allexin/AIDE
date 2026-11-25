@@ -242,6 +242,9 @@ function SaveDialog({
           Keep editing
         </button>
       </div>
+      <p style={{ margin: '12px 0 0', fontSize: 11, color: '#858585', lineHeight: 1.4 }}>
+        You can switch save behavior (Auto / Ask / Read-only) in the file header or in Settings.
+      </p>
     </Modal>
   )
 }
@@ -307,19 +310,31 @@ const headerBtnStyle: React.CSSProperties = {
   flexShrink: 0
 }
 
+type PendingSaveAction =
+  | { type: 'switch'; nextFile: string; nextRelativePath: string | null }
+  | { type: 'close' }
+  | { type: 'set-readonly' }
+  | null
+
 export default function EditorPanel({ style }: EditorPanelProps): React.ReactElement {
   const {
     openFile,
     openRelativePath,
     editorConfig,
+    projectSaveMode,
     openDiffOnLoad,
     triggerDiffNow,
     setOpenDiffOnLoad,
     setTriggerDiffNow,
+    setProjectSaveMode,
     closeEditor,
     openFileInEditor
   } = useEditorStore()
   const { focusEditor } = usePanelStore()
+
+  const effectiveSaveMode: EditorSaveMode = projectSaveMode ?? editorConfig?.saveMode ?? 'ask'
+  const effectiveSaveModeRef = useRef<EditorSaveMode>(effectiveSaveMode)
+  effectiveSaveModeRef.current = effectiveSaveMode
 
   // ── Monaco refs ─────────────────────────────────────────────────────────────
   const editorRef = useRef<MonacoNS.editor.IStandaloneCodeEditor | null>(null)
@@ -328,6 +343,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
   // ── File state refs ─────────────────────────────────────────────────────────
   // loadedFileRef tracks what file is actually rendered in Monaco (may lag openFile briefly)
   const loadedFileRef = useRef<string | null>(null)
+  const loadedRelativePathRef = useRef<string | null>(null)
   const diskContentRef = useRef<string>('')
   const diskMtimeRef = useRef<number>(0)
   // Used when loadFile runs before Monaco mounts
@@ -336,12 +352,20 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
 
   // ── Dirty flag ──────────────────────────────────────────────────────────────
   const dirtyRef = useRef(false)
+  const [isDirty, setIsDirty] = useState(false)
+  const setDirty = useCallback((val: boolean) => {
+    dirtyRef.current = val
+    setIsDirty(val)
+  }, [])
 
   // ── Conflict / save-dialog refs ─────────────────────────────────────────────
   // conflictSuppressedRef: true while any modal dialog is open (save or conflict)
   const conflictSuppressedRef = useRef<boolean>(false)
   // saveDialogOpenRef: true specifically when the save dialog (not conflict) is showing
   const saveDialogOpenRef = useRef<boolean>(false)
+  const pendingSaveActionRef = useRef<PendingSaveAction>(null)
+  // True while user interacts with the save-mode select in the header (suppresses blur prompt)
+  const headerControlFocusedRef = useRef<boolean>(false)
   const conflictDiskContentRef = useRef<string>('')
   const conflictDiskMtimeRef = useRef<number>(0)
 
@@ -372,9 +396,10 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         return
       }
       loadedFileRef.current = filePath
+      loadedRelativePathRef.current = useEditorStore.getState().openRelativePath
       diskContentRef.current = content
       diskMtimeRef.current = mtime
-      dirtyRef.current = false
+      setDirty(false)
       const lang = getLanguage(filePath)
       setLanguage(lang)
       useEditorStore.getState().setCurrentLanguage(lang)
@@ -386,7 +411,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
           editorRef.current.setValue(content)
           // setValue fires onDidChangeModelContent synchronously → dirtyRef becomes true.
           // Reset it here since this change came from disk, not the user.
-          dirtyRef.current = false
+          setDirty(false)
           editorRef.current.setScrollPosition({ scrollTop: 0 })
         } else {
           editorLog(`setValue skipped — content identical`)
@@ -400,7 +425,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         editorLog(`Monaco not mounted, stored as pending`)
       }
     },
-    []
+    [setDirty]
   )
 
   // ── Diff loading ────────────────────────────────────────────────────────────
@@ -470,6 +495,48 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     [editorConfig, applyFileToEditor, loadDiff, setOpenDiffOnLoad]
   )
 
+  // ── Save & save-mode helpers ───────────────────────────────────────────────
+
+  const saveFile = useCallback((filePath: string, content: string): void => {
+    const result = window.editorApi.writeFile(filePath, content)
+    if ('error' in result) return
+    if (loadedFileRef.current === filePath) {
+      diskContentRef.current = content
+      diskMtimeRef.current = result.mtime
+      setDirty(false)
+    }
+  }, [setDirty])
+
+  const openSaveDialog = useCallback((action: PendingSaveAction): void => {
+    if (conflictSuppressedRef.current) return
+    pendingSaveActionRef.current = action
+    conflictSuppressedRef.current = true
+    saveDialogOpenRef.current = true
+    playBeep()
+    setShowSaveDialog(true)
+  }, [])
+
+  const applyProjectSaveMode = useCallback((mode: EditorSaveMode): void => {
+    setProjectSaveMode(mode)
+    void window.editorApi.saveProjectSaveMode(mode)
+  }, [setProjectSaveMode])
+
+  const handleManualSave = useCallback((): void => {
+    const filePath = loadedFileRef.current
+    if (!filePath || !editorRef.current || !dirtyRef.current) return
+    saveFile(filePath, editorRef.current.getValue())
+  }, [saveFile])
+
+  const handleManualSaveRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    handleManualSaveRef.current = handleManualSave
+  }, [handleManualSave])
+
+  // Sync readOnly option into mounted Monaco instance whenever effectiveSaveMode changes
+  useEffect(() => {
+    editorRef.current?.updateOptions({ readOnly: effectiveSaveMode === 'readonly' })
+  }, [effectiveSaveMode])
+
   // ── React to openFile changes ───────────────────────────────────────────────
 
   useEffect(() => {
@@ -477,6 +544,8 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     if (!openFile) {
       // Editor is being closed
       loadedFileRef.current = null
+      loadedRelativePathRef.current = null
+      setDirty(false)
       setDiffMode(false)
       setNoDiffState(null)
       setLargeFileSizeMb(null)
@@ -486,17 +555,26 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       return
     }
 
-    // Auto-save previous file before loading the new one
+    // Already displaying this file (e.g. after reverting a cancelled switch)
+    if (openFile === loadedFileRef.current) {
+      return
+    }
+
+    // Handle unsaved changes on the previous file before loading the new one
     const prevFile = loadedFileRef.current
     if (prevFile && prevFile !== openFile && editorRef.current && dirtyRef.current) {
-      editorLog(`auto-saving previous file: ${prevFile}`)
-      const content = editorRef.current.getValue()
-      const writeResult = window.editorApi.writeFile(prevFile, content)
-      if (!('error' in writeResult)) {
-        diskContentRef.current = content
-        diskMtimeRef.current = writeResult.mtime
+      if (effectiveSaveModeRef.current === 'ask') {
+        openSaveDialog({
+          type: 'switch',
+          nextFile: openFile,
+          nextRelativePath: useEditorStore.getState().openRelativePath
+        })
+        return
       }
-      dirtyRef.current = false
+      if (effectiveSaveModeRef.current === 'auto') {
+        editorLog(`auto-saving previous file: ${prevFile}`)
+        saveFile(prevFile, editorRef.current.getValue())
+      }
     }
 
     setLargeFileSizeMb(null)
@@ -516,30 +594,22 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     }
   }, [triggerDiffNow, setTriggerDiffNow, loadDiff])
 
-  // ── Auto-save ───────────────────────────────────────────────────────────────
-
-  const saveFile = useCallback((filePath: string, content: string): void => {
-    const result = window.editorApi.writeFile(filePath, content)
-    if ('error' in result) return
-    if (loadedFileRef.current === filePath) {
-      diskContentRef.current = content
-      diskMtimeRef.current = result.mtime
-      dirtyRef.current = false
-    }
-  }, [])
-
   // Blur handler stored in ref so the onMount registration always calls the latest version
   const handleBlurRef = useRef<() => void>(() => {})
   useEffect(() => {
     handleBlurRef.current = () => {
-      if (conflictSuppressedRef.current) return  // any dialog already open
+      if (conflictSuppressedRef.current) return // any dialog already open
+      if (headerControlFocusedRef.current) return // user clicked the header save-mode select
       if (!dirtyRef.current) return
       const filePath = loadedFileRef.current
       if (!filePath || !editorRef.current) return
-      conflictSuppressedRef.current = true
-      saveDialogOpenRef.current = true
-      playBeep()
-      setShowSaveDialog(true)
+      if (effectiveSaveModeRef.current === 'auto') {
+        saveFile(filePath, editorRef.current.getValue())
+        return
+      }
+      if (effectiveSaveModeRef.current === 'ask') {
+        openSaveDialog(null)
+      }
     }
   })
 
@@ -564,6 +634,14 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         if (saveDialogOpenRef.current) {
           // FS change arrived while save dialog is open → transition to conflict dialog
           editorLog(`onFsChanged: save dialog open, transitioning to conflict dialog`)
+          const pending = pendingSaveActionRef.current
+          pendingSaveActionRef.current = null
+          if (pending?.type === 'switch' && loadedFileRef.current) {
+            useEditorStore.setState({
+              openFile: loadedFileRef.current,
+              openRelativePath: loadedRelativePathRef.current
+            })
+          }
           conflictDiskContentRef.current = result.content
           conflictDiskMtimeRef.current = result.mtime
           saveDialogOpenRef.current = false
@@ -637,23 +715,74 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     if (filePath && editorRef.current) {
       saveFile(filePath, editorRef.current.getValue())
     }
+    const action = pendingSaveActionRef.current
+    pendingSaveActionRef.current = null
     closeSaveDialog()
+
+    if (action?.type === 'switch') {
+      setLargeFileSizeMb(null)
+      pendingLargeFileRef.current = null
+      setNoDiffState(null)
+      loadFile(action.nextFile)
+    } else if (action?.type === 'close') {
+      closeEditor()
+    } else if (action?.type === 'set-readonly') {
+      applyProjectSaveMode('readonly')
+    }
   }
 
   const handleSaveDialogDiscard = (): void => {
     const filePath = loadedFileRef.current
-    if (filePath) {
-      const result = window.editorApi.readFile(filePath)
-      if (!('error' in result)) {
-        applyFileToEditor(filePath, result.content, result.mtime)
+    const action = pendingSaveActionRef.current
+    pendingSaveActionRef.current = null
+    closeSaveDialog()
+
+    if (action?.type === 'switch') {
+      setDirty(false)
+      setLargeFileSizeMb(null)
+      pendingLargeFileRef.current = null
+      setNoDiffState(null)
+      loadFile(action.nextFile)
+    } else if (action?.type === 'close') {
+      setDirty(false)
+      closeEditor()
+    } else {
+      if (filePath) {
+        const result = window.editorApi.readFile(filePath)
+        if (!('error' in result)) {
+          applyFileToEditor(filePath, result.content, result.mtime)
+        }
+      }
+      if (action?.type === 'set-readonly') {
+        applyProjectSaveMode('readonly')
       }
     }
-    closeSaveDialog()
   }
 
   const handleSaveDialogKeepEditing = (): void => {
+    const action = pendingSaveActionRef.current
+    pendingSaveActionRef.current = null
     closeSaveDialog()
-    // dirtyRef stays true; user will be prompted again on next blur if still dirty
+    if (action?.type === 'switch' && loadedFileRef.current) {
+      useEditorStore.setState({
+        openFile: loadedFileRef.current,
+        openRelativePath: loadedRelativePathRef.current
+      })
+    }
+    // dirtyRef stays true; user will be prompted again on next blur/switch/close if still dirty
+  }
+
+  // ── Save mode selector ──────────────────────────────────────────────────────
+
+  const handleSaveModeChange = (nextMode: EditorSaveMode): void => {
+    if (nextMode === 'readonly' && dirtyRef.current) {
+      openSaveDialog({ type: 'set-readonly' })
+      return
+    }
+    if (nextMode === 'auto' && dirtyRef.current && loadedFileRef.current && editorRef.current) {
+      saveFile(loadedFileRef.current, editorRef.current.getValue())
+    }
+    applyProjectSaveMode(nextMode)
   }
 
   // ── Diff toggle ─────────────────────────────────────────────────────────────
@@ -670,9 +799,14 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
   // ── Close ───────────────────────────────────────────────────────────────────
 
   const handleClose = (): void => {
-    // Auto-save before closing
     if (loadedFileRef.current && editorRef.current && dirtyRef.current) {
-      saveFile(loadedFileRef.current, editorRef.current.getValue())
+      if (effectiveSaveMode === 'ask') {
+        openSaveDialog({ type: 'close' })
+        return
+      }
+      if (effectiveSaveMode === 'auto') {
+        saveFile(loadedFileRef.current, editorRef.current.getValue())
+      }
     }
     closeEditor()
   }
@@ -730,10 +864,13 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       pendingLangRef.current = null
     }
 
-    editor.onDidChangeModelContent(() => { dirtyRef.current = true })
+    editor.onDidChangeModelContent(() => { setDirty(true) })
     // Reset dirty after mount — setValue above (pendingContent path) may have set it prematurely.
-    dirtyRef.current = false
+    setDirty(false)
     editor.onDidBlurEditorText(() => handleBlurRef.current())
+    editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
+      handleManualSaveRef.current()
+    })
 
     // Track cursor position for status bar
     editor.onDidChangeCursorPosition((e) => {
@@ -791,6 +928,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     wordWrap: (editorConfig?.wordWrap ?? 'off') as 'off' | 'on',
     lineNumbers: (editorConfig?.lineNumbers ?? 'on') as 'on' | 'off',
     tabSize: editorConfig?.tabSize ?? 2,
+    readOnly: effectiveSaveMode === 'readonly',
     scrollBeyondLastLine: false,
     automaticLayout: true,
     contextmenu: true
@@ -798,13 +936,15 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
 
   // ── Render ──────────────────────────────────────────────────────────────────
 
+  const saveModeTooltip =
+    'Save mode for this project (Auto / Ask / Read-only). Global default for all projects can be changed in Settings → General → Editor.'
+
   return (
     <div
       style={{
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
-        borderRight: '1px solid #3d3d3d',
         ...style
       }}
       onMouseDown={focusEditor}
@@ -833,12 +973,71 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
             whiteSpace: 'nowrap'
           }}
         >
-          {openRelativePath ?? '— no file open —'}
+          {openRelativePath ? `${openRelativePath}${isDirty ? ' *' : ''}` : '— no file open —'}
         </span>
+
+        <button
+          title={isDirty ? 'Save file (Ctrl+S)' : 'No unsaved changes'}
+          disabled={!isDirty}
+          style={{
+            ...headerBtnStyle,
+            background: isDirty ? '#0e639c' : 'none',
+            borderColor: isDirty ? '#0e639c' : '#3d3d3d',
+            color: isDirty ? '#ffffff' : '#777777',
+            cursor: isDirty ? 'pointer' : 'default'
+          }}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+          }}
+          onClick={(e) => {
+            e.stopPropagation()
+            handleManualSave()
+          }}
+        >
+          Save
+        </button>
+
+        <select
+          aria-label="Project save mode"
+          title={saveModeTooltip}
+          value={effectiveSaveMode}
+          onMouseDown={(e) => {
+            headerControlFocusedRef.current = true
+            e.stopPropagation()
+          }}
+          onBlur={() => {
+            headerControlFocusedRef.current = false
+          }}
+          onChange={(e) => {
+            headerControlFocusedRef.current = false
+            handleSaveModeChange(e.target.value as EditorSaveMode)
+          }}
+          style={{
+            background: '#252526',
+            border: '1px solid #3d3d3d',
+            color: '#cccccc',
+            fontSize: 12,
+            padding: '2px 5px',
+            borderRadius: 3,
+            lineHeight: 1.4,
+            cursor: 'pointer',
+            flexShrink: 0,
+            outline: 'none'
+          }}
+        >
+          <option value="ask">Ask</option>
+          <option value="auto">Auto</option>
+          <option value="readonly">Read-only</option>
+        </select>
 
         <button
           title={diffMode ? 'Back to editor' : 'View diff (HEAD vs disk)'}
           style={headerBtnStyle}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+          }}
           onClick={(e) => {
             e.stopPropagation()
             handleToggleDiff()
@@ -851,6 +1050,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
           title="Close file"
           style={{ ...headerBtnStyle, fontSize: 15, border: 'none' }}
           onMouseDown={(e) => {
+            e.preventDefault()
             e.stopPropagation()
           }}
           onClick={(e) => {

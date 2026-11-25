@@ -2,11 +2,16 @@ import { join } from 'path'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { ensureProjectUserDirectory, getProjectUserPath } from './projectUserData'
 import type { FeatureLayer } from '../../shared/features'
+import type { EditorSaveMode } from './appConfig'
 
 export interface ProjectSettings {
   activePanelRatio: number
+  /** Fixed editor share (0..1) used when global swapPanelsOnFocus is off. */
+  editorSplitRatio?: number
   collapsedWidthPx: number
   fileTreeWidth: number
+  /** Per-project save mode override; absent inherits global EditorConfig.saveMode. */
+  editorSaveMode?: EditorSaveMode
   /** The personal layer of the feature switches (src/shared/features.ts); absent when it sets none. */
   features?: FeatureLayer
   /** Where the file viewer window was last placed (docs/file-viewer-spec.md). */

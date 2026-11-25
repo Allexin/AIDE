@@ -4,6 +4,13 @@ import type { FeatureLayer } from '../shared/features'
 
 export type { SettingsField }
 
+export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
+
+export interface EditorSettingsConfig {
+  swapPanelsOnFocus: boolean
+  saveMode: EditorSaveMode
+}
+
 export interface ReasoningConfig {
   showPanel: boolean
 }
@@ -63,6 +70,8 @@ export interface WorkInstruction {
 }
 
 export interface SettingsAPI {
+  getEditorConfig: () => Promise<EditorSettingsConfig>
+  saveEditorConfig: (config: EditorSettingsConfig) => Promise<void>
   getReasoningConfig: () => Promise<ReasoningConfig>
   saveReasoningConfig: (config: ReasoningConfig) => Promise<void>
   getPrivacyConfig: () => Promise<PrivacyConfig>
@@ -88,6 +97,8 @@ export interface SettingsAPI {
 }
 
 const settingsApi: SettingsAPI = {
+  getEditorConfig: () => ipcRenderer.invoke('settings:get-editor'),
+  saveEditorConfig: (config) => ipcRenderer.invoke('settings:save-editor', config),
   getReasoningConfig: () => ipcRenderer.invoke('settings:get-reasoning'),
   saveReasoningConfig: (config) => ipcRenderer.invoke('settings:save-reasoning', config),
   getPrivacyConfig: () => ipcRenderer.invoke('settings:get-privacy'),

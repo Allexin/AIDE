@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { usePanelStore } from '../store/usePanelStore'
 import { logManager } from '../store/useLogStore'
 import { useEditorStore } from '../store/useEditorStore'
@@ -24,12 +24,22 @@ export default function EditorApp(): React.ReactElement {
 
   const {
     activePanelRatio,
+    editorSplitRatio,
+    swapPanelsOnFocus,
     collapsedWidthPx,
     editorVisible,
     terminalCollapsed,
     focusedPanel,
-    initFromConfig
+    initFromConfig,
+    setSwapPanelsOnFocus,
+    setActivePanelRatio,
+    setEditorSplitRatio
   } = usePanelStore()
+
+  const centerAreaRef = useRef<HTMLDivElement>(null)
+  const splitDraggingRef = useRef(false)
+  const disabledSwapOnDragRef = useRef(false)
+  const [splitDragging, setSplitDragging] = useState(false)
 
   // Load config from main process, initialize panel store and file tree store
   useEffect(() => {
@@ -43,11 +53,14 @@ export default function EditorApp(): React.ReactElement {
       setShowReasoningPanel(reasoningConfig.showPanel)
       initFromConfig({
         activePanelRatio: projectSettings.activePanelRatio,
+        editorSplitRatio: projectSettings.editorSplitRatio,
+        swapPanelsOnFocus: appConfig.editor.swapPanelsOnFocus,
         collapsedWidthPx: projectSettings.collapsedWidthPx,
         fileTreeWidthPx: projectSettings.fileTreeWidth,
         logPanelExpandedHeightPx: appConfig.ui.logPanelExpandedHeightPx
       })
       useEditorStore.getState().setEditorConfig(appConfig.editor)
+      useEditorStore.getState().setProjectSaveMode(projectSettings.editorSaveMode ?? null)
       if (projectPath) {
         await useFileTreeStore.getState().init(projectPath)
       }
@@ -55,6 +68,69 @@ export default function EditorApp(): React.ReactElement {
     }
     init()
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Live updates when global editor settings change (from Settings or another window)
+  useEffect(() => {
+    return window.editorApi.onEditorConfigChanged((cfg) => {
+      useEditorStore.getState().setEditorConfig(cfg)
+      usePanelStore.getState().setSwapPanelsOnFocus(cfg.swapPanelsOnFocus)
+    })
+  }, [])
+
+  const onSplitPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    e.stopPropagation()
+    splitDraggingRef.current = true
+    disabledSwapOnDragRef.current = false
+    setSplitDragging(true)
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }, [])
+
+  const onSplitPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!splitDraggingRef.current) return
+      const container = centerAreaRef.current
+      if (!container) return
+      const rect = container.getBoundingClientRect()
+      if (rect.width <= 0) return
+
+      const rawRatio = (e.clientX - rect.left) / rect.width
+      const editorShare = Math.min(0.85, Math.max(0.15, rawRatio))
+      const state = usePanelStore.getState()
+
+      if (state.swapPanelsOnFocus) {
+        const activeShare = state.focusedPanel === 'editor' ? editorShare : 1 - editorShare
+        if (activeShare <= 0.5) {
+          // Giving the inactive panel >= 50% turns off focus-based resizing
+          setSwapPanelsOnFocus(false)
+          setEditorSplitRatio(editorShare)
+          disabledSwapOnDragRef.current = true
+        } else {
+          setActivePanelRatio(activeShare)
+          setEditorSplitRatio(editorShare)
+        }
+      } else {
+        setEditorSplitRatio(editorShare)
+      }
+    },
+    [setSwapPanelsOnFocus, setActivePanelRatio, setEditorSplitRatio]
+  )
+
+  const onSplitPointerUp = useCallback(() => {
+    if (!splitDraggingRef.current) return
+    splitDraggingRef.current = false
+    setSplitDragging(false)
+    const state = usePanelStore.getState()
+    const payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean } = {
+      activePanelRatio: state.activePanelRatio,
+      editorSplitRatio: state.editorSplitRatio
+    }
+    if (disabledSwapOnDragRef.current) {
+      payload.swapPanelsOnFocus = false
+      disabledSwapOnDragRef.current = false
+    }
+    void window.editorApi.savePanelSplit(payload)
+  }, [])
 
   // Pipeline run state for the pipeline tab and the terminal banner
   // The feature switches first: the stores below load nothing for a feature that is off.
@@ -82,15 +158,20 @@ export default function EditorApp(): React.ReactElement {
 
   // ── Panel sizing ─────────────────────────────────────────────────────────────
   //
-  // Center area is a flex row: [left slot] [terminal]
+  // Center area is a flex row: [left slot] [splitter?] [terminal]
   // The terminal is always on the right. The left slot holds the editor (or an
   // empty spacer that keeps the terminal pinned to the right when collapsed).
   //
-  // focusedPanel === 'editor'  → editor gets activePanelRatio,   terminal gets 1-ratio
-  // focusedPanel === 'terminal' → terminal gets activePanelRatio, editor gets 1-ratio
+  // When swapPanelsOnFocus is true:
+  //   focusedPanel === 'editor'   → editor gets activePanelRatio,   terminal gets 1-ratio
+  //   focusedPanel === 'terminal' → terminal gets activePanelRatio, editor gets 1-ratio
+  // When swapPanelsOnFocus is false:
+  //   editor always gets editorSplitRatio, terminal gets 1 - editorSplitRatio.
 
-  const editorRatio = focusedPanel === 'editor' ? activePanelRatio : 1 - activePanelRatio
-  const terminalRatio = focusedPanel === 'terminal' ? activePanelRatio : 1 - activePanelRatio
+  const editorRatio = swapPanelsOnFocus
+    ? (focusedPanel === 'editor' ? activePanelRatio : 1 - activePanelRatio)
+    : editorSplitRatio
+  const terminalRatio = 1 - editorRatio
 
   // Left slot style (editor panel or empty spacer)
   const leftStyle: React.CSSProperties = terminalCollapsed
@@ -123,14 +204,37 @@ export default function EditorApp(): React.ReactElement {
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <FileTreeColumn />
 
-        {/* Center area: editor (left) + terminal (right); the pipeline view is a terminal-panel tab */}
-        <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
+        {/* Center area: editor (left) + splitter + terminal (right); the pipeline view is a terminal-panel tab */}
+        <div ref={centerAreaRef} style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
           {editorVisible ? (
             // Editor panel with computed flex width
             <EditorPanel style={leftStyle} />
           ) : (
             // Empty spacer keeps terminal strip pinned to the right when collapsed
             terminalCollapsed && <div style={{ flex: 1 }} />
+          )}
+
+          {editorVisible && !terminalCollapsed && (
+            <div
+              onPointerDown={onSplitPointerDown}
+              onPointerMove={onSplitPointerMove}
+              onPointerUp={onSplitPointerUp}
+              onPointerCancel={onSplitPointerUp}
+              title="Drag to resize editor and terminal"
+              style={{
+                width: 4,
+                cursor: 'col-resize',
+                flexShrink: 0,
+                background: splitDragging ? '#007acc' : 'transparent',
+                borderRight: '1px solid #3d3d3d'
+              }}
+              onMouseEnter={(e) => {
+                if (!splitDraggingRef.current) (e.currentTarget as HTMLElement).style.background = '#007acc'
+              }}
+              onMouseLeave={(e) => {
+                if (!splitDraggingRef.current) (e.currentTarget as HTMLElement).style.background = 'transparent'
+              }}
+            />
           )}
 
           <TerminalPanel style={terminalStyle} />

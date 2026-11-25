@@ -3,6 +3,11 @@ import type { SettingsField } from '../../../shared/settingsTypes'
 import { maskEmails } from '../../../shared/emailMask'
 import { FEATURE_LABEL, FEATURE_NAMES, describeFeatureValue, resolveFeature, withFeatureChoice, type FeatureName, type FeatureSettings } from '../../../shared/features'
 
+interface EditorSettingsConfig {
+  swapPanelsOnFocus: boolean
+  saveMode: 'auto' | 'ask' | 'readonly'
+}
+
 interface ReasoningConfig {
   showPanel: boolean
 }
@@ -265,6 +270,7 @@ function ToolSettingsSection({ entry, onChange }: {
 
 export default function SettingsApp(): React.ReactElement {
   const [activeTab, setActiveTab] = useState<TabId>('general')
+  const [editorSettings, setEditorSettings] = useState<EditorSettingsConfig>({ swapPanelsOnFocus: true, saveMode: 'ask' })
   const [reasoning, setReasoning] = useState<ReasoningConfig>({ showPanel: false })
   const [privacy, setPrivacy] = useState<PrivacyConfig>({ maskEmails: false, viewerPagesStayInProject: false, viewerPagesNetwork: true })
   const [updates, setUpdates] = useState<UpdatesConfig>({ notifyFrequency: 'daily' })
@@ -282,6 +288,7 @@ export default function SettingsApp(): React.ReactElement {
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
+    window.settingsApi.getEditorConfig().then(setEditorSettings)
     window.settingsApi.getReasoningConfig().then(setReasoning)
     window.settingsApi.getPrivacyConfig().then(setPrivacy)
     window.settingsApi.getWorkInstruction().then(setWorkInstruction)
@@ -311,6 +318,7 @@ export default function SettingsApp(): React.ReactElement {
 
   const handleSave = async (): Promise<void> => {
     const saves: Promise<void>[] = [
+      window.settingsApi.saveEditorConfig(editorSettings),
       window.settingsApi.saveReasoningConfig(reasoning),
       window.settingsApi.savePrivacyConfig(privacy),
       window.settingsApi.saveWorkInstruction(workInstruction.override),
@@ -391,6 +399,41 @@ export default function SettingsApp(): React.ReactElement {
                 ))}
               </fieldset>
             )}
+
+            <fieldset style={fieldsetStyle}>
+              <legend style={legendStyle}>Editor</legend>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginBottom: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={editorSettings.swapPanelsOnFocus}
+                  onChange={(e) => setEditorSettings({ ...editorSettings, swapPanelsOnFocus: e.target.checked })}
+                />
+                Resize panels on focus change
+              </label>
+              <p style={{ margin: '0 0 12px', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+                When on, clicking the editor or terminal expands it to the active share (saved per project) and keeps the
+                terminal width fixed while unfocused. Dragging the divider so the inactive panel exceeds 50% turns this off
+                automatically; when off, the terminal always fits its visible area.
+              </p>
+              <div style={{ marginBottom: 4 }}>
+                <label style={{ display: 'block', marginBottom: 4, color: '#999', fontSize: 12 }}>
+                  Default save mode
+                </label>
+                <select
+                  value={editorSettings.saveMode}
+                  title="Global default save mode for projects without a per-project override. You can also override this per project in the file editor header next to the Diff button."
+                  onChange={(e) => setEditorSettings({ ...editorSettings, saveMode: e.target.value as EditorSettingsConfig['saveMode'] })}
+                  style={{ ...inputStyle }}
+                >
+                  <option value="ask">Ask before saving</option>
+                  <option value="auto">Auto-save</option>
+                  <option value="readonly">Read-only</option>
+                </select>
+                <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+                  Default for all projects. Can be overridden per project in the file editor header next to the Diff button.
+                </p>
+              </div>
+            </fieldset>
 
             <fieldset style={fieldsetStyle}>
               <legend style={legendStyle}>Privacy</legend>

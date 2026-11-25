@@ -5,6 +5,8 @@ interface EditorState {
   openFile: string | null // absolute OS path
   openRelativePath: string | null // forward-slash relative path (for display)
   editorConfig: EditorConfig | null // Monaco editor options from app config
+  /** Per-project save mode override; null inherits editorConfig.saveMode. */
+  projectSaveMode: EditorSaveMode | null
   openDiffOnLoad: boolean // if true, switch to diff mode after next file load
   triggerDiffNow: boolean // if true, trigger diff on the already-open file
   cursorPosition: { line: number; column: number } | null // for status bar
@@ -13,6 +15,7 @@ interface EditorState {
   openFileInEditor: (absolutePath: string, relativePath: string) => void
   closeEditor: () => void
   setEditorConfig: (config: EditorConfig) => void
+  setProjectSaveMode: (mode: EditorSaveMode | null) => void
   setOpenDiffOnLoad: (val: boolean) => void
   setTriggerDiffNow: (val: boolean) => void
   viewDiff: (absolutePath: string, relativePath: string) => void
@@ -24,6 +27,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   openFile: null,
   openRelativePath: null,
   editorConfig: null,
+  projectSaveMode: null,
   openDiffOnLoad: false,
   triggerDiffNow: false,
   cursorPosition: null,
@@ -47,6 +51,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   setEditorConfig: (config: EditorConfig) => set({ editorConfig: config }),
+
+  setProjectSaveMode: (mode: EditorSaveMode | null) => set({ projectSaveMode: mode }),
 
   setOpenDiffOnLoad: (val: boolean) => set({ openDiffOnLoad: val }),
 

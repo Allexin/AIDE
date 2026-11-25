@@ -15,10 +15,14 @@ interface PickerAPI {
   removeRecentProject: (path: string) => Promise<void>
 }
 
+type EditorSaveMode = 'auto' | 'ask' | 'readonly'
+
 interface ProjectSettings {
   activePanelRatio: number
+  editorSplitRatio?: number
   collapsedWidthPx: number
   fileTreeWidth: number
+  editorSaveMode?: EditorSaveMode
 }
 
 // A node in the file tree — file or directory.
@@ -68,6 +72,8 @@ interface EditorConfig {
   wordWrap: string
   lineNumbers: string
   tabSize: number
+  swapPanelsOnFocus: boolean
+  saveMode: EditorSaveMode
 }
 
 interface ToolbarChannel {
@@ -176,6 +182,9 @@ interface EditorAPI {
   getProjectPath: () => Promise<string | null>
   getProjectSettings: () => Promise<ProjectSettings>
   saveFileTreeWidth: (width: number) => Promise<void>
+  savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
+  saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
+  onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
   saveLogPanelHeight: (height: number) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   getConfig: () => Promise<{
@@ -523,6 +532,8 @@ interface SessionsConfig {
 }
 
 interface SettingsAPI {
+  getEditorConfig: () => Promise<{ swapPanelsOnFocus: boolean; saveMode: EditorSaveMode }>
+  saveEditorConfig: (config: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode }) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   saveReasoningConfig: (config: { showPanel: boolean }) => Promise<void>
   getPrivacyConfig: () => Promise<{ maskEmails: boolean; viewerPagesStayInProject: boolean; viewerPagesNetwork: boolean }>

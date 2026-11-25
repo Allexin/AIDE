@@ -3,6 +3,8 @@ import { join } from 'path'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
 import type { FeatureLayer } from '../../shared/features'
 
+export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
+
 export interface EditorConfig {
   maxFileSizeMb: number
   fontFamily: string
@@ -11,6 +13,10 @@ export interface EditorConfig {
   wordWrap: 'off' | 'on' | 'wordWrapColumn' | 'bounded'
   lineNumbers: 'on' | 'off' | 'relative' | 'interval'
   tabSize: number
+  /** Swap editor/terminal widths when focus moves between them. */
+  swapPanelsOnFocus: boolean
+  /** Default save mode when the project does not override it. */
+  saveMode: EditorSaveMode
 }
 
 export interface UiConfig {
@@ -104,7 +110,9 @@ const DEFAULTS: AppConfig = {
     minimap: false,
     wordWrap: 'off',
     lineNumbers: 'on',
-    tabSize: 2
+    tabSize: 2,
+    swapPanelsOnFocus: true,
+    saveMode: 'ask'
   },
   ui: {
     fileTreeWidthPx: 220,

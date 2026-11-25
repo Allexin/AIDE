@@ -127,14 +127,17 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
   // Ref so OSC handler can read current isActive without stale closure
   const isActiveRef = useRef(isActive)
   const onAttentionRef = useRef(onAttention)
-  // Ref so fit calls can check whether the terminal panel currently has focus
+  // Refs so fit calls can check whether the terminal should fit its visible area
   const focusedPanel = usePanelStore((s) => s.focusedPanel)
+  const swapPanelsOnFocus = usePanelStore((s) => s.swapPanelsOnFocus)
   const focusedPanelRef = useRef(focusedPanel)
+  const swapPanelsOnFocusRef = useRef(swapPanelsOnFocus)
 
   useEffect(() => { isLockedRef.current = isLocked }, [isLocked])
   useEffect(() => { isActiveRef.current = isActive }, [isActive])
   useEffect(() => { onAttentionRef.current = onAttention }, [onAttention])
   useEffect(() => { focusedPanelRef.current = focusedPanel }, [focusedPanel])
+  useEffect(() => { swapPanelsOnFocusRef.current = swapPanelsOnFocus }, [swapPanelsOnFocus])
 
   useEffect(() => {
     const container = containerRef.current
@@ -233,8 +236,8 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
 
 
 
-    // Initial fit if active and terminal panel has focus
-    if (isActive && focusedPanelRef.current === 'terminal') {
+    // Initial fit if active and terminal fits its visible container
+    if (isActive && (!swapPanelsOnFocusRef.current || focusedPanelRef.current === 'terminal')) {
       requestAnimationFrame(() => {
         try {
           fitAddon.fit()
@@ -253,9 +256,9 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
     }
   }, [tabId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Fit when becoming the active tab — only if the terminal panel itself has focus
+  // Fit when becoming the active tab — when focus-swap is off, or when terminal has focus
   useEffect(() => {
-    if (isActive && focusedPanelRef.current === 'terminal' && fitAddonRef.current && terminalRef.current) {
+    if (isActive && (!swapPanelsOnFocusRef.current || focusedPanelRef.current === 'terminal') && fitAddonRef.current && terminalRef.current) {
       // Next frame: the now-visible container has been laid out.
       const frame = requestAnimationFrame(() => {
         try {
@@ -307,7 +310,7 @@ interface TerminalPanelProps {
 }
 
 export default function TerminalPanel({ style }: TerminalPanelProps): React.ReactElement {
-  const { terminalCollapsed, collapsedWidthPx, toggleTerminalCollapse, focusTerminal, focusedPanel } =
+  const { terminalCollapsed, collapsedWidthPx, toggleTerminalCollapse, focusTerminal, focusedPanel, swapPanelsOnFocus } =
     usePanelStore()
 
   const { tabs, activeTabId, initialized, remoteLockedTabs, initWithTab, initWithTabs, addTab, setActiveTab, closeTab, updateSlug, updateSessionId, markExited, setAttention, setRemoteLocked } =
@@ -348,17 +351,19 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
   const fitFunctions = useRef<Map<string, FitFn>>(new Map())
   const containerRef = useRef<HTMLDivElement>(null)
 
-  // Track whether fit() calls are allowed (only when terminal panel has focus).
+  // Track whether fit() calls are allowed: always when focus-swap is disabled,
+  // or when the terminal panel has focus while focus-swap is enabled.
   // useLayoutEffect runs synchronously after DOM updates, so the ref is current
   // before any ResizeObserver callbacks fire for that same DOM change.
-  const shouldFitRef = useRef(focusedPanel === 'terminal')
+  const shouldFitRef = useRef(!swapPanelsOnFocus || focusedPanel === 'terminal')
   useLayoutEffect(() => {
-    shouldFitRef.current = focusedPanel === 'terminal'
-    // When terminal regains focus, re-fit immediately so it fills the expanded slot
-    if (focusedPanel === 'terminal' && activeTabId) {
+    const allowFit = !swapPanelsOnFocus || focusedPanel === 'terminal'
+    shouldFitRef.current = allowFit
+    // Re-fit immediately when terminal regains focus or focus-swap is turned off
+    if (allowFit && activeTabId) {
       fitFunctions.current.get(activeTabId)?.fit()
     }
-  }, [focusedPanel, activeTabId])
+  }, [focusedPanel, swapPanelsOnFocus, activeTabId])
 
   const handleMount = useCallback((tabId: string, fitFn: FitFn) => {
     fitFunctions.current.set(tabId, fitFn)

@@ -6,7 +6,7 @@ import { join } from 'path'
 import { spawn } from 'child_process'
 import { removeRecentProject, getAppState, loadOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
 import { getAppConfig, getToolConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
-import type { PrivacyConfig, ReasoningConfig, SessionsConfig, UpdatesConfig } from '../config/appConfig'
+import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, UpdatesConfig } from '../config/appConfig'
 import { AIDE_WORK_INSTRUCTION } from '../pipeline/mcp/tools'
 import { getUpdateStatus, skipVersion, dismissNotification, getInstallTarget, RELEASES_URL } from '../updater/updater'
 import { applyInstall, cancelInstall, getInstallState, initSelfUpdate, startInstall, type InstallAnswer } from '../updater/selfUpdate'
@@ -159,15 +159,72 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Editor: get project panel settings (activePanelRatio, collapsedWidthPx) ─
   ipcMain.handle('editor:get-project-settings', (event) => {
     const senderWin = BrowserWindow.fromWebContents(event.sender)
-    if (!senderWin) return { activePanelRatio: 0.75, collapsedWidthPx: 20 }
+    if (!senderWin) return { activePanelRatio: 0.75, collapsedWidthPx: 20, fileTreeWidth: 250 }
 
     for (const [projectPath, win] of openProjects) {
       if (win === senderWin) {
         const s = readProjectSettings(projectPath)
-        return { activePanelRatio: s.activePanelRatio, collapsedWidthPx: s.collapsedWidthPx, fileTreeWidth: s.fileTreeWidth }
+        return {
+          activePanelRatio: s.activePanelRatio,
+          editorSplitRatio: s.editorSplitRatio,
+          collapsedWidthPx: s.collapsedWidthPx,
+          fileTreeWidth: s.fileTreeWidth,
+          editorSaveMode: s.editorSaveMode
+        }
       }
     }
     return { activePanelRatio: 0.75, collapsedWidthPx: 20, fileTreeWidth: 250 }
+  })
+
+  // ── Editor: save panel split ratio (per-project) and optional global swap flag
+  ipcMain.handle(
+    'editor:save-panel-split',
+    (
+      event,
+      payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }
+    ) => {
+      const senderWin = BrowserWindow.fromWebContents(event.sender)
+      if (senderWin) {
+        for (const [projectPath, win] of openProjects) {
+          if (win === senderWin) {
+            const s = readProjectSettings(projectPath)
+            if (typeof payload.activePanelRatio === 'number') {
+              s.activePanelRatio = payload.activePanelRatio
+            }
+            if (typeof payload.editorSplitRatio === 'number') {
+              s.editorSplitRatio = payload.editorSplitRatio
+            }
+            writeProjectSettings(projectPath, s)
+            break
+          }
+        }
+      }
+      if (typeof payload.swapPanelsOnFocus === 'boolean') {
+        const cfg = getAppConfig()
+        if (cfg.editor.swapPanelsOnFocus !== payload.swapPanelsOnFocus) {
+          updateAppConfig({ editor: { ...cfg.editor, swapPanelsOnFocus: payload.swapPanelsOnFocus } })
+          const nextEditor = getAppConfig().editor
+          for (const [, win] of openProjects) {
+            if (!win.isDestroyed()) win.webContents.send('editor:config-changed', nextEditor)
+          }
+        }
+      }
+    }
+  )
+
+  // ── Editor: save per-project save mode ───────────────────────────────────────
+  ipcMain.handle('editor:save-project-save-mode', (event, mode: EditorSaveMode) => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    if (!senderWin) return
+
+    for (const [projectPath, win] of openProjects) {
+      if (win === senderWin) {
+        const s = readProjectSettings(projectPath)
+        s.editorSaveMode = mode
+        writeProjectSettings(projectPath, s)
+        return
+      }
+    }
   })
 
   // ── Editor: save file tree width to project settings ──────────────────────────
@@ -1320,6 +1377,28 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     await offerRestartAfterAccountChange(toolId, BrowserWindow.fromWebContents(event.sender))
     return true
   })
+
+  // ── Settings: get/save editor config ─────────────────────────────────────────
+  ipcMain.handle('settings:get-editor', () => {
+    const ed = getAppConfig().editor
+    return { swapPanelsOnFocus: ed.swapPanelsOnFocus, saveMode: ed.saveMode }
+  })
+
+  ipcMain.handle(
+    'settings:save-editor',
+    (_event, next: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode }) => {
+      const cfg = getAppConfig()
+      const updated = {
+        ...cfg.editor,
+        swapPanelsOnFocus: Boolean(next.swapPanelsOnFocus),
+        saveMode: next.saveMode
+      }
+      updateAppConfig({ editor: updated })
+      for (const [, win] of openProjects) {
+        if (!win.isDestroyed()) win.webContents.send('editor:config-changed', updated)
+      }
+    }
+  )
 
   // ── Settings: get/save reasoning config ──────────────────────────────────────
   ipcMain.handle('settings:get-reasoning', () => getAppConfig().reasoning)
