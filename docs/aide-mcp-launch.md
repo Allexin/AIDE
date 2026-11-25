@@ -144,3 +144,33 @@ Claude Code used the `--mcp-config` server over a same-named entry in the
 project's `.mcp.json` (an unapproved one, so this may only show that unapproved
 project servers do not load); a same-named user-scope entry was not tested. If
 one wins over `--mcp-config`, AIDE's server needs another name.
+
+## Technical debt: Codex deferred MCP & domain split
+
+Codex CLI (`0.171.0+`) always defers MCP tools behind `tool_search`
+(`tool_search_always_defer_mcp_tools` was removed and fixed to `true`; setting
+`features.deferred_tool_world_state=false` removes the `Deferred tool
+namespaces` listing from the prompt altogether instead of making tools eager).
+In the `Deferred tool namespaces` section, Codex truncates each MCP server's
+`instructions` string to ~250 characters.
+
+- **Current mitigation**: `serverInstructions()` in
+  `src/main/pipeline/mcp/tools.ts` opens with a compact summary line (≤240
+  chars) listing every enabled domain (`task_*`, `plan_*`, `pipeline_*`,
+  `view_show`, `agent_*`), followed by the full detailed instructions for
+  clients that read them in full.
+- **Planned refactor (debt)**: Split AIDE's MCP server into separate
+  domain-scoped servers/namespaces (e.g. `aide-tasks`, `aide-plans`,
+  `aide-pipelines`, `aide-editor`) so that:
+  1. Each domain gets its own ~250-char instruction budget in Codex's deferred
+     namespace list and acts as a clear namespace-level trigger for
+     `tool_search`.
+  2. Loading one domain via `tool_search` pulls only that domain's tools instead
+     of the entire 40+ tool catalog.
+  3. **Transport prerequisite**: Spawning 4 stdio `electron.exe`
+     (`ELECTRON_RUN_AS_NODE=1`) shim processes per CLI tab would multiply
+     per-tab startup cost and process count. The split should either sit on top
+     of a local HTTP / Streamable-HTTP MCP endpoint hosted directly by AIDE
+     (zero extra processes per namespace) or be enabled selectively for Codex,
+     while preserving backwards compatibility for existing tool names, guides,
+     and permission rules (`mcp(aide/*)` in Antigravity) in other CLIs.

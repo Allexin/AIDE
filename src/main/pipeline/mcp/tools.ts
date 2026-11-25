@@ -101,8 +101,18 @@ export function workInstructionFor(text: string, features: FeatureSet): string {
  */
 export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTION, tracker: string = '', features: FeatureSet = ALL_FEATURES_ON): string {
   // A feature turned off in Settings leaves its sentences out (docs/task-tracker-implementation.md §10).
+  // Start with a compact index (<= 240 chars) so clients that truncate server instructions in
+  // deferred tool listings (e.g. Codex CLI at ~250 chars) still expose every enabled domain;
+  // full per-domain details follow for clients that read the entire instructions string.
+  const summaryParts = [
+    ...(features.tracker ? ['task tracker (task_snapshot, task_*)'] : []),
+    ...(features.plans ? ['plans (plan_*)'] : []),
+    ...(features.pipelines ? ['pipelines (pipeline_*)'] : []),
+    'file viewer (view_show)',
+    ...(features.agents ? ['agent tabs (agent_list, agent_send)'] : [])
+  ]
   const intro = [
-    "AIDE's MCP server: tools of the AIDE editor that has this project open.",
+    `AIDE editor tools for this project: ${summaryParts.join(', ')}.`,
     ...(features.pipelines ? ['Pipeline orchestration (pipeline_* tools): AIDE runs pipeline machines — multi-step agent work with checks, review loops and commits — deterministically, and you orchestrate them.'] : []),
     ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; plan_guide says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),

@@ -59,6 +59,13 @@ describe('feature switches in the MCP server', () => {
     expect(instructions).toContain('pipeline_hello')
     expect(instructions).toContain('plan_guide')
     expect(instructions).toContain('agent_list')
+
+    // Compact leading index must fit within Codex CLI's ~250-char deferred namespace preview
+    // while keeping every enabled domain visible before truncation.
+    const preview = instructions.slice(0, 240)
+    for (const token of ['task_snapshot', 'task_*', 'plan_*', 'pipeline_*', 'view_show', 'agent_list']) {
+      expect(preview).toContain(token)
+    }
   })
 
   it('pipelines off: no pipeline_* tools and no pipeline text; plan_run says why it is unavailable, other plan tools work', async () => {
