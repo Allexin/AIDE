@@ -258,24 +258,24 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     return null
   })
 
-  // ── Editor: save gallery mode / width to project settings ─────────────────────
+  // ── Editor: save gallery mode (global) / width (per-project) ──────────────────
   ipcMain.handle(
     'editor:save-gallery-settings',
     (event, payload: { galleryMode?: GalleryMode; galleryWidth?: number }) => {
-      const senderWin = BrowserWindow.fromWebContents(event.sender)
-      if (!senderWin) return
-
-      for (const [projectPath, win] of openProjects) {
-        if (win === senderWin) {
-          const s = readProjectSettings(projectPath)
-          if (payload.galleryMode === 'hidden' || payload.galleryMode === 'shown' || payload.galleryMode === 'auto') {
-            s.galleryMode = payload.galleryMode
-          }
-          if (typeof payload.galleryWidth === 'number' && Number.isFinite(payload.galleryWidth)) {
+      if (payload.galleryMode === 'hidden' || payload.galleryMode === 'shown' || payload.galleryMode === 'auto') {
+        const cfg = getAppConfig()
+        updateAppConfig({ ui: { ...cfg.ui, galleryMode: payload.galleryMode } })
+      }
+      if (typeof payload.galleryWidth === 'number' && Number.isFinite(payload.galleryWidth)) {
+        const senderWin = BrowserWindow.fromWebContents(event.sender)
+        if (!senderWin) return
+        for (const [projectPath, win] of openProjects) {
+          if (win === senderWin) {
+            const s = readProjectSettings(projectPath)
             s.galleryWidth = payload.galleryWidth
+            writeProjectSettings(projectPath, s)
+            return
           }
-          writeProjectSettings(projectPath, s)
-          return
         }
       }
     }

@@ -200,7 +200,7 @@ interface EditorAPI {
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   getConfig: () => Promise<{
     editor: EditorConfig
-    ui: { fileTreeWidthPx: number; logPanelExpandedHeightPx: number }
+    ui: { fileTreeWidthPx: number; logPanelExpandedHeightPx: number; galleryMode: GalleryMode }
     toolbar: { sounds: { complete: Array<{ freq: number; dur: number; delay: number }>; error: Array<{ freq: number; dur: number; delay: number }>; completeAndWait: Array<{ freq: number; dur: number; delay: number }> } }
   }>
 

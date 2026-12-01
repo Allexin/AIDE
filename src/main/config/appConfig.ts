@@ -2,6 +2,7 @@ import { app } from 'electron'
 import { join } from 'path'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
 import type { FeatureLayer } from '../../shared/features'
+import type { GalleryMode } from '../../shared/mediaTypes'
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 
@@ -22,6 +23,7 @@ export interface EditorConfig {
 export interface UiConfig {
   fileTreeWidthPx: number
   logPanelExpandedHeightPx: number
+  galleryMode: GalleryMode
 }
 
 export interface SessionsConfig {
@@ -116,7 +118,8 @@ const DEFAULTS: AppConfig = {
   },
   ui: {
     fileTreeWidthPx: 220,
-    logPanelExpandedHeightPx: 200
+    logPanelExpandedHeightPx: 200,
+    galleryMode: 'auto'
   },
   sessions: {
     maxSessionsInPicker: 20,

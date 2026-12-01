@@ -64,7 +64,7 @@ export default function EditorApp(): React.ReactElement {
         swapPanelsOnFocus: appConfig.editor.swapPanelsOnFocus,
         collapsedWidthPx: projectSettings.collapsedWidthPx,
         fileTreeWidthPx: projectSettings.fileTreeWidth,
-        galleryMode: projectSettings.galleryMode,
+        galleryMode: appConfig.ui.galleryMode,
         galleryWidthPx: projectSettings.galleryWidth,
         logPanelExpandedHeightPx: appConfig.ui.logPanelExpandedHeightPx
       })
