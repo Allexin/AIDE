@@ -1,19 +1,27 @@
 # Building & running AIDE on Linux
 
-The Linux port (Stages 1–3) supports both **running from source** via
-`npm run dev` and building a **packaged AppImage / deb** via `npm run pack:linux`.
+The Linux port (Stages 1–3 plus Phase 1 of [`docs/linux-port-spec.md`](docs/linux-port-spec.md))
+supports both **running from source** via `npm run dev` and building a **packaged AppImage / deb**
+via `npm run pack:linux`.
 
-Tested target: x64, glibc-based distros (Ubuntu 22.04+ / Debian 12+ / Fedora).
+Target: x64, glibc-based distros (Ubuntu 22.04+ / Debian 12+ / Linux Mint 21–22 / Fedora / Gentoo).
 Wayland and X11 both work.
+
+> **Current status (Phase 1 complete — VM checkpoint):** Core Linux support and cross-PC
+> **Remote Peers** pairing/messaging are implemented. Phase 2 items (`curl`-independent CLI hooks,
+> XDG "Open With..." associated apps, AppImage self-update, and Linux release script automation)
+> are tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
 
 ## System prerequisites
 
 AIDE ships two native modules — `node-pty` and `better-sqlite3` — that must be
-compiled against Electron's ABI. You need a working C/C++ toolchain and Python:
+compiled against Electron's ABI. You need a working C/C++ toolchain, Python, `git`,
+and `curl` (currently required for CLI session/title hooks until Phase 2 adds a
+Node-based fallback):
 
 ### Debian / Ubuntu
 ```bash
-sudo apt install build-essential python3 git
+sudo apt install build-essential python3 git curl
 ```
 
 ### Linux Mint
@@ -25,7 +33,7 @@ caveats:
 - **Mint 22.x** (based on Ubuntu 24.04): several runtime libraries were renamed
   with a `t64` suffix in the 64-bit `time_t` transition. Use the `t64` names:
   ```bash
-  sudo apt install build-essential python3 git
+  sudo apt install build-essential python3 git curl
   sudo apt install libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libgtk-3-0t64 \
        libgbm1 libasound2t64 libx11-xcb1
   ```
@@ -36,17 +44,17 @@ correct one when it can't find the requested package.
 
 ### Fedora
 ```bash
-sudo dnf install @development-tools python3 git
+sudo dnf install @development-tools python3 git curl
 ```
 
 ### Gentoo
 ```bash
 sudo emerge --ask sys-devel/gcc sys-devel/make dev-lang/python dev-vcs/git \
-     net-libs/nodejs
+     net-misc/curl net-libs/nodejs
 ```
 
-Ensure that `python3`, `node`, and `npm` are on `PATH` before continuing. On a
-minimal profile, install Electron's runtime libraries as well:
+Ensure that `python3`, `node`, `npm`, and `curl` are on `PATH` before continuing.
+On a minimal profile, install Electron's runtime libraries as well:
 ```bash
 sudo emerge --ask dev-libs/nss media-libs/alsa-lib media-libs/mesa \
      x11-libs/gtk+:3 x11-libs/libX11 x11-libs/libXcomposite \
@@ -66,8 +74,9 @@ sudo apt install libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libgtk-3-0t64 \
 ```
 
 A login shell is required for the integrated terminal. AIDE spawns
-`$SHELL -l` (falling back to `/bin/bash -l`), so make sure `$SHELL` points at a
-real interactive shell.
+`$SHELL -l` (falling back to `/bin/bash -l`), and for non-POSIX login shells
+(such as `fish` or `nu`) runs startup commands via `/bin/sh -c` before
+`exec`ing your login `$SHELL`. Make sure `$SHELL` points at a real interactive shell.
 
 ## Build steps
 
@@ -88,10 +97,11 @@ npm run build          # electron-vite production build
 npm run pack:linux     # electron-builder --linux --publish=never
 ```
 
-Artifacts land in `release/` as `AIDE-<version>-x64.AppImage` and
-`AIDE-<version>-x64.deb` (see `electron-builder.yml` → `linux`). The native
-modules are unpacked from the asar (`asarUnpack`) so their `.node` binaries load
-at runtime.
+Artifacts land in `release/` as `AIDE-<version>-x86_64.AppImage` and
+`AIDE-<version>-amd64.deb` (`electron-builder` expands `${arch}` in
+`electron-builder.yml` → `linux` to `x86_64` for AppImage and `amd64` for deb).
+The native modules are unpacked from the asar (`asarUnpack`) so their `.node`
+binaries load at runtime.
 
 ### Running the AppImage on Mint / Ubuntu 24.04
 
@@ -103,10 +113,10 @@ sudo apt install libfuse2      # Mint 21 / Ubuntu 22.04
 ```
 or run without FUSE by self-extracting:
 ```bash
-chmod +x AIDE-<version>-x64.AppImage
-./AIDE-<version>-x64.AppImage --appimage-extract-and-run
+chmod +x release/AIDE-<version>-x86_64.AppImage
+./release/AIDE-<version>-x86_64.AppImage --appimage-extract-and-run
 ```
-The `.deb` (`sudo apt install ./AIDE-<version>-x64.deb`) has no FUSE
+The `.deb` (`sudo apt install ./release/AIDE-<version>-amd64.deb`) has no FUSE
 dependency and is the simpler route on Mint.
 
 **Icon:** packaging uses `app_icon.png`. electron-builder expects at least a
@@ -123,6 +133,7 @@ matrix. To validate a change on both targets before release, run on each OS:
 npm ci
 npm run rebuild
 npm run typecheck
+npm test
 npm run build
 npm run pack        # Windows
 npm run pack:linux  # Linux
@@ -133,22 +144,96 @@ If a gitverse.ru CI pipeline is set up later, mirror these steps in a
 
 ## CLI tools
 
-Session binding and install detection are cross-platform in Stage 1, but AIDE
-only *detects* a tool if its binary is on `PATH`. Confirm with e.g.:
+Install detection and session binding are cross-platform across the supported AI CLI
+tools (Claude Code, Codex, Cursor Agent, OpenCode, Qwen Code, Devin, and Antigravity).
+On Linux, AIDE searches `PATH` and `~/.local/bin` for executable files. Confirm a
+tool is discoverable with e.g.:
 ```bash
 command -v claude
 ```
-For Claude Code, both install detection and automatic tab↔session binding work
-on Linux. The other CLI tools (Codex, Cursor Agent, OpenCode, Qwen) are
-install-detected and can be launched, but their automatic session binding lands
-in Stage 2.
+- **Session binding:** the PTY manager binds sessions through two paths (it does not
+  call `/proc` process-tree owner-resolution helpers):
+  1. **Sole waiting tab:** when a tool's session watcher discovers a new session and
+     exactly one unbound tab for that tool is waiting, AIDE assigns the session to
+     that tab directly.
+  2. **Supported CLI hooks (deterministic binding):** Claude Code, Antigravity, and
+     Devin report authoritative `tabId` + session/transcript metadata to AIDE's local
+     hook server, binding deterministically even when multiple tabs are open.
+  - **Limitation for hookless tools:** for tools without CLI hooks (Codex, Cursor
+    Agent, OpenCode, Qwen Code), if multiple unbound tabs of the same tool are
+    waiting simultaneously, assignment is ambiguous and deferred — wait for one new
+    tab to bind before starting another unbound tab for the same tool.
+- **`curl` requirement (Phase 1):** Claude Code, Antigravity, and Devin hooks invoke
+  `curl` to post session/title/quota events back to AIDE. Keep `curl` installed until
+  Phase 2 adds a zero-dependency Node hook fallback (`docs/linux-port-spec.md`).
 
 ## Platform behavior notes
-- Toolbar "Open in file manager" uses `xdg-open .` on Linux (`open .` on macOS,
-  `explorer.exe .` on Windows).
-- Unreal/Unity integration is Windows-only: their preset groups are hidden and
-  project auto-detection is skipped off Windows (registry-based engine discovery
-  has no Linux equivalent).
-- The updater is notify-only — it parses the releases page for newer versions and
-  points you there; the release page hosts both the Windows `.7z` and the Linux
-  AppImage/deb. There is no in-app auto-download on any platform.
+- **File watcher:** on Linux, AIDE uses a filtered per-directory watcher that skips
+  dot-prefixed directories (`.git`, `.aide`, etc.) and heavy build/dependency
+  directories (`node_modules`, `dist`, `build`, `target`, etc.) with a per-project
+  watch budget to reduce `inotify` usage. If the watch cap or OS `ENOSPC` / `EMFILE`
+  limit is still reached, AIDE logs the limit event and keeps existing watches
+  running instead of failing silently.
+- **Toolbar processes:** commands spawn in their own POSIX process group and are
+  terminated as a group (`SIGTERM` with `SIGKILL` escalation), so stopping a toolbar
+  command cleans up child processes as well. "Open project in file manager" uses
+  `xdg-open .` on Linux (`open .` on macOS, `explorer.exe .` on Windows).
+- **"Open With..." context menu:** associated-app discovery is not yet implemented on
+  Linux (scheduled for Phase 2 via XDG `.desktop` / `mimeapps.list`). "Open in File
+  Manager" and "Show in Folder" work via the system file manager.
+- **Remote Peers (Cross-PC Agents):** Remote Access is disabled by default and
+  starts when AIDE launches. Enable **Allow remote connect** under
+  **Settings → Remote Access**, save Settings, and restart all AIDE instances on
+  each machine where you changed the setting. Then open **Remote Connect** from the
+  destination machine's top menu bar to view its reusable 6-digit PIN, and enter
+  that PIN in the source machine's **Settings → Remote Access → Remote Peers
+  (Cross-PC Agents) → Add Peer** form (port `3847`). Pairing issues a per-peer
+  bearer token; once paired, `agent_list` (`scope: "all"`) and `agent_send` reach
+  remote interactive agent tabs via `@<peerName>:<projectKey>:<tabId>`.
+- **Updater:** packaged Windows builds support in-app self-update (downloading and
+  swapping the portable `.7z` archive; see [`docs/self-update.md`](docs/self-update.md)).
+  On Linux, the updater is currently **notify-only** — it checks GitHub Releases for
+  newer versions and links to the release page. AppImage self-update is planned for
+  Phase 2; packaged `.deb` installs remain notify-only.
+- **Unreal/Unity integration:** Windows-only — their preset groups are hidden and
+  project auto-detection is skipped off Windows (registry-based engine discovery has
+  no Linux equivalent).
+
+## Linux VM smoke-test checklist
+
+Run through this checklist on a Linux VM (x64) to verify Phase 1 before starting
+Phase 2:
+
+1. **Dependencies, native rebuild & unit tests**
+   - [ ] Install system prerequisites (including `curl`) and Node/npm.
+   - [ ] `npm ci` succeeds cleanly.
+   - [ ] `npm run rebuild` compiles `node-pty` and `better-sqlite3` against Electron's ABI.
+   - [ ] `npm run typecheck && npm test` passes on Linux.
+2. **From-source launch (`npm run dev`)**
+   - [ ] `npm run dev` opens the Project Picker and editor window cleanly with the PNG window/taskbar icon.
+   - [ ] Context menu and binary viewer show OS-neutral labels ("Open in File Manager", "Show in Folder").
+3. **Packaging & artifact launch (`npm run pack:linux`)**
+   - [ ] `npm run build && npm run pack:linux` produces `release/AIDE-<version>-x86_64.AppImage` and `release/AIDE-<version>-amd64.deb`.
+   - [ ] Launch `./release/AIDE-<version>-x86_64.AppImage` (with `libfuse2`/`libfuse2t64` or `--appimage-extract-and-run`): app boots and opens a project with working terminal + SQLite.
+   - [ ] Install and launch the `.deb` (`sudo apt install ./release/AIDE-<version>-amd64.deb`): app boots and opens a project with working terminal + SQLite.
+4. **Terminal & CLI tools**
+   - [ ] Integrated terminal spawns your login shell and resizes cleanly.
+   - [ ] Installed CLI tools (on `PATH` or `~/.local/bin`) are detected and can be activated.
+   - [ ] Launch an AI CLI session (e.g. Claude Code): session binds to its tab, title updates, and resume works.
+5. **File tree & git**
+   - [ ] Open a repository containing `node_modules/` and `.git/`: file tree loads without `inotify` `ENOSPC` errors.
+   - [ ] Create, edit, and delete files externally: file tree and git status indicators (`●`, `?`) auto-update; diff view renders HEAD vs disk.
+6. **Toolbar process-group termination**
+   - [ ] Run a toolbar command that spawns child processes (e.g. a dev server or `sh -c 'sleep 300 & wait'`).
+   - [ ] Re-click the button and kill the process: confirm both the shell and its child processes exit cleanly (`ps` shows no orphans).
+7. **MCP server**
+   - [ ] Inside an AI agent tab connected to AIDE's MCP server, verify basic tools (e.g. `task_snapshot`, `agent_list`) respond without errors.
+8. **Remote Peers pairing (Windows ↔ Linux VM)**
+   - [ ] On each machine that needs Remote Access enabled, open **Settings → Remote Access**, enable **Allow remote connect**, save Settings, and restart all AIDE instances so the remote server starts on TCP port `3847` (ensure port `3847` is reachable between host and VM).
+   - [ ] Open an interactive agent tab on the destination machine so there is a live agent to discover and message.
+   - [ ] On the destination machine, click **Remote Connect** in the top menu bar to open the Remote Connect dialog and note its reusable 6-digit PIN.
+   - [ ] On the source machine, open **Settings → Remote Access → Remote Peers (Cross-PC Agents)**, enter `Name`, the destination `Host:Port`, and that 6-digit PIN in **Add Peer**, and click **Pair**.
+   - [ ] Click **Test** on the paired outbound peer and confirm it reports online with the expected agent count (at least 1).
+   - [ ] From an agent tab on the source machine, call `agent_list` (`scope: "all"`) and verify the destination tab appears as `@<peerName>:<projectKey>:<tabId>`.
+   - [ ] Call `agent_send` targeting `@<peerName>:<projectKey>:<tabId>` and confirm delivery to the interactive agent tab on the destination machine.
+   - [ ] (Optional) Click **Revoke** on the destination machine's Authorized Clients list and verify subsequent peer requests are rejected.

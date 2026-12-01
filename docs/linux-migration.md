@@ -1,6 +1,8 @@
-# Linux Migration Plan
+# Linux Migration Plan (Historical — Stages 1–3)
 
-Status: **Stages 1–3 implemented** (from-source launch + tool parity + Linux build config + polish). On-Linux smoke test and artifact test still owed (no Linux box in the implementing session).
+> **Active specification:** Ongoing Linux port work (Phase 1 minimal bootable port + Remote Peers, and Phase 2 full parity) is tracked in [`docs/linux-port-spec.md`](linux-port-spec.md). See [`BUILDING-linux.md`](../BUILDING-linux.md) for current prerequisites, build instructions, and the Linux VM smoke-test checklist.
+
+Status: **Stages 1–3 implemented** (foundation complete). Superseded for active development by [`docs/linux-port-spec.md`](linux-port-spec.md) (Phase 1 implemented; awaiting Linux VM smoke-test checkpoint before Phase 2).
 Target: run AIDE on Linux (x64) in addition to Windows. macOS is out of scope for now, though the same platform-abstraction layer keeps the door open.
 
 AIDE is Electron + React + TypeScript. Electron, React, Monaco, xterm.js, and Zustand are all cross-platform, so the renderer needs almost no work. Every real blocker lives in the **main process**, where the app shells out to `powershell.exe`, queries WMI (`Get-CimInstance Win32_Process`), and reads Windows-specific paths. The strategy is to funnel all of that through a small **platform abstraction layer** so the rest of the code stays platform-agnostic.
