@@ -1,8 +1,9 @@
 import * as fs from 'fs'
 import * as path from 'path'
-import { BrowserWindow } from 'electron'
+import type { BrowserWindow } from 'electron'
 import { runGitStatus, GitStatusResult } from './gitStatus'
 import { logEvent } from '../diagnostics'
+import { createFilteredTreeWatcher } from './linuxWatcher'
 
 // ── Git refresh queue ─────────────────────────────────────────────────────────
 // Runs git status serially. If changes arrive while git is already running,
@@ -56,7 +57,7 @@ class GitRefreshQueue {
 // ── Active watchers registry ──────────────────────────────────────────────────
 
 interface WatchEntry {
-  watcher: fs.FSWatcher
+  watcher: { close(): void } | null
   gitIndexWatcher: fs.FSWatcher | null
   queue: GitRefreshQueue
   timer: ReturnType<typeof setTimeout> | null
@@ -89,7 +90,7 @@ export function startProjectWatcher(projectPath: string, win: BrowserWindow): vo
   if (watchers.has(projectPath)) return
 
   const queue = new GitRefreshQueue()
-  const entry: WatchEntry = { watcher: null!, gitIndexWatcher: null, queue, timer: null }
+  const entry: WatchEntry = { watcher: null, gitIndexWatcher: null, queue, timer: null }
 
   const sendGit = (status: GitStatusResult): void => {
     if (!win.isDestroyed()) win.webContents.send('filetree:git-status-updated', status)
@@ -176,12 +177,52 @@ export function startProjectWatcher(projectPath: string, win: BrowserWindow): vo
     pendingPaths = new Set()
   }
 
-  try {
-    entry.watcher = fs.watch(projectPath, { recursive: true }, onFsEvent)
-    entry.watcher.on('error', () => watchers.delete(projectPath))
+  const logWatchFailure = (err: unknown, dirPath: string): void => {
+    const e = err as NodeJS.ErrnoException
+    const code = e?.code ?? null
+    const message = e?.message ?? String(err)
+    if (code === 'ENOSPC' || code === 'EMFILE') {
+      logEvent('fs-watcher-limit', { projectPath, dirPath, reason: code, message }, 'warn')
+    } else {
+      logEvent('fs-watcher-error', { projectPath, dirPath, code, message }, 'warn')
+    }
+  }
+
+  if (process.platform === 'linux') {
+    entry.watcher = createFilteredTreeWatcher(
+      projectPath,
+      {
+        onLimit: (reason, info) => {
+          logEvent(
+            'fs-watcher-limit',
+            {
+              projectPath,
+              reason,
+              watchedDirs: info.watchedDirs,
+              maxWatches: info.maxWatches,
+              dirPath: info.dirPath,
+              ...(info.message ? { message: info.message } : {})
+            },
+            'warn'
+          )
+        },
+        onError: (err, dirPath) => logWatchFailure(err, dirPath)
+      },
+      onFsEvent
+    )
     watchers.set(projectPath, entry)
-  } catch {
-    // fs.watch may fail due to permissions or path issues — ignore silently
+  } else {
+    try {
+      const nativeWatcher = fs.watch(projectPath, { recursive: true }, onFsEvent)
+      nativeWatcher.on('error', (err) => {
+        logWatchFailure(err, projectPath)
+        stopProjectWatcher(projectPath)
+      })
+      entry.watcher = nativeWatcher
+      watchers.set(projectPath, entry)
+    } catch (err) {
+      logWatchFailure(err, projectPath)
+    }
   }
 
   // Watch .git/index to detect commits, staging, and other git operations.
@@ -203,20 +244,36 @@ export function startProjectWatcher(projectPath: string, win: BrowserWindow): vo
       if (queue['running']) return
       scheduleGitRefresh()
     })
-    entry.gitIndexWatcher.on('error', () => {
+    entry.gitIndexWatcher.on('error', (err: NodeJS.ErrnoException) => {
+      if (err?.code !== 'ENOENT') logWatchFailure(err, gitDir)
+      try {
+        entry.gitIndexWatcher?.close()
+      } catch {
+        // Ignore close errors on already-failed watcher.
+      }
       entry.gitIndexWatcher = null
     })
-  } catch {
-    // .git/index may not exist (no git repo) — ignore silently
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    // ENOENT / ENOTDIR is expected when the project is not a git repo.
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      logWatchFailure(err, gitDir)
+    }
+  }
+
+  if (entry.watcher || entry.gitIndexWatcher) {
+    watchers.set(projectPath, entry)
+  } else {
+    entry.stopRateReport?.()
   }
 }
 
 export function stopProjectWatcher(projectPath: string): void {
   const entry = watchers.get(projectPath)
   if (!entry) return
+  watchers.delete(projectPath)
   if (entry.timer) clearTimeout(entry.timer)
   entry.stopRateReport?.()
-  entry.watcher.close()
+  entry.watcher?.close()
   entry.gitIndexWatcher?.close()
-  watchers.delete(projectPath)
 }

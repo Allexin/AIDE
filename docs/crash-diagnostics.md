@@ -114,6 +114,8 @@ Recorded by `src/main/diagnostics/index.ts`:
 | `memory-sample` | RSS, heap, heap as a percentage of the V8 cap, and pty/IPC traffic since the previous sample |
 | `heap-pressure-entered` / `left` | Heap crossed 60% of the cap — sampling tightens to 2s |
 | `fs-event-rate` | Watcher events per 10s window, sent and skipped |
+| `fs-watcher-limit` | Project FS watcher hit its watch cap (`max-watches`) or OS limit (`ENOSPC` / `EMFILE`) |
+| `fs-watcher-error` | Non-fatal error while watching a project directory or `.git` |
 | `git-status-slow` | A `git status` over 1s, with the number of entries returned |
 | `index-rebuild-start` / `done` / `failed` | File-index rebuilds; `discarded: true` means the result was thrown away |
 | `project-opening` | A project is being opened, from any entry point |
