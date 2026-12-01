@@ -185,7 +185,22 @@ Existing foundation (from `docs/linux-migration.md`, Stages 1–3): `src/main/pl
 
 ---
 
-## Phase 2 — Full Linux Parity (Implemented & Verified on Linux VM)
+## Phase 2 — Full Linux Parity (Developed on Windows, Verified on `aide-linux` VM over SSH)
+
+### 7b. Linux Smoke-Test Fixes (`linux-smoke-fixes`)
+
+**Problem:** The first live `npm test` run on Debian 12 (`aide-linux` VM) surfaced two Linux-only test failures:
+1. `src/main/pipeline/processRunner.test.ts:69` (`runProcess > killAllProcessTreesSync kills live trees immediately`): `expect(isAlive(grandchild)).toBe(false)` received `true`. On POSIX, `process.kill(-pid, 'SIGKILL')` is asynchronous (the kernel marks the process dead asynchronously, and a child may briefly remain as a zombie until reaped — `process.kill(pid, 0)` still returns success for zombies!).
+2. `src/main/viewer/previewFiles.test.ts:37` (`resolvePreviewPath > refuses paths out of the project`): `resolvePreviewPath(project, '/..%5Coutside%5Csecret.txt')` returned `status: 404` instead of `403`. On Linux, `\` is not a path separator, so `..\outside\secret.txt` is treated as a literal filename inside the project instead of a traversal attempt.
+
+**Design:**
+- `src/main/viewer/previewFiles.ts`: normalize backslashes `\` → `/` (or reject paths containing `\` after URL decoding) **before** path-traversal validation so URL-encoded backslash traversal payloads (`%5C`) are consistently rejected with `403` on all platforms.
+- `src/main/pipeline/processRunner.test.ts`: on POSIX, wait briefly (bounded poll, e.g. up to 500ms) for `grandchild` to actually exit (and treat a Linux zombie `/proc/<pid>/stat` state `Z` as dead if the parent hasn't reaped it yet, or ensure the helper/test checks non-zombie liveness), while verifying `killAllProcessTreesSync` sends `SIGKILL` to the process group immediately.
+
+**Acceptance:**
+- Both `src/main/pipeline/processRunner.test.ts` and `src/main/viewer/previewFiles.test.ts` pass on both Windows and Linux.
+
+---
 
 ### 8. `curl`-Independent CLI Hooks (`linux-hooks-transport`)
 
@@ -235,7 +250,7 @@ Existing foundation (from `docs/linux-migration.md`, Stages 1–3): `src/main/pl
 - `src/main/updater/installer.ts`:
   - Make `selectInstallAssets(assets, version, platform = process.platform)` platform-aware:
     - `win32`: `AIDE-${version}-portable.7z` + `SHA256SUMS`
-    - `linux`: `AIDE-${version}-x64.AppImage` + `SHA256SUMS`
+    - `linux`: `AIDE-${version}-x86_64.AppImage` + `SHA256SUMS` (note: `electron-builder`'s `${arch}` resolves to `x86_64` for AppImage and `amd64` for deb, verified on Debian 12)
 - `src/main/updater/selfUpdate.ts`:
   - `canSelfUpdate()`: returns `true` on `win32 && app.isPackaged`, or `linux && app.isPackaged && Boolean(process.env.APPIMAGE)`.
   - `updateDir()`: on Linux AppImage, store staging/result files in `join(app.getPath('userData'), 'self-update')` (since `dirname(process.execPath)` is inside the read-only `/tmp/.mount_*` FUSE mount, whereas `process.env.APPIMAGE` is the writable path to the `.AppImage` file).
@@ -246,7 +261,7 @@ Existing foundation (from `docs/linux-migration.md`, Stages 1–3): `src/main/pl
 - Update `docs/self-update.md` to document the Linux AppImage flow alongside Windows.
 
 **Unit tests (`src/main/updater/installer.test.ts`):**
-- `selectInstallAssets` selects `.7z` on `win32` and `-x64.AppImage` on `linux`, returning `null` if checksums or artifact are missing.
+- `selectInstallAssets` selects `.7z` on `win32` and `-x86_64.AppImage` on `linux`, returning `null` if checksums or artifact are missing.
 - Verify `settleUpdateFolder` handles result files from the Linux helper identically to Windows.
 
 ---
@@ -255,10 +270,10 @@ Existing foundation (from `docs/linux-migration.md`, Stages 1–3): `src/main/pl
 
 **Design:**
 - `scripts/release.mjs`:
-  - Support building and releasing Linux artifacts (`npm run pack:linux` → `AIDE-${version}-x64.AppImage` and `AIDE-${version}-x64.deb`) alongside or independently of Windows (`--platform win|linux|auto`, defaulting to current OS), including generating/merging `SHA256SUMS` entries for Linux artifacts and platform-appropriate CLI hints (not hardcoded `agy.exe`).
+  - Support building and releasing Linux artifacts (`npm run pack:linux` → `AIDE-${version}-x86_64.AppImage` and `AIDE-${version}-amd64.deb`) alongside or independently of Windows (`--platform win|linux|auto`, defaulting to current OS), including generating/merging `SHA256SUMS` entries for Linux artifacts and platform-appropriate CLI hints (not hardcoded `agy.exe`).
 - `scripts/analyze-crashes.mjs`:
   - Add optional Linux crash corroboration (`coredumpctl` / `journalctl` best-effort when available, returning `[]` cleanly if unavailable).
 - `electron-builder.yml` & `app_icon.png`:
   - Verify `app_icon.png` resolution (if <512×512, note or upscale cleanly if a higher-res source exists in the repo; do not degrade visual quality).
   - Verify `asarUnpack` covers `**/*.node`, `node_modules/node-pty/**`, `node_modules/better-sqlite3/**`, `resources/mcp/**`, `resources/hooks/**`.
-- Finalize `BUILDING-linux.md` and `docs/linux-migration.md` with verified Linux VM results, self-update behavior (AppImage vs `.deb`), and close/update the `linux-smoke-test` task in the tracker once verified.
+- Finalize `BUILDING-linux.md` and `docs/linux-migration.md` with verified Linux VM results, self-update behavior (AppImage vs `.deb`), required `fuse` package alongside `libfuse2` on minimal Debian 12 (`sudo apt install fuse libfuse2` for `fusermount`), `NODE_OPTIONS="--max-old-space-size=3072"` recommendation for `npm run build` on 4 GB RAM machines, and close/update the `linux-smoke-test` task in the tracker once verified.
