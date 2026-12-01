@@ -254,11 +254,13 @@ function ContextMenu({
 function EmptySpaceMenu({
   x,
   y,
+  projectPath,
   onClose,
   onNewFileRequest
 }: {
   x: number
   y: number
+  projectPath: string
   onClose: () => void
   onNewFileRequest: () => void
 }): React.ReactElement {
@@ -282,7 +284,7 @@ function EmptySpaceMenu({
           border: '1px solid #454545',
           borderRadius: 3,
           padding: '4px 0',
-          minWidth: 140,
+          minWidth: 150,
           boxShadow: '0 2px 8px rgba(0,0,0,0.4)',
           fontSize: 13
         }}
@@ -291,6 +293,13 @@ function EmptySpaceMenu({
           label="New File"
           onClick={() => {
             onNewFileRequest()
+            onClose()
+          }}
+        />
+        <ContextMenuItem
+          label="Open in Explorer"
+          onClick={() => {
+            void window.editorApi.shellOpenPath(projectPath)
             onClose()
           }}
         />
@@ -799,10 +808,11 @@ type DialogState =
 
 export default function FileTree(): React.ReactElement {
   const {
-    projectPath, dirContents, gitStatus, modifiedOnly, filterQuery, fileIndexRevision,
+    projectPath, selectedDir, dirContents, gitStatus, modifiedOnly, filterQuery, fileIndexRevision,
     contextMenu, loading,
-    setContextMenu, newFileDraft, setNewFileDraft, expandDir
+    setContextMenu, newFileDraft, setNewFileDraft, expandDir, selectDir
   } = useFileTreeStore()
+  const [rootHovered, setRootHovered] = useState(false)
   const [dialogState, setDialogState] = useState<DialogState>(null)
   const [emptySpaceMenu, setEmptySpaceMenu] = useState<{ x: number; y: number } | null>(null)
   const [filterResults, setFilterResults] = useState<TreeNode[]>([])
@@ -1035,11 +1045,48 @@ export default function FileTree(): React.ReactElement {
   } else {
     const rootNodes = (dirContents.get(projectPath) as AnyNode[]) ?? []
     const showRootDraft = newFileDraft?.parentPath === projectPath
+    const rootName = getBasename(projectPath) || projectPath
+    const isRootSelected = selectedDir === projectPath
     treeContent = (
       <div
         style={{ overflowY: 'auto', flex: 1 }}
         onContextMenu={handleEmptySpaceContextMenu}
       >
+        {/* Non-collapsible project root row (click selects root in Gallery; right-click opens root menu without Delete/Rename) */}
+        <div
+          title={projectPath}
+          onClick={() => void selectDir(projectPath)}
+          onDoubleClick={() => void window.editorApi.shellOpenPath(projectPath)}
+          onContextMenu={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            setContextMenu(null)
+            setEmptySpaceMenu({ x: e.clientX, y: e.clientY })
+          }}
+          onMouseEnter={() => setRootHovered(true)}
+          onMouseLeave={() => setRootHovered(false)}
+          style={{
+            paddingLeft: 8,
+            paddingRight: 8,
+            height: 24,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            cursor: 'pointer',
+            userSelect: 'none',
+            fontSize: 12,
+            fontWeight: 600,
+            color: '#e0e0e0',
+            background: isRootSelected ? '#2d333b' : rootHovered ? '#2a2d2e' : '#252526',
+            borderBottom: '1px solid #333333',
+            overflow: 'hidden'
+          }}
+        >
+          <span style={{ color: '#9cdcfe', fontSize: 11, flexShrink: 0 }}>⌂</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {rootName}
+          </span>
+        </div>
         {showRootDraft && (
           <NewFileInputNode
             depth={0}
@@ -1093,6 +1140,7 @@ export default function FileTree(): React.ReactElement {
         <EmptySpaceMenu
           x={emptySpaceMenu.x}
           y={emptySpaceMenu.y}
+          projectPath={projectPath}
           onClose={() => setEmptySpaceMenu(null)}
           onNewFileRequest={() => startNewFile(projectPath, true)}
         />
