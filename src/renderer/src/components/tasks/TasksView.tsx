@@ -3,10 +3,10 @@ import { hasTasksTab, useTaskStore } from '../../store/useTaskStore'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
 import { useEditorStore } from '../../store/useEditorStore'
 import { logManager } from '../../store/useLogStore'
-import { useMarkdownHtml } from '../history/markdown'
+import { useTaskMarkdownHtml } from '../history/markdown'
 import '../history/transcript.css'
 import { rankAtEnd, rankMoves } from './taskRank'
-import { projectFileOfLink } from './taskLinks'
+import { projectFileOfLink, resolveDescriptionLink } from './taskLinks'
 import type { TaskBoard, TaskBoardItem, TaskDetail, TaskSearchHit, TaskStatus, TaskWriteResult } from '../../../../shared/task'
 
 /**
@@ -345,23 +345,24 @@ function Link({ onClick, title, children }: { onClick: () => void; title?: strin
 
 /** The description as Markdown; a link to a project file opens it in the editor, a web link in the browser. */
 function Description({ text, projectPath }: { text: string; projectPath: string | null }): React.ReactElement {
-  const html = useMarkdownHtml(text)
+  const html = useTaskMarkdownHtml(text)
   const onClick = (e: React.MouseEvent<HTMLDivElement>): void => {
     const anchor = (e.target as HTMLElement).closest('a')
     if (!anchor) return
     e.preventDefault()
-    const href = anchor.getAttribute('href') ?? ''
-    if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
-      if (/^https?:/i.test(href)) window.open(href)
+    const href = anchor.getAttribute('data-task-file') ?? anchor.getAttribute('href') ?? ''
+    if (!projectPath) {
+      if (/^https?:/i.test(href.trim())) window.open(href.trim())
       return
     }
-    let path = href
-    try {
-      path = decodeURI(href)
-    } catch {
-      // Not percent-encoded after all: the link as written.
+    const action = resolveDescriptionLink(projectPath, href)
+    if (action.kind === 'external') {
+      window.open(action.url)
+    } else if (action.kind === 'file') {
+      useEditorStore.getState().openFileInEditor(action.file.absolute, action.file.relative)
+    } else if (action.kind === 'rejected') {
+      logManager.append('Tasks', `Not opened: "${action.path}" is not a file inside the project.`)
     }
-    openInEditor(projectPath, path)
   }
   return <div className="md" onClick={onClick} style={{ fontSize: 12 }} dangerouslySetInnerHTML={{ __html: html }} />
 }

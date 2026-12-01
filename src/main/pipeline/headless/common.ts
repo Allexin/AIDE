@@ -1,8 +1,16 @@
 import { existsSync } from 'fs'
-import { delimiter, join } from 'path'
+import { delimiter, join, posix } from 'path'
 import { homedir } from 'os'
+import { isExecutableFilePosix, stripTrailingPathSeparators } from '../../platform'
 import type { HeadlessErrorCode, HeadlessResult, HeadlessRun, HeadlessRunOptions } from './types'
 import type { ProcessResult } from '../processRunner'
+
+export interface ResolveExecutableOptions {
+  platform?: NodeJS.Platform
+  homeDir?: string
+  pathDelimiter?: string
+  isExecutablePosix?: (filePath: string) => boolean
+}
 
 /**
  * Resolve an executable to an absolute path by searching PATH (with PATHEXT on
@@ -10,17 +18,30 @@ import type { ProcessResult } from '../processRunner'
  * PATH AIDE inherited (e.g. Claude Code's native installer uses ~/.local/bin).
  * Headless runs spawn without a shell, so a bare name is not enough.
  */
-export function resolveExecutable(name: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const isWindows = process.platform === 'win32'
+export function resolveExecutable(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  opts: ResolveExecutableOptions = {}
+): string | null {
+  const platform = opts.platform ?? process.platform
+  const isWindows = platform === 'win32'
   const extensions = isWindows ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean) : ['']
   // Only real executables: .cmd/.bat shims would need a shell to start.
   const allowed = isWindows ? extensions.filter((ext) => /^\.(exe|com)$/i.test(ext)) : extensions
-  const dirs = [...(env.PATH ?? env.Path ?? '').split(delimiter), join(homedir(), '.local', 'bin')]
+  const sep = opts.pathDelimiter ?? delimiter
+  const home = opts.homeDir ?? homedir()
+  const isExecPosix = opts.isExecutablePosix ?? isExecutableFilePosix
+  const localBin = !isWindows && home.startsWith('/') ? posix.join(home, '.local', 'bin') : join(home, '.local', 'bin')
+  const dirs = [...(env.PATH ?? env.Path ?? '').split(sep), localBin]
+  const seen = new Set<string>()
   for (const dir of dirs) {
     if (!dir) continue
+    const key = stripTrailingPathSeparators(dir, platform)
+    if (seen.has(key)) continue
+    seen.add(key)
     for (const ext of allowed) {
-      const candidate = join(dir, name + ext.toLowerCase())
-      if (existsSync(candidate)) return candidate
+      const candidate = !isWindows && dir.startsWith('/') ? posix.join(dir, name + ext.toLowerCase()) : join(dir, name + ext.toLowerCase())
+      if (isWindows ? existsSync(candidate) : isExecPosix(candidate)) return candidate
     }
   }
   return null

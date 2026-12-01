@@ -1,6 +1,7 @@
 import { execFile, execSync } from 'child_process'
-import { readFileSync, readdirSync, accessSync, constants } from 'fs'
-import { join, delimiter } from 'path'
+import { readFileSync, readdirSync, accessSync, statSync, constants } from 'fs'
+import { homedir } from 'os'
+import { join, delimiter, posix } from 'path'
 
 export const isWindows = process.platform === 'win32'
 export const isLinux = process.platform === 'linux'
@@ -34,17 +35,57 @@ export function appIconPath(baseDir: string, platform: NodeJS.Platform = process
   return join(baseDir, appIconFilename(platform))
 }
 
+/** POSIX-compatible shells that accept `-l -c "<posix-cmd>; exec '<shell>' -l"`. */
+const POSIX_SHELLS = new Set(['bash', 'zsh', 'sh', 'dash', 'ash', 'ksh', 'mksh'])
+
+export interface DefaultShellOptions {
+  platform?: NodeJS.Platform
+  shell?: string
+}
+
 /** Interactive login shell for the integrated terminal. With `command`, the shell runs it
  *  first and stays interactive after it exits — the command is part of the launch, not
  *  typed into a shell that may not be ready yet. */
-export function defaultShell(command?: string): { file: string; args: string[] } {
-  if (isWindows) {
+export function defaultShell(command?: string, opts: DefaultShellOptions = {}): { file: string; args: string[] } {
+  const platform = opts.platform ?? process.platform
+  if (platform === 'win32') {
     // -EncodedCommand (UTF-16LE base64) sidesteps command-line quoting entirely.
     const args = command ? ['-NoExit', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')] : []
     return { file: 'powershell.exe', args }
   }
-  const file = process.env.SHELL || (isMac ? '/bin/zsh' : '/bin/bash')
-  return { file, args: command ? ['-l', '-c', `${command}; exec "${file}" -l`] : ['-l'] }
+  const rawShell = 'shell' in opts ? opts.shell : process.env.SHELL
+  const userShell = rawShell || (platform === 'darwin' ? '/bin/zsh' : '/bin/bash')
+  if (!command) return { file: userShell, args: ['-l'] }
+
+  const quotedShell = `'${userShell.replace(/'/g, "'\\''")}'`
+  const shellName = posix.basename(userShell)
+  if (POSIX_SHELLS.has(shellName)) {
+    return { file: userShell, args: ['-l', '-c', `${command}; exec ${quotedShell} -l`] }
+  }
+  // Non-POSIX shells (fish, nu, csh/tcsh, etc.) break on POSIX quoting and `; exec`.
+  // Run the bootstrap command in /bin/sh, then replace it with the user's login shell.
+  return { file: '/bin/sh', args: ['-c', `${command}; exec ${quotedShell} -l`] }
+}
+
+/**
+ * Normalize a filesystem path for equality comparison.
+ * - Strips Windows extended-length prefixes (`\\?\UNC\`, `\\?\`) and converts `\` → `/` on Windows.
+ * - Strips trailing slashes consistently (preserving root `/`) without forcing `\` on POSIX.
+ * - Lowercases on case-insensitive platforms (`win32`, `darwin`); preserves case on Linux.
+ */
+export function normalizePathForCompare(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (!p) return ''
+  let normalized = p
+  if (platform === 'win32') {
+    normalized = normalized
+      .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+      .replace(/^\\\\\?\\/, '')
+      .replace(/\\/g, '/')
+  }
+  if (normalized.length > 1) {
+    normalized = normalized.replace(/\/+$/, '') || '/'
+  }
+  return platform === 'win32' || platform === 'darwin' ? normalized.toLowerCase() : normalized
 }
 
 /** Snapshot of all processes as {pid, ppid, name}. Backend differs per OS. */
@@ -133,16 +174,85 @@ async function findExecutableWindows(name: string): Promise<boolean> {
   })
 }
 
-function findExecutablePosix(name: string): boolean {
-  const pathVar = process.env.PATH || ''
-  for (const dir of pathVar.split(delimiter)) {
+/** Strip trailing path separators for directory deduplication (`/` only on POSIX, `/` and `\` on Windows). */
+export function stripTrailingPathSeparators(dir: string, platform: NodeJS.Platform = process.platform): string {
+  if (dir.length <= 1) return dir
+  if (platform === 'win32') {
+    return dir.replace(/[\\/]+$/, '') || dir[0]
+  }
+  return dir.replace(/\/+$/, '') || '/'
+}
+
+export interface EnsurePosixLocalBinOptions {
+  platform?: NodeJS.Platform
+  homeDir?: string
+  pathDelimiter?: string
+}
+
+/** Standard POSIX default command search directories used when PATH is unset/empty. */
+const POSIX_DEFAULT_PATH_DIRS = ['/usr/local/bin', '/usr/bin', '/bin']
+
+/**
+ * On POSIX, ensure `~/.local/bin` is present on `env.PATH` (appended if missing) so
+ * interactive PTY commands — including `/bin/sh -c` for non-POSIX login shells — can
+ * launch tools discovered in `~/.local/bin` when a GUI session omitted it from `PATH`.
+ * When `PATH` is unset or empty, preserves standard POSIX system directories ahead of
+ * `~/.local/bin` so ordinary system commands remain resolvable.
+ * On Windows, returns `env` unchanged.
+ */
+export function ensurePosixLocalBinInPath(
+  env: Record<string, string>,
+  opts: EnsurePosixLocalBinOptions = {}
+): Record<string, string> {
+  const platform = opts.platform ?? process.platform
+  if (platform === 'win32') return env
+  const home = opts.homeDir ?? homedir()
+  const sep = opts.pathDelimiter ?? ':'
+  const localBin = home.startsWith('/') ? posix.join(home, '.local', 'bin') : join(home, '.local', 'bin')
+  const localBinKey = stripTrailingPathSeparators(localBin, platform)
+  const current = env.PATH ?? ''
+  const entries = current.split(sep).filter(Boolean)
+  if (entries.some((dir) => stripTrailingPathSeparators(dir, platform) === localBinKey)) return env
+  if (entries.length === 0) {
+    return { ...env, PATH: [...POSIX_DEFAULT_PATH_DIRS, localBin].join(sep) }
+  }
+  return { ...env, PATH: `${current}${sep}${localBin}` }
+}
+
+/** True when `filePath` is a regular file (following symlinks) with POSIX execute permission. */
+export function isExecutableFilePosix(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false
+    accessSync(filePath, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface FindExecutablePosixOptions {
+  pathVar?: string
+  homeDir?: string
+  pathDelimiter?: string
+  isExecutable?: (filePath: string) => boolean
+}
+
+/** Resolve an executable on POSIX by scanning `PATH` plus `~/.local/bin` (deduplicated). */
+export function findExecutablePosix(name: string, opts: FindExecutablePosixOptions = {}): boolean {
+  const pathVar = opts.pathVar ?? process.env.PATH ?? ''
+  const home = opts.homeDir ?? homedir()
+  const sep = opts.pathDelimiter ?? delimiter
+  const check = opts.isExecutable ?? isExecutableFilePosix
+  const localBin = home.startsWith('/') ? posix.join(home, '.local', 'bin') : join(home, '.local', 'bin')
+  const dirs = [...pathVar.split(sep), localBin]
+  const seen = new Set<string>()
+  for (const dir of dirs) {
     if (!dir) continue
-    try {
-      accessSync(join(dir, name), constants.X_OK)
-      return true
-    } catch {
-      // not here — keep scanning
-    }
+    const key = stripTrailingPathSeparators(dir, 'linux')
+    if (seen.has(key)) continue
+    seen.add(key)
+    const candidate = dir.startsWith('/') ? posix.join(dir, name) : join(dir, name)
+    if (check(candidate)) return true
   }
   return false
 }

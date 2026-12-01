@@ -32,7 +32,10 @@ const server: LaunchMcpServer = {
 describe('AIDE MCP server at launch', () => {
   it('quotes one literal argument for PowerShell and sh', () => {
     expect(shellLiteral("it's", 'win32')).toBe("'it''s'")
+    expect(shellLiteral('C:\\Users\\O\u2019Brien\\settings.json', 'win32')).toBe("'C:\\Users\\O\u2019\u2019Brien\\settings.json'")
+    expect(shellLiteral('a\u2018b\u201Ac\u201Bd', 'win32')).toBe("'a\u2018\u2018b\u201A\u201Ac\u201B\u201Bd'")
     expect(shellLiteral("it's", 'linux')).toBe(String.raw`'it'\''s'`)
+    expect(shellLiteral('/home/u/my "quoted" dir/settings.json', 'linux')).toBe(`'/home/u/my "quoted" dir/settings.json'`)
     expect(() => shellLiteral('say "hi"', 'win32')).toThrow(/double quote/)
   })
 

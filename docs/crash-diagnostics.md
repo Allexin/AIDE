@@ -56,8 +56,9 @@ genuinely orphaned processes.
 
 ## Where the data lives
 
-All paths are under the Electron user-data directory,
-`%APPDATA%\aide` on Windows:
+All paths are under the Electron user-data directory:
+`%APPDATA%\aide` on Windows, or `$XDG_CONFIG_HOME/aide` (defaulting to
+`~/.config/aide`) on Linux (`npm run diagnose` follows the same lookup):
 
 | Path | What it holds |
 |---|---|

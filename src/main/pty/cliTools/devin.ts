@@ -34,6 +34,7 @@ import {
   watchDevinSessions
 } from './devinScanner'
 import { cleanupTabHookConfig, writeTabHookConfig } from './devinHooks'
+import { shellLiteral } from './launchFiles'
 import { cliLog } from './cliLogger'
 
 const LOG_CH = 'Devin'
@@ -247,7 +248,7 @@ export const devinTool: CliTool = {
     // Devin tabs are spawned at once (lock-file scanning can't order those).
     try {
       const path = writeTabHookConfig(ctx.tabId, ctx.hook.port, ctx.hook.token)
-      return path ? { args: ` --config "${path}"` } : {}
+      return path ? { args: ` --config ${shellLiteral(path)}` } : {}
     } catch (err) {
       cliLog(LOG_CH, `[hooks] failed to write hook config for ${ctx.tabId}: ${err}`)
       return {}

@@ -378,9 +378,15 @@ project and personal layers of one never reach another.
 - Every IPC read of the Tasks tab (`tasks:list` in the store, `tasks:search`, `tasks:get`) has a rejection
   handler: the error is logged to the `Tasks` log channel and shown in place of "Loading…"/"Searching…".
   Writes already answered `{ error }`.
-- A doc or description link is resolved by `projectFileOfLink` (`components/tasks/taskLinks.ts`): `.` and
-  `..` are resolved, and a link that leaves the project root (above it, another drive, a network path, a
-  `:` in a segment) is not opened; the refusal is logged to `Tasks`.
+- A doc or description link is resolved by `projectFileOfLink` (`components/tasks/taskLinks.ts`,
+  with Markdown description clicks routed via `resolveDescriptionLink` and `file:///` links rendered
+  as `data-task-file` without a raw `file:` `href` so native link actions cannot bypass containment):
+  project-relative forms (`docs/x.md`, `./docs/x.md`, `/docs/x.md`) and unambiguous full project
+  paths (Windows drive paths, `//` paths, and `file:///` URLs) are supported; `.` and `..` are
+  resolved, encoded or raw separators (`%5c`, `%2f`, `\`) in `file://` URLs are refused, full-path
+  matching is case-sensitive on Linux and case-insensitive on Windows/macOS, and any link that
+  leaves the project root (above it, another drive, a network path, a `:` in a segment) is not
+  opened; the refusal is logged to `Tasks`.
 
 ### Not covered
 

@@ -17,10 +17,11 @@
  *   node scripts/analyze-crashes.mjs [--dir <path>] [--limit N] [--json] [--no-os]
  */
 
-import { readFileSync, existsSync, readdirSync, statSync } from 'fs'
-import { join } from 'path'
+import { readFileSync, existsSync, readdirSync, statSync, realpathSync } from 'fs'
+import { join, resolve } from 'path'
 import { execFileSync } from 'child_process'
 import { homedir } from 'os'
+import { fileURLToPath } from 'url'
 
 // ── arguments ───────────────────────────────────────────────────────────────
 
@@ -35,10 +36,14 @@ const asJson = getFlag('--json')
 const skipOs = getFlag('--no-os')
 const limit = Number(getOpt('--limit', '20'))
 
-const defaultUserData =
-  process.platform === 'win32'
-    ? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'aide')
-    : join(homedir(), '.config', 'aide')
+export function resolveDefaultUserData(platform = process.platform, env = process.env, home = homedir()) {
+  if (platform === 'win32') {
+    return join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'aide')
+  }
+  return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'aide')
+}
+
+const defaultUserData = resolveDefaultUserData()
 
 const diagDir = getOpt('--dir', join(defaultUserData, 'diagnostics'))
 const crashpadDir = join(defaultUserData, 'Crashpad', 'reports')
@@ -495,4 +500,19 @@ function main() {
   console.log()
 }
 
-main()
+function canonicalPath(p) {
+  try {
+    return realpathSync(p)
+  } catch {
+    return resolve(p)
+  }
+}
+
+export function isDirectCliEntry(argv1 = process.argv[1], moduleUrl = import.meta.url, platform = process.platform) {
+  if (!argv1) return false
+  const entry = canonicalPath(argv1)
+  const self = canonicalPath(fileURLToPath(moduleUrl))
+  return platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self
+}
+
+if (isDirectCliEntry()) main()

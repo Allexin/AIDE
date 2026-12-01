@@ -18,6 +18,9 @@ import { fileURLToPath } from 'url'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { antigravityToolView } from './toolViews'
 import { cliLog } from './cliLogger'
+import { normalizePathForCompare } from '../../platform'
+
+export { normalizePathForCompare }
 
 const LOG_CH = 'Antigravity'
 
@@ -45,25 +48,22 @@ export function getAntigravityTranscriptPath(sessionId: string, full = false, ho
 
 // ── Workspace URI normalization ───────────────────────────────────────────────
 
-export function normalizePathForCompare(p: string): string {
-  return p
-    .replace(/^\\\\\?\\UNC\\/, '\\\\')
-    .replace(/^\\\\\?\\/, '')
-    .replace(/\\/g, '/')
-    .replace(/\/+$/, '')
-    .toLowerCase()
-}
-
-export function workspaceUriToPath(uri: string): string {
+export function workspaceUriToPath(uri: string, platform: NodeJS.Platform = process.platform): string {
   if (!uri.startsWith('file://')) return uri
+  const isWin = platform === 'win32'
   try {
-    return fileURLToPath(uri)
+    return fileURLToPath(uri, { windows: isWin })
   } catch {
-    return decodeURIComponent(uri.replace(/^file:\/\/\/?/, ''))
+    const raw = decodeURIComponent(uri.replace(/^file:\/\//, ''))
+    return isWin && /^\/[a-zA-Z]:\//.test(raw) ? raw.slice(1) : raw
   }
 }
 
-export function workspaceUrisMatchProject(workspaceUrisJson: string, projectPath: string): boolean {
+export function workspaceUrisMatchProject(
+  workspaceUrisJson: string,
+  projectPath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
   let uris: unknown
   try {
     uris = JSON.parse(workspaceUrisJson)
@@ -71,8 +71,10 @@ export function workspaceUrisMatchProject(workspaceUrisJson: string, projectPath
     return false
   }
   if (!Array.isArray(uris)) return false
-  const target = normalizePathForCompare(projectPath)
-  return uris.some((u) => typeof u === 'string' && normalizePathForCompare(workspaceUriToPath(u)) === target)
+  const target = normalizePathForCompare(projectPath, platform)
+  return uris.some(
+    (u) => typeof u === 'string' && normalizePathForCompare(workspaceUriToPath(u, platform), platform) === target
+  )
 }
 
 // ── SQLite access ─────────────────────────────────────────────────────────────

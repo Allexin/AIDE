@@ -19,6 +19,7 @@
  */
 
 import { existsSync, readFileSync, watch } from 'fs'
+import { homedir } from 'os'
 import { join } from 'path'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { cliLog } from './cliLogger'
@@ -28,11 +29,10 @@ const LOG_CH = 'OpenCode'
 
 // ── DB path helpers ───────────────────────────────────────────────────────────
 
-export function getOpenCodeDataDir(): string {
-  if (process.env.OPENCODE_DATA_DIR) return process.env.OPENCODE_DATA_DIR
-  if (process.env.XDG_DATA_HOME) return join(process.env.XDG_DATA_HOME, 'opencode')
-  const { homedir } = require('os') as typeof import('os')
-  return join(homedir(), '.local', 'share', 'opencode')
+export function getOpenCodeDataDir(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  if (env.OPENCODE_DATA_DIR) return env.OPENCODE_DATA_DIR
+  if (env.XDG_DATA_HOME) return join(env.XDG_DATA_HOME, 'opencode')
+  return join(home, '.local', 'share', 'opencode')
 }
 
 export function getDbPath(): string {

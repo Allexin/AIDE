@@ -8,7 +8,7 @@ import { getToolById, getDefaultTool } from './cliTools/registry'
 import { cliLog } from './cliTools/cliLogger'
 import { getHookServer } from '../hooks/hookServer'
 import type { HookBinding } from '../hooks/hookServer'
-import { defaultShell } from '../platform'
+import { defaultShell, ensurePosixLocalBinInPath, type EnsurePosixLocalBinOptions } from '../platform'
 import { getDefaultToolId, type SavedSessionEntry } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
 import { logEvent, countPtyData } from '../diagnostics'
@@ -59,6 +59,29 @@ let launchMcpProvider: ((tool: CliTool, tabId: string, projectPath: string) => L
 
 export function setLaunchMcpProvider(provider: typeof launchMcpProvider): void {
   launchMcpProvider = provider
+}
+
+/** Build the environment passed to `node-pty` for a terminal tab launch. */
+export function buildPtyLaunchEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  tabId: string,
+  projectPath: string,
+  toolEnv?: Record<string, string>,
+  launchEnv?: Record<string, string>,
+  platformOpts?: EnsurePosixLocalBinOptions
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value !== undefined) env[key] = value
+  }
+  // Lets the pipeline MCP shim, started by the agent in this tab, identify the tab.
+  env.AIDE_TAB_ID = tabId
+  // AIDE's own PWD (inherited from whatever started it) would win over the PTY's cwd
+  // for CLIs that read PWD, such as OpenCode; PowerShell does not set it.
+  env.PWD = projectPath
+  if (toolEnv) Object.assign(env, toolEnv)
+  if (launchEnv) Object.assign(env, launchEnv)
+  return ensurePosixLocalBinInPath(env, platformOpts)
 }
 
 export class PtyManager {
@@ -567,16 +590,13 @@ export class PtyManager {
   }
 
   private spawnPty(tabId: string, tool?: CliTool, command?: string, launchEnv?: Record<string, string>): nodePty.IPty {
-    const env = { ...process.env } as Record<string, string>
-    // Lets the pipeline MCP shim, started by the agent in this tab, identify the tab.
-    env.AIDE_TAB_ID = tabId
-    // AIDE's own PWD (inherited from whatever started it) would win over the PTY's cwd
-    // for CLIs that read PWD, such as OpenCode; PowerShell does not set it.
-    env.PWD = this.projectPath
-    if (tool?.getEnvOverrides) {
-      Object.assign(env, tool.getEnvOverrides())
-    }
-    if (launchEnv) Object.assign(env, launchEnv)
+    const env = buildPtyLaunchEnv(
+      process.env,
+      tabId,
+      this.projectPath,
+      tool?.getEnvOverrides?.(),
+      launchEnv
+    )
 
     // Register per-tab signal handler so the tool can emit events (e.g. 'completeAndWait')
     tool?.registerSignalHandler?.(tabId, (event) => {

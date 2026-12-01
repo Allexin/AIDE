@@ -15,6 +15,7 @@ import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import type { HookBinding } from '../../hooks/hookServer'
 import { antigravityHeadless, resolveAntigravityExecutable } from '../../pipeline/headless/antigravityHeadless'
 import { findExecutable } from '../../platform'
+import { shellLiteral } from './launchFiles'
 import { cleanupAntigravityTabSettings, writeAntigravityTabSettings } from './antigravityHooks'
 import { ANTIGRAVITY_MCP_CONFIG, syncAntigravityMcpConfig } from './antigravityMcp'
 import {
@@ -305,7 +306,7 @@ export const antigravityTool: CliTool = {
         ctx.hook,
         ctx.mcpServers.map((s) => s.name)
       )
-      return settingsPath ? { args: ` --settings "${settingsPath}"`, env } : { env }
+      return settingsPath ? { args: ` --settings ${shellLiteral(settingsPath)}`, env } : { env }
     } catch (err) {
       cliLog(LOG_CH, `[launch] failed to write session settings for ${ctx.tabId}: ${err instanceof Error ? err.message : String(err)}`)
       return { env }

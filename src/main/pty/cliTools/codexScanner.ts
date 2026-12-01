@@ -6,6 +6,7 @@ import { join } from 'path'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { codexToolView } from './toolViews'
 import { getCachedMeta, setCachedMeta, pruneCache } from './sessionMetaCache'
+import { normalizePathForCompare } from '../../platform'
 
 export interface CodexDiskSession {
   sessionId: string
@@ -30,13 +31,13 @@ export function getCodexSessionsRoot(): string {
   return join(homedir(), '.codex', 'sessions')
 }
 
-function normalizePathForCompare(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-}
-
-function isSameProject(projectPath: string, cwd: string): boolean {
-  const project = normalizePathForCompare(projectPath)
-  const current = normalizePathForCompare(cwd)
+export function isSameProject(
+  projectPath: string,
+  cwd: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const project = normalizePathForCompare(projectPath, platform)
+  const current = normalizePathForCompare(cwd, platform)
   return current === project
 }
 

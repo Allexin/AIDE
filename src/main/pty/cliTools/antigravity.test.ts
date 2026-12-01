@@ -31,11 +31,21 @@ function tempHome(): string {
 }
 
 describe('antigravityScanner', () => {
-  it('matches workspace URIs against project paths', () => {
-    expect(workspaceUrisMatchProject('["file:///E:/Projects/AIDE/AIDE"]', 'E:\\Projects\\AIDE\\AIDE')).toBe(true)
-    expect(workspaceUrisMatchProject('["file:///E:/Projects/AIDE/AIDE/"]', 'e:/projects/aide/aide')).toBe(true)
-    expect(workspaceUrisMatchProject('["file:///E:/Projects/Other"]', 'E:\\Projects\\AIDE\\AIDE')).toBe(false)
-    expect(workspaceUrisMatchProject('not json', 'E:\\Projects\\AIDE\\AIDE')).toBe(false)
+  it('matches workspace URIs against project paths with platform case sensitivity', () => {
+    // Windows: case-insensitive, slash-normalized
+    expect(workspaceUrisMatchProject('["file:///E:/Projects/AIDE/AIDE"]', 'E:\\Projects\\AIDE\\AIDE', 'win32')).toBe(true)
+    expect(workspaceUrisMatchProject('["file:///E:/Projects/AIDE/AIDE/"]', 'e:/projects/aide/aide', 'win32')).toBe(true)
+    expect(workspaceUrisMatchProject('["file:///E:/Projects/Other"]', 'E:\\Projects\\AIDE\\AIDE', 'win32')).toBe(false)
+    expect(workspaceUrisMatchProject('not json', 'E:\\Projects\\AIDE\\AIDE', 'win32')).toBe(false)
+
+    // macOS: case-insensitive
+    expect(workspaceUrisMatchProject('["file:///Users/Allex/Projects/AIDE/"]', '/users/allex/projects/aide', 'darwin')).toBe(true)
+
+    // Linux: case-sensitive and preserves leading slash even for drive-shaped POSIX paths
+    expect(workspaceUrisMatchProject('["file:///home/Allex/Projects/AIDE/"]', '/home/Allex/Projects/AIDE', 'linux')).toBe(true)
+    expect(workspaceUrisMatchProject('["file:///home/Allex/Projects/AIDE"]', '/home/allex/projects/aide', 'linux')).toBe(false)
+    expect(workspaceUrisMatchProject('["file:///C:/work/App"]', '/C:/work/App', 'linux')).toBe(true)
+    expect(workspaceUrisMatchProject('["file:///C:/work/App"]', 'C:/work/App', 'linux')).toBe(false)
   })
 
   it('unwraps USER_REQUEST envelopes', () => {

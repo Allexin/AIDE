@@ -30,17 +30,50 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
+const codeRenderer = {
+  code({ text, lang }: { text: string; lang?: string }): string {
+    const language = (lang ?? '').trim().split(/\s+/)[0] ?? ''
+    return `<pre class="md-code" data-lang="${escapeHtml(language)}"><code>${escapeHtml(text)}</code></pre>`
+  }
+}
+
 const marked = new Marked({ gfm: true, breaks: true, async: false })
 marked.use({
   renderer: {
-    code({ text, lang }: { text: string; lang?: string }): string {
-      const language = (lang ?? '').trim().split(/\s+/)[0] ?? ''
-      return `<pre class="md-code" data-lang="${escapeHtml(language)}"><code>${escapeHtml(text)}</code></pre>`
+    ...codeRenderer,
+    link({ href, tokens }: { href: string; title?: string | null; tokens: Parameters<typeof marked.Parser.parseInline>[0] }): string | false {
+      // Never emit raw `file:` hrefs in shared Markdown (session transcripts, etc.).
+      if (href && /^file:/i.test(href.trim())) {
+        return `<a>${this.parser.parseInline(tokens)}</a>`
+      }
+      return false
     }
   }
 })
 
-const PURIFY_CONFIG = {
+const taskMarked = new Marked({ gfm: true, breaks: true, async: false })
+taskMarked.use({
+  renderer: {
+    ...codeRenderer,
+    link({ href, title, tokens }: { href: string; title?: string | null; tokens: Parameters<typeof marked.Parser.parseInline>[0] }): string | false {
+      const trimmed = href?.trim() ?? ''
+      if (/^file:\/\//i.test(trimmed)) {
+        // Store task file URLs in data-task-file without an href so native link
+        // actions (middle-click, drag, open-in-new-window) cannot bypass TasksView's
+        // project-root containment check or reach shell.openExternal.
+        const body = this.parser.parseInline(tokens)
+        const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
+        return `<a data-task-file="${escapeHtml(trimmed)}"${titleAttr}>${body}</a>`
+      }
+      if (/^file:/i.test(trimmed)) {
+        return `<a>${this.parser.parseInline(tokens)}</a>`
+      }
+      return false
+    }
+  }
+})
+
+export const PURIFY_CONFIG = {
   // No remote loads or interactive elements inside a read-only transcript.
   FORBID_TAGS: ['img', 'style', 'form', 'input', 'button', 'textarea', 'select', 'iframe', 'video', 'audio'],
   FORBID_ATTR: ['style']
@@ -50,17 +83,35 @@ const syncCache = new BoundedCache<string>(3000)
 const highlightedCache = new BoundedCache<string>(3000)
 const codeCache = new BoundedCache<string>(1000)
 
-export function renderMarkdown(text: string): string {
-  const cached = syncCache.get(text)
+/** Parse shared Markdown to HTML (never emits raw `file:` hrefs). */
+export function parseMarkdownHtml(text: string): string {
+  return marked.parse(text) as string
+}
+
+/** Parse task-description Markdown to HTML (`file://` links emit `data-task-file`, never `href`). */
+export function parseTaskMarkdownHtml(text: string): string {
+  return taskMarked.parse(text) as string
+}
+
+function sanitizeMarkdown(cacheKey: string, text: string, parse: (src: string) => string): string {
+  const cached = syncCache.get(cacheKey)
   if (cached !== undefined) return cached
   let html: string
   try {
-    html = DOMPurify.sanitize(marked.parse(text) as string, PURIFY_CONFIG)
+    html = DOMPurify.sanitize(parse(text), PURIFY_CONFIG)
   } catch {
     html = `<p>${escapeHtml(text)}</p>`
   }
-  syncCache.set(text, html)
+  syncCache.set(cacheKey, html)
   return html
+}
+
+export function renderMarkdown(text: string): string {
+  return sanitizeMarkdown(text, text, parseMarkdownHtml)
+}
+
+export function renderTaskMarkdown(text: string): string {
+  return sanitizeMarkdown(`\u0000task\u0000${text}`, text, parseTaskMarkdownHtml)
 }
 
 // ── Monaco colorizer (lazy) ──────────────────────────────────────────────────
@@ -107,31 +158,40 @@ export async function colorize(code: string, language: string): Promise<string |
   }
 }
 
-async function highlightMarkdown(text: string): Promise<void> {
+async function highlightMarkdown(cacheKey: string, render: () => string): Promise<void> {
   const template = document.createElement('template')
-  template.innerHTML = renderMarkdown(text)
+  template.innerHTML = render()
   for (const pre of Array.from(template.content.querySelectorAll('pre.md-code'))) {
     const code = pre.querySelector('code')
     if (!code) continue
     const html = await colorize(code.textContent ?? '', pre.getAttribute('data-lang') ?? '')
     if (html !== null) code.innerHTML = html
   }
-  highlightedCache.set(text, template.innerHTML)
+  highlightedCache.set(cacheKey, template.innerHTML)
 }
 
-/** Sanitized Markdown HTML; re-renders once fenced code has been highlighted. */
-export function useMarkdownHtml(text: string): string {
-  const sync = renderMarkdown(text)
+function useHighlightedMarkdown(cacheKey: string, render: () => string): string {
+  const sync = render()
   const needsHighlight = sync.includes('class="md-code"')
-  const highlighted = needsHighlight ? highlightedCache.get(text) : sync
+  const highlighted = needsHighlight ? highlightedCache.get(cacheKey) : sync
   const [, setTick] = useState(0)
   useEffect(() => {
     if (!needsHighlight || highlighted !== undefined) return
     let alive = true
-    void highlightMarkdown(text).then(() => { if (alive) setTick((tick) => tick + 1) })
+    void highlightMarkdown(cacheKey, render).then(() => { if (alive) setTick((tick) => tick + 1) })
     return () => { alive = false }
-  }, [text, needsHighlight, highlighted])
+  }, [cacheKey, needsHighlight, highlighted])
   return highlighted ?? sync
+}
+
+/** Sanitized Markdown HTML; re-renders once fenced code has been highlighted. */
+export function useMarkdownHtml(text: string): string {
+  return useHighlightedMarkdown(text, () => renderMarkdown(text))
+}
+
+/** Sanitized Markdown HTML for task descriptions (`file://` links use `data-task-file`, never `href`). */
+export function useTaskMarkdownHtml(text: string): string {
+  return useHighlightedMarkdown(`\u0000task\u0000${text}`, () => renderTaskMarkdown(text))
 }
 
 /** Colorized HTML for a code snippet, or null while pending / unsupported. */

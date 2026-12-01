@@ -5,7 +5,7 @@ import { join } from 'path'
 import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import type { CliTool, CliSession, SettingsField, UsageInfo, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
-import { removeLaunchPath, tabLaunchPath, writeLaunchFile } from './launchFiles'
+import { removeLaunchPath, shellLiteral, tabLaunchPath, writeLaunchFile } from './launchFiles'
 import { writeTabHookSettings, cleanupTabHookSettings } from './claudeHooks'
 import { scanSessions as scanDiskSessions, watchSessionsDir, getSessionsDir, readSessionPreview, readSessionHistory, parseHistoryLine } from './claudeCodeScanner'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
@@ -238,7 +238,7 @@ export const claudeCodeTool: CliTool = {
     // user's project .claude/settings.json rather than replacing it.
     if (ctx.hook) {
       try {
-        args += ` --settings "${writeTabHookSettings(ctx.tabId, ctx.hook.port, ctx.hook.token)}"`
+        args += ` --settings ${shellLiteral(writeTabHookSettings(ctx.tabId, ctx.hook.port, ctx.hook.token))}`
       } catch (err) {
         cliLog(LOG_CH, `Failed to write hook settings for ${ctx.tabId}: ${String(err)}`)
       }
@@ -248,7 +248,7 @@ export const claudeCodeTool: CliTool = {
     let env: Record<string, string> | undefined
     if (ctx.mcpServers.length > 0) {
       try {
-        args += ` --mcp-config "${writeLaunchFile(mcpConfigPath(ctx.tabId), claudeMcpConfig(ctx.mcpServers))}"`
+        args += ` --mcp-config ${shellLiteral(writeLaunchFile(mcpConfigPath(ctx.tabId), claudeMcpConfig(ctx.mcpServers)))}`
       } catch (err) {
         cliLog(LOG_CH, `Failed to write the MCP config for ${ctx.tabId}: ${String(err)}`)
       }

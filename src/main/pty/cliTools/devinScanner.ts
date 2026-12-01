@@ -29,6 +29,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { cliLog } from './cliLogger'
+import { normalizePathForCompare } from '../../platform'
 
 const LOG_CH = 'Devin'
 
@@ -80,8 +81,12 @@ function openDb(): import('better-sqlite3').Database | null {
   }
 }
 
-function normalizePathForCompare(p: string): string {
-  return p.replace(/^\\\\\?\\UNC\\/, '\\\\').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+export function isSameDevinProject(
+  projectPath: string,
+  workingDirectory: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return normalizePathForCompare(workingDirectory, platform) === normalizePathForCompare(projectPath, platform)
 }
 
 // ── Sessions ────────────────────────────────────────────────────────────────
@@ -101,9 +106,8 @@ export function listDevinSessions(projectPath: string): DevinListEntry[] {
     const rows = db
       .prepare('SELECT id, working_directory, title, last_activity_at FROM sessions WHERE hidden = 0 ORDER BY last_activity_at DESC')
       .all() as SessionRow[]
-    const project = normalizePathForCompare(projectPath)
     return rows
-      .filter((r) => normalizePathForCompare(r.working_directory ?? '') === project)
+      .filter((r) => isSameDevinProject(projectPath, r.working_directory ?? ''))
       .map((r) => ({
         id: r.id,
         title: r.title ?? '',
