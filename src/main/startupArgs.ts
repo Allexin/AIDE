@@ -8,7 +8,8 @@ export interface StartupArgs {
   noGlobalState: boolean
 }
 
-export function getCommandLineArgumentsHelp(): string {
+export function getCommandLineArgumentsHelp(platform: NodeJS.Platform = process.platform): string {
+  const examplePath = platform === 'win32' ? 'E:\\Projects\\Foo' : '/path/to/project'
   return [
     'Usage:',
     '  aide [projectPath] [options]',
@@ -25,9 +26,9 @@ export function getCommandLineArgumentsHelp(): string {
     '  --help, -h                Show this help.',
     '',
     'Examples:',
-    '  aide E:\\Projects\\Foo',
-    '  aide --project E:\\Projects\\Foo --no-restore',
-    '  aide E:\\Projects\\Foo --no-restore --cli codex',
+    `  aide ${examplePath}`,
+    `  aide --project ${examplePath} --no-restore`,
+    `  aide ${examplePath} --no-restore --cli codex`,
     '',
     'Tip:',
     '  Tool ids are shown in CLI > Manage CLI Tools. Click a toolId there to copy it.'

@@ -451,7 +451,7 @@ function UnsupportedBinaryView({
             style={actionBtnStyle}
             onClick={() => void window.editorApi.shellShowItemInFolder(filePath)}
           >
-            Show in Explorer
+            Show in Folder
           </button>
         </div>
 

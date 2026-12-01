@@ -1,5 +1,6 @@
 import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
+import { appIconPath } from '../platform'
 
 let win: BrowserWindow | null = null
 
@@ -15,7 +16,7 @@ export function openRemoteConnectWindow(port: number): void {
     height: 480,
     resizable: false,
     title: 'Remote Connect',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     webPreferences: {
       preload: join(__dirname, '../preload/remoteConnect.js'),

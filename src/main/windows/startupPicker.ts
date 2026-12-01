@@ -2,6 +2,7 @@ import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 import type { SavedSessionEntry } from '../config/appState'
 
 export interface StartupPickerCandidate extends SavedSessionEntry {
@@ -68,7 +69,7 @@ export function createStartupPickerWindow(context: StartupPickerContext): Promis
     minHeight: 480,
     resizable: true,
     title: 'Start AIDE Session',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     parent: context.editorWin,
     modal: true,

@@ -2,6 +2,7 @@ import { BrowserWindow, screen, shell } from 'electron'
 import { basename, join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 import { readProjectSettings, writeProjectSettings, type ViewerBounds } from '../config/projectConfig'
 import { getAppConfig } from '../config/appConfig'
 
@@ -38,7 +39,7 @@ export function createFileViewerWindow(parent: BrowserWindow, projectPath: strin
     modal: false,
     show: false,
     title: `Viewer — ${basename(projectPath)}`,
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     webPreferences: {
       preload: join(__dirname, '../preload/fileViewer.js'),

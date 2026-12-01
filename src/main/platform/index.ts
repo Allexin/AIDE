@@ -21,6 +21,19 @@ export function osDisplayName(): string {
   return 'Linux'
 }
 
+/** App window icon filename for the given OS: `.ico` on Windows, `.png` on Linux/macOS. */
+export function appIconFilename(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'app_icon.ico' : 'app_icon.png'
+}
+
+/** App window icon filename for the current OS. */
+export const APP_ICON_FILENAME = appIconFilename()
+
+/** Full path to the app window icon inside `baseDir` (e.g. `appIconPath(join(__dirname, '../..'))`). */
+export function appIconPath(baseDir: string, platform: NodeJS.Platform = process.platform): string {
+  return join(baseDir, appIconFilename(platform))
+}
+
 /** Interactive login shell for the integrated terminal. With `command`, the shell runs it
  *  first and stays interactive after it exits — the command is part of the launch, not
  *  typed into a shell that may not be ready yet. */

@@ -3,6 +3,7 @@ import { join, basename } from 'path'
 import { existsSync, appendFileSync } from 'fs'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 import { checkAndAcquireLock, releaseLock } from '../lock'
 import { ensureAideDirectory } from '../config/projectConfig'
 import { ensureDefaultToolbar } from '../config/toolbarConfig'
@@ -49,7 +50,7 @@ export function createEditorWindow(projectPath: string): BrowserWindow {
     minHeight: 600,
     resizable: true,
     title: `AIDE — ${folderName}`,
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     webPreferences: {
       preload: join(__dirname, '../preload/editor.js'),

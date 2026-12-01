@@ -2,6 +2,7 @@ import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 
 export function createPickerWindow(): BrowserWindow {
   const win = new BrowserWindow({
@@ -11,7 +12,7 @@ export function createPickerWindow(): BrowserWindow {
     minHeight: 300,
     resizable: true,
     title: 'AIDE — Open Project',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     webPreferences: {
       preload: join(__dirname, '../preload/picker.js'),

@@ -3,6 +3,7 @@ import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
 import { pickerEditorMap } from '../pty/registry'
+import { appIconPath } from '../platform'
 
 export function createSessionPickerWindow(editorWin: BrowserWindow): BrowserWindow {
   const win = new BrowserWindow({
@@ -10,7 +11,7 @@ export function createSessionPickerWindow(editorWin: BrowserWindow): BrowserWind
     height: 400,
     resizable: true,
     title: 'Sessions',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     parent: editorWin,
     modal: false,

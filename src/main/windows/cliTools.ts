@@ -2,6 +2,7 @@ import { BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 
 export function openCliToolsWindow(parentWin: BrowserWindow): BrowserWindow {
   const win = new BrowserWindow({
@@ -9,7 +10,7 @@ export function openCliToolsWindow(parentWin: BrowserWindow): BrowserWindow {
     height: 560,
     resizable: false,
     title: 'CLI Tools',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     parent: parentWin,
     modal: true,

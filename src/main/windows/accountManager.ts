@@ -2,6 +2,7 @@ import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 
 let accountManagerWin: BrowserWindow | null = null
 
@@ -17,7 +18,7 @@ export function createAccountManagerWindow(parentWin?: BrowserWindow): BrowserWi
     height: 460,
     resizable: true,
     title: 'Manage Accounts',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     parent: parentWin,
     modal: false,

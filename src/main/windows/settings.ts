@@ -2,6 +2,7 @@ import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 
 let settingsWin: BrowserWindow | null = null
 
@@ -18,7 +19,7 @@ export function createSettingsWindow(parentWin?: BrowserWindow): BrowserWindow {
     minHeight: 400,
     resizable: true,
     title: 'AIDE Settings',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     parent: parentWin,
     modal: false,

@@ -2,6 +2,7 @@ import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
+import { appIconPath } from '../platform'
 import type { HistoryEntry } from '../pty/cliTools/types'
 import { getToolById } from '../pty/cliTools/registry'
 
@@ -56,7 +57,7 @@ export function createHistoryViewerWindow(context: HistoryViewerContext): Browse
     minHeight: 400,
     resizable: true,
     title: context.title || 'Session History',
-    icon: join(__dirname, '../../app_icon.ico'),
+    icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
     modal: false,
     webPreferences: {

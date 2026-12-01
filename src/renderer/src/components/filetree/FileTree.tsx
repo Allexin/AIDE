@@ -193,7 +193,7 @@ function ContextMenu({
         }}
       >
         <ContextMenuItem
-          label="Open in Explorer"
+          label="Open in File Manager"
           onClick={() => {
             window.editorApi.shellShowItemInFolder(filePath)
             onClose()
@@ -297,7 +297,7 @@ function EmptySpaceMenu({
           }}
         />
         <ContextMenuItem
-          label="Open in Explorer"
+          label="Open in File Manager"
           onClick={() => {
             void window.editorApi.shellOpenPath(projectPath)
             onClose()
