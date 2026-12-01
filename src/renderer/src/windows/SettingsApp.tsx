@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { SettingsField } from '../../../shared/settingsTypes'
 import { maskEmails } from '../../../shared/emailMask'
 import { FEATURE_LABEL, FEATURE_NAMES, describeFeatureValue, resolveFeature, withFeatureChoice, type FeatureName, type FeatureSettings } from '../../../shared/features'
+import { isValidRemotePeerPin, type RemoteInboundPeerInfo, type RemoteOutboundPeerInfo } from '../../../shared/remotePeers'
 
 interface EditorSettingsConfig {
   swapPanelsOnFocus: boolean
@@ -144,6 +145,437 @@ const smallBtnStyle: React.CSSProperties = {
   color: '#ccc',
   fontSize: 12,
   cursor: 'pointer'
+}
+
+const dangerBtnStyle: React.CSSProperties = {
+  ...smallBtnStyle,
+  background: '#2e2020',
+  border: '1px solid #6e3b3b',
+  color: '#f48771'
+}
+
+type PeerPingState =
+  | { status: 'testing' }
+  | { status: 'ok'; agentCount: number }
+  | { status: 'error'; error: string }
+
+function formatPeerTimestamp(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+}
+
+function RemotePeersSection({ remoteEnabled, active }: { remoteEnabled: boolean; active: boolean }): React.ReactElement {
+  const [outbound, setOutbound] = useState<RemoteOutboundPeerInfo[]>([])
+  const [inbound, setInbound] = useState<RemoteInboundPeerInfo[]>([])
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [pingStates, setPingStates] = useState<Record<string, PeerPingState>>({})
+
+  const [peerName, setPeerName] = useState('')
+  const [peerUrl, setPeerUrl] = useState('')
+  const [peerPin, setPeerPin] = useState('')
+  const [pairing, setPairing] = useState(false)
+  const [pairError, setPairError] = useState<string | null>(null)
+  const [pairSuccess, setPairSuccess] = useState<string | null>(null)
+
+  const mountedRef = useRef(true)
+  const outboundIdsRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const refreshPeers = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const result = await window.settingsApi.listRemotePeers()
+      if (!mountedRef.current) return
+      setOutbound(result.outbound)
+      setInbound(result.inbound)
+      outboundIdsRef.current = new Set(result.outbound.map((p) => p.id))
+    } catch (err) {
+      if (!mountedRef.current) return
+      setLoadError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mountedRef.current) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (active) void refreshPeers()
+  }, [active, refreshPeers])
+
+  const handleTestPeer = async (peer: RemoteOutboundPeerInfo): Promise<void> => {
+    setActionError(null)
+    setPingStates((prev) => ({ ...prev, [peer.id]: { status: 'testing' } }))
+    try {
+      const res = await window.settingsApi.pingRemotePeer(peer.id)
+      if (!mountedRef.current || !outboundIdsRef.current.has(peer.id)) return
+      if (res.ok) {
+        setPingStates((prev) => ({ ...prev, [peer.id]: { status: 'ok', agentCount: res.agentCount } }))
+      } else {
+        setPingStates((prev) => ({ ...prev, [peer.id]: { status: 'error', error: res.error } }))
+      }
+    } catch (err) {
+      if (!mountedRef.current || !outboundIdsRef.current.has(peer.id)) return
+      setPingStates((prev) => ({
+        ...prev,
+        [peer.id]: { status: 'error', error: err instanceof Error ? err.message : String(err) }
+      }))
+    }
+  }
+
+  const handleRemoveOutbound = async (peer: RemoteOutboundPeerInfo): Promise<void> => {
+    setActionError(null)
+    setBusyId(peer.id)
+    try {
+      const res = await window.settingsApi.removeOutboundPeer(peer.id)
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setActionError(`Could not remove peer "${peer.name}": ${res.error}`)
+        return
+      }
+      setPingStates((prev) => {
+        if (!(peer.id in prev)) return prev
+        const next = { ...prev }
+        delete next[peer.id]
+        return next
+      })
+      await refreshPeers()
+    } catch (err) {
+      if (!mountedRef.current) return
+      setActionError(`Could not remove peer "${peer.name}": ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      if (mountedRef.current) setBusyId(null)
+    }
+  }
+
+  const handleRevokeInbound = async (client: RemoteInboundPeerInfo): Promise<void> => {
+    setActionError(null)
+    setBusyId(client.id)
+    try {
+      const res = await window.settingsApi.revokeInboundPeer(client.id)
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setActionError(`Could not revoke client "${client.name}": ${res.error}`)
+        return
+      }
+      await refreshPeers()
+    } catch (err) {
+      if (!mountedRef.current) return
+      setActionError(`Could not revoke client "${client.name}": ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      if (mountedRef.current) setBusyId(null)
+    }
+  }
+
+  const handlePairSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (pairing) return
+    const name = peerName.trim()
+    const url = peerUrl.trim()
+    const pin = peerPin
+    if (!name || !url || !pin) {
+      setPairError('Name, Host:Port, and 6-digit PIN are required.')
+      setPairSuccess(null)
+      return
+    }
+    if (!isValidRemotePeerPin(pin)) {
+      setPairError('PIN must be exactly 6 digits.')
+      setPairSuccess(null)
+      return
+    }
+
+    setPairing(true)
+    setPairError(null)
+    setPairSuccess(null)
+    setActionError(null)
+    try {
+      const res = await window.settingsApi.pairRemotePeer({ name, url, pin })
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setPairError(res.error)
+        return
+      }
+      setPeerName('')
+      setPeerUrl('')
+      setPeerPin('')
+      setPairSuccess(`Paired with "${res.peer.name}" (${res.peer.url}).`)
+      await refreshPeers()
+    } catch (err) {
+      if (!mountedRef.current) return
+      setPairError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mountedRef.current) setPairing(false)
+    }
+  }
+
+  const pinValid = isValidRemotePeerPin(peerPin)
+  const showPinFormatHint = peerPin.length > 0 && !pinValid
+  const canPair = !pairing && Boolean(peerName.trim() && peerUrl.trim() && pinValid)
+
+  return (
+    <fieldset style={fieldsetStyle}>
+      <legend style={legendStyle}>Remote Peers (Cross-PC Agents)</legend>
+
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10, marginBottom: 10 }}>
+        <p style={{ margin: 0, fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+          Pair with other AIDE machines to list and message their agents using <code style={{ color: '#aaa' }}>@peer:project:tab</code>.
+          Pairing, removal, and revocation apply immediately.
+        </p>
+        <button
+          type="button"
+          onClick={() => { void refreshPeers() }}
+          disabled={loading}
+          style={{ ...smallBtnStyle, flexShrink: 0, opacity: loading ? 0.6 : 1 }}
+        >
+          {loading ? 'Refreshing…' : 'Refresh'}
+        </button>
+      </div>
+
+      {loadError && (
+        <p style={{ margin: '0 0 10px', fontSize: 12, color: '#f48771' }}>
+          Failed to load remote peers: {loadError}
+        </p>
+      )}
+      {actionError && (
+        <p style={{ margin: '0 0 10px', fontSize: 12, color: '#f48771' }}>
+          {actionError}
+        </p>
+      )}
+
+      {/* Outbound peers */}
+      <div style={{ marginBottom: 14 }}>
+        <div style={{ fontSize: 12, fontWeight: 600, color: '#d4d4d4', marginBottom: 6 }}>
+          Connected Peers (outbound)
+        </div>
+
+        {!loading && outbound.length === 0 && (
+          <p style={{ margin: '0 0 10px', fontSize: 12, color: '#777' }}>
+            No remote peers connected yet.
+          </p>
+        )}
+
+        {outbound.map((peer) => {
+          const ping = pingStates[peer.id]
+          const isTesting = ping?.status === 'testing'
+          const isBusy = busyId === peer.id
+          return (
+            <div
+              key={peer.id}
+              style={{
+                border: '1px solid #333',
+                borderRadius: 3,
+                padding: '8px 10px',
+                marginBottom: 6,
+                background: '#242424'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, color: '#e0e0e0', wordBreak: 'break-word' }}>{peer.name}</div>
+                  <div style={{ fontSize: 11, color: '#999', fontFamily: 'monospace', wordBreak: 'break-all' }}>{peer.url}</div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    onClick={() => { void handleTestPeer(peer) }}
+                    disabled={isTesting || isBusy}
+                    style={{ ...smallBtnStyle, opacity: isTesting || isBusy ? 0.6 : 1 }}
+                  >
+                    {isTesting ? 'Testing…' : 'Test'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { void handleRemoveOutbound(peer) }}
+                    disabled={isBusy}
+                    style={{ ...dangerBtnStyle, opacity: isBusy ? 0.6 : 1 }}
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+              {ping?.status === 'ok' && (
+                <div style={{ marginTop: 6, fontSize: 11, color: '#4ec9b0' }}>
+                  Online — {ping.agentCount} {ping.agentCount === 1 ? 'agent' : 'agents'}
+                </div>
+              )}
+              {ping?.status === 'error' && (
+                <div style={{ marginTop: 6, fontSize: 11, color: '#f48771', wordBreak: 'break-word' }}>
+                  Error: {ping.error}
+                </div>
+              )}
+            </div>
+          )
+        })}
+
+        {/* Inline Add Peer form */}
+        <form
+          onSubmit={(e) => { void handlePairSubmit(e) }}
+          style={{
+            border: '1px solid #333',
+            borderRadius: 3,
+            padding: '10px',
+            marginTop: 8,
+            background: '#222'
+          }}
+        >
+          <div style={{ fontSize: 12, fontWeight: 600, color: '#ccc', marginBottom: 8 }}>Add Peer</div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+            <div style={{ flex: '1 1 110px', minWidth: 110 }}>
+              <label htmlFor="remote-peer-name" style={{ display: 'block', marginBottom: 3, color: '#999', fontSize: 11 }}>Name</label>
+              <input
+                id="remote-peer-name"
+                type="text"
+                placeholder="e.g. linux-vm"
+                maxLength={32}
+                value={peerName}
+                onChange={(e) => {
+                  setPeerName(e.target.value)
+                  if (pairError) setPairError(null)
+                  if (pairSuccess) setPairSuccess(null)
+                }}
+                style={inputStyle}
+              />
+            </div>
+            <div style={{ flex: '1.5 1 160px', minWidth: 150 }}>
+              <label htmlFor="remote-peer-url" style={{ display: 'block', marginBottom: 3, color: '#999', fontSize: 11 }}>Host:Port</label>
+              <input
+                id="remote-peer-url"
+                type="text"
+                placeholder="192.168.1.50:3847"
+                value={peerUrl}
+                onChange={(e) => {
+                  setPeerUrl(e.target.value)
+                  if (pairError) setPairError(null)
+                  if (pairSuccess) setPairSuccess(null)
+                }}
+                style={inputStyle}
+              />
+            </div>
+            <div style={{ flex: '0 1 110px', minWidth: 96 }}>
+              <label htmlFor="remote-peer-pin" style={{ display: 'block', marginBottom: 3, color: '#999', fontSize: 11 }}>6-digit PIN</label>
+              <input
+                id="remote-peer-pin"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                autoComplete="off"
+                placeholder="123456"
+                maxLength={12}
+                value={peerPin}
+                onChange={(e) => {
+                  setPeerPin(e.target.value.trim())
+                  if (pairError) setPairError(null)
+                  if (pairSuccess) setPairSuccess(null)
+                }}
+                style={{ ...inputStyle, fontFamily: 'monospace' }}
+              />
+            </div>
+          </div>
+          {showPinFormatHint && (
+            <p style={{ margin: '0 0 8px', fontSize: 11, color: '#f5a623' }}>
+              PIN must be exactly 6 digits.
+            </p>
+          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="submit"
+              disabled={!canPair}
+              style={{
+                padding: '5px 14px',
+                background: '#0e639c',
+                border: 'none',
+                borderRadius: 3,
+                color: '#fff',
+                fontSize: 12,
+                cursor: canPair ? 'pointer' : 'default',
+                opacity: canPair ? 1 : 0.55
+              }}
+            >
+              {pairing ? 'Pairing…' : 'Pair'}
+            </button>
+            <span style={{ fontSize: 11, color: '#777' }}>
+              Enter the 6-digit PIN shown in the remote AIDE&apos;s Remote Connect dialog.
+            </span>
+          </div>
+          {pairError && (
+            <p style={{ margin: '8px 0 0', fontSize: 12, color: '#f48771', wordBreak: 'break-word' }}>{pairError}</p>
+          )}
+          {pairSuccess && (
+            <p style={{ margin: '8px 0 0', fontSize: 12, color: '#4ec9b0', wordBreak: 'break-word' }}>{pairSuccess}</p>
+          )}
+        </form>
+      </div>
+
+      {/* Inbound authorized clients */}
+      <div style={{ borderTop: '1px solid #333', paddingTop: 12 }}>
+        <div style={{ fontSize: 12, fontWeight: 600, color: '#d4d4d4', marginBottom: 6 }}>
+          Authorized Clients (inbound)
+        </div>
+
+        {!remoteEnabled && (
+          <p style={{ margin: '0 0 8px', fontSize: 11, color: '#f5a623', lineHeight: 1.5 }}>
+            Enable &quot;Allow remote connect&quot; above so other AIDE machines can pair with this PC.
+          </p>
+        )}
+
+        {!loading && inbound.length === 0 && (
+          <p style={{ margin: 0, fontSize: 12, color: '#777' }}>
+            No remote clients authorized.
+          </p>
+        )}
+
+        {inbound.map((client) => {
+          const isBusy = busyId === client.id
+          return (
+            <div
+              key={client.id}
+              style={{
+                border: '1px solid #333',
+                borderRadius: 3,
+                padding: '8px 10px',
+                marginBottom: 6,
+                background: '#242424',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 600, color: '#e0e0e0', wordBreak: 'break-word' }}>{client.name}</div>
+                <div style={{ fontSize: 11, color: '#888', lineHeight: 1.4 }}>
+                  Paired: {formatPeerTimestamp(client.pairedAt)}
+                  {' · '}
+                  {client.lastUsedAt ? `Last used: ${formatPeerTimestamp(client.lastUsedAt)}` : 'Last used: Never'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => { void handleRevokeInbound(client) }}
+                disabled={isBusy}
+                style={{ ...dangerBtnStyle, flexShrink: 0, opacity: isBusy ? 0.6 : 1 }}
+              >
+                Revoke
+              </button>
+            </div>
+          )
+        })}
+      </div>
+    </fieldset>
+  )
 }
 
 /**
@@ -541,9 +973,8 @@ export default function SettingsApp(): React.ReactElement {
           </>
         )}
 
-        {/* Remote Access tab */}
-        {activeTab === 'remote' && (
-          <>
+        {/* Remote Access tab (kept mounted so in-flight pairing state persists across tab switches) */}
+        <div style={{ display: activeTab === 'remote' ? undefined : 'none' }}>
             <fieldset style={fieldsetStyle}>
               <legend style={legendStyle}>Connection</legend>
 
@@ -605,6 +1036,8 @@ export default function SettingsApp(): React.ReactElement {
                 </div>
               )}
             </fieldset>
+
+            <RemotePeersSection remoteEnabled={remote.enabled} active={activeTab === 'remote'} />
 
             <fieldset style={fieldsetStyle}>
               <legend style={legendStyle}>Button rows</legend>
@@ -711,8 +1144,7 @@ export default function SettingsApp(): React.ReactElement {
                 + Add row
               </button>
             </fieldset>
-          </>
-        )}
+        </div>
 
       </div>
 

@@ -1,8 +1,26 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { SettingsField } from '../shared/settingsTypes'
 import type { FeatureLayer } from '../shared/features'
+import type {
+  RemoteInboundPeerInfo,
+  RemoteOutboundPeerInfo,
+  RemotePeerActionResult,
+  RemotePeerPairInput,
+  RemotePeerPairResult,
+  RemotePeerPingResult,
+  RemotePeersListResult
+} from '../shared/remotePeers'
 
-export type { SettingsField }
+export type {
+  SettingsField,
+  RemoteOutboundPeerInfo,
+  RemoteInboundPeerInfo,
+  RemotePeersListResult,
+  RemotePeerPairInput,
+  RemotePeerPairResult,
+  RemotePeerActionResult,
+  RemotePeerPingResult
+}
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 
@@ -89,6 +107,11 @@ export interface SettingsAPI {
   saveSessionsConfig: (config: SessionsConfig) => Promise<void>
   getRemoteConfig: () => Promise<RemoteConfig>
   saveRemoteConfig: (config: RemoteConfig) => Promise<void>
+  listRemotePeers: () => Promise<RemotePeersListResult>
+  pairRemotePeer: (input: RemotePeerPairInput) => Promise<RemotePeerPairResult>
+  removeOutboundPeer: (id: string) => Promise<RemotePeerActionResult>
+  revokeInboundPeer: (id: string) => Promise<RemotePeerActionResult>
+  pingRemotePeer: (id: string) => Promise<RemotePeerPingResult>
   getActivatedTools: () => Promise<{ id: string; name: string }[]>
   askAiAboutRemote: (toolId: string) => Promise<void>
   getFeatures: () => Promise<FeatureSettings>
@@ -116,6 +139,11 @@ const settingsApi: SettingsAPI = {
   saveSessionsConfig: (config) => ipcRenderer.invoke('settings:save-sessions', config),
   getRemoteConfig: () => ipcRenderer.invoke('settings:get-remote'),
   saveRemoteConfig: (config) => ipcRenderer.invoke('settings:save-remote', config),
+  listRemotePeers: () => ipcRenderer.invoke('remote-peers:list'),
+  pairRemotePeer: (input) => ipcRenderer.invoke('remote-peers:pair', input),
+  removeOutboundPeer: (id) => ipcRenderer.invoke('remote-peers:remove-outbound', { id }),
+  revokeInboundPeer: (id) => ipcRenderer.invoke('remote-peers:revoke-inbound', { id }),
+  pingRemotePeer: (id) => ipcRenderer.invoke('remote-peers:ping', { id }),
   getActivatedTools: () => ipcRenderer.invoke('settings:get-activated-tools'),
   askAiAboutRemote: (toolId) => ipcRenderer.invoke('settings:ask-ai-remote', toolId),
   getFeatures: () => ipcRenderer.invoke('settings:get-features'),

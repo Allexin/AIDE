@@ -570,6 +570,11 @@ interface SettingsAPI {
   saveSessionsConfig: (config: SessionsConfig) => Promise<void>
   getRemoteConfig: () => Promise<RemoteConfig>
   saveRemoteConfig: (config: RemoteConfig) => Promise<void>
+  listRemotePeers: () => Promise<import('../../shared/remotePeers').RemotePeersListResult>
+  pairRemotePeer: (input: import('../../shared/remotePeers').RemotePeerPairInput) => Promise<import('../../shared/remotePeers').RemotePeerPairResult>
+  removeOutboundPeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerActionResult>
+  revokeInboundPeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerActionResult>
+  pingRemotePeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerPingResult>
   getActivatedTools: () => Promise<{ id: string; name: string }[]>
   askAiAboutRemote: (toolId: string) => Promise<void>
   getFeatures: () => Promise<import('../../shared/features').FeatureSettings>

@@ -23,7 +23,8 @@ import {
   type ToolbarItem
 } from '../config/toolbarConfig'
 import { openProjectAndTrack } from '../windows/editor'
-import { featureBusy, pipelineView, planService, taskService } from '../pipeline'
+import { featureBusy, peerStore, pipelineView, planService, taskService } from '../pipeline'
+import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
 import { featureRefusal, featureSaveRefusal, projectFeatures, readFeatureLayers, requireFeature, writeGlobalFeatures, writePersonalFeatures } from '../config/features'
 import { ALL_FEATURES_ON, parseFeatureLayer, type FeatureLayer, type FeatureName } from '../../shared/features'
 import type { TaskWriteResult } from '../../shared/task'
@@ -1581,6 +1582,14 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.handle('settings:save-remote', (_, remote: import('../config/appConfig').RemoteConfig) => {
     updateAppConfig({ remote })
   })
+
+  // ── Remote peers (cross-PC agents) ───────────────────────────────────────────
+  const remotePeersIpc = createRemotePeersIpcHandlers({ peerStore })
+  ipcMain.handle('remote-peers:list', () => remotePeersIpc.list())
+  ipcMain.handle('remote-peers:pair', (_event, input: unknown) => remotePeersIpc.pair(input))
+  ipcMain.handle('remote-peers:remove-outbound', (_event, input: unknown) => remotePeersIpc.removeOutbound(input))
+  ipcMain.handle('remote-peers:revoke-inbound', (_event, input: unknown) => remotePeersIpc.revokeInbound(input))
+  ipcMain.handle('remote-peers:ping', (_event, input: unknown) => remotePeersIpc.ping(input))
 
   ipcMain.handle('settings:get-activated-tools', () => {
     const activated = getActivatedTools()
