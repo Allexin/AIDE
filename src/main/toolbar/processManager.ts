@@ -1,4 +1,4 @@
-import { BrowserWindow } from 'electron'
+import type { BrowserWindow } from 'electron'
 import { ChildProcess, spawn } from 'child_process'
 import type { ToolbarButton } from '../config/toolbarConfig'
 import { findUnrealEngineDir, findUnrealVersionSelector } from '../unreal/engineFinder'
@@ -36,32 +36,185 @@ function getMap(win: BrowserWindow): Map<string, RunningProcess> {
   return windowProcesses.get(win)!
 }
 
+/** Grace period after SIGTERM before escalating to SIGKILL on POSIX. */
+export const POSIX_GRACE_MS = 2000
+
 /** Safety limit on waiting for a killed process tree — the wait itself is on exit events. */
-const KILL_TIMEOUT_MS = 5000
+export const KILL_TIMEOUT_MS = 5000
+
+export interface KillableProcess {
+  readonly pid?: number
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'exit', listener: () => void): unknown
+  removeListener(event: 'exit', listener: () => void): unknown
+}
+
+export interface KillProcessTreeOptions {
+  platform?: NodeJS.Platform
+  graceMs?: number
+  timeoutMs?: number
+  /** Injectable for tests; defaults to `process.kill`. */
+  killPid?: (pid: number, signal: NodeJS.Signals) => void
+  /** Injectable for tests; defaults to `child_process.spawn`. */
+  spawnFn?: typeof spawn
+}
+
+function signalProcessGroup(
+  proc: KillableProcess,
+  pid: number,
+  signal: NodeJS.Signals,
+  killPid: (pid: number, signal: NodeJS.Signals) => void
+): boolean {
+  try {
+    killPid(-pid, signal)
+    return true
+  } catch {
+    // Process group not addressable (e.g. ESRCH/EPERM) — fall back to signalling the direct child.
+    try {
+      return proc.kill(signal) !== false
+    } catch {
+      return false
+    }
+  }
+}
+
+/** Kill the process tree rooted at `proc`. Resolves once it is gone (or after `timeoutMs`),
+ *  so a restart does not race the old process for its port or files. */
+export function killProcessTree(
+  proc: KillableProcess,
+  opts: KillProcessTreeOptions = {}
+): Promise<void> {
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve()
+  }
+
+  const pid = proc.pid
+  if (!pid || pid <= 0) {
+    return Promise.resolve()
+  }
+
+  const platform = opts.platform ?? process.platform
+  const timeoutMs = opts.timeoutMs ?? KILL_TIMEOUT_MS
+
+  if (platform === 'win32') {
+    const spawnFn = opts.spawnFn ?? spawn
+    return new Promise<void>((resolve) => {
+      let settled = false
+      let procExited = false
+      let taskkillDone = false
+      let taskkill: ChildProcess | null = null
+      let timeout: ReturnType<typeof setTimeout> | null = null
+
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        if (timeout !== null) clearTimeout(timeout)
+        proc.removeListener('exit', onProcExit)
+        if (taskkill !== null) {
+          taskkill.removeListener('exit', onTaskkillDone)
+          taskkill.removeListener('error', onTaskkillDone)
+        }
+        resolve()
+      }
+
+      const checkDone = (): void => {
+        if (proc.exitCode !== null || proc.signalCode !== null) procExited = true
+        if (procExited && taskkillDone) finish()
+      }
+
+      const onProcExit = (): void => {
+        procExited = true
+        checkDone()
+      }
+
+      const onTaskkillDone = (): void => {
+        taskkillDone = true
+        checkDone()
+      }
+
+      proc.once('exit', onProcExit)
+
+      // Kill entire process tree so child processes (e.g. spawned by npm) also die.
+      // taskkill exits only after the whole tree is terminated.
+      try {
+        taskkill = spawnFn('taskkill', ['/pid', String(pid), '/f', '/t'], {
+          windowsHide: true,
+          shell: false
+        })
+        taskkill.once('exit', onTaskkillDone)
+        taskkill.once('error', onTaskkillDone)
+      } catch {
+        taskkillDone = true
+        try { proc.kill('SIGTERM') } catch { /* ignore */ }
+      }
+
+      checkDone()
+      if (!settled) {
+        timeout = setTimeout(finish, timeoutMs)
+        timeout.unref?.()
+      }
+    })
+  }
+
+  // POSIX: spawned with detached: true, so the shell leads its own process group (-pid).
+  const graceMs = opts.graceMs ?? POSIX_GRACE_MS
+  const killPid = opts.killPid ?? ((targetPid: number, sig: NodeJS.Signals) => {
+    process.kill(targetPid, sig)
+  })
+
+  return new Promise<void>((resolve) => {
+    let settled = false
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      if (graceTimer !== null) clearTimeout(graceTimer)
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer)
+      proc.removeListener('exit', onProcExit)
+      resolve()
+    }
+
+    const onProcExit = (): void => {
+      finish()
+    }
+
+    proc.once('exit', onProcExit)
+
+    if (!signalProcessGroup(proc, pid, 'SIGTERM', killPid)) {
+      finish()
+      return
+    }
+
+    if (settled || proc.exitCode !== null || proc.signalCode !== null) {
+      finish()
+      return
+    }
+
+    graceTimer = setTimeout(() => {
+      graceTimer = null
+      if (settled || proc.exitCode !== null || proc.signalCode !== null) {
+        finish()
+        return
+      }
+      if (!signalProcessGroup(proc, pid, 'SIGKILL', killPid)) {
+        finish()
+      }
+    }, graceMs)
+    graceTimer.unref?.()
+
+    timeoutTimer = setTimeout(finish, timeoutMs)
+    timeoutTimer.unref?.()
+  })
+}
 
 /** Kill the process tree. Resolves once it is gone (or after KILL_TIMEOUT_MS), so a
  *  restart does not race the old process for its port or files. */
 function forceKill(proc: ChildProcess): Promise<void> {
-  const exited = proc.exitCode !== null || proc.signalCode !== null
-    ? Promise.resolve()
-    : new Promise<void>((resolve) => { proc.once('exit', () => resolve()) })
-  let killed = Promise.resolve()
-  if (proc.pid && process.platform === 'win32') {
-    // Kill entire process tree so child processes (e.g. spawned by npm) also die.
-    // taskkill exits only after the whole tree is terminated.
-    const taskkill = spawn('taskkill', ['/pid', String(proc.pid), '/f', '/t'], {
-      windowsHide: true,
-      shell: false
-    })
-    killed = new Promise<void>((resolve) => {
-      taskkill.once('exit', () => resolve())
-      taskkill.once('error', () => resolve())
-    })
-  } else {
-    proc.kill('SIGTERM')
-  }
-  const timeout = new Promise<void>((resolve) => { setTimeout(resolve, KILL_TIMEOUT_MS).unref() })
-  return Promise.race([Promise.all([exited, killed]).then(() => undefined), timeout])
+  return killProcessTree(proc)
 }
 
 export function getRunningCount(win: BrowserWindow): number {
@@ -96,7 +249,12 @@ export function spawnButtonProcess(
     cwd = cwd.replace(/\$\{unrealVersionSelector\}/g, uvs)
   }
 
-  const proc = spawn(command, [], { cwd, shell: true, windowsHide: true })
+  const proc = spawn(command, [], {
+    cwd,
+    shell: true,
+    windowsHide: true,
+    detached: process.platform !== 'win32'
+  })
 
   map.set(button.id, { proc, button })
   for (const obs of processObservers) obs(win, 'started', button.id)

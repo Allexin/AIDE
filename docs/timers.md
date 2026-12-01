@@ -19,7 +19,8 @@ failure, never treated as success.
 | `PtyManager.submitPastedInput` (`ECHO_TIMEOUT_MS`) | 2 s | the CLI rendering a bracketed paste before Enter is sent | logs and submits anyway |
 | `antigravity.preloadAntigravityMcp` (`PRELOAD_*_WAIT_MS`) | 0.5–4 s | Antigravity TUI startup settling, `/mcp` echo, MCP overlay listing `aide`, and `Esc` closing the overlay (temporary workaround for a known Antigravity CLI issue where workspace MCP servers do not attach until `/mcp` or turn 2) | advances to the next step / sends `Esc` so the overlay is never left open |
 | `PtyManager.closeTabAndWaitExit` (`EXIT_TIMEOUT_MS`) | 5 s | the PTY's `onExit` before a session is resumed again | `pty-restart-exit-timeout` diagnostics event, resume proceeds |
-| `toolbar/processManager.forceKill` (`KILL_TIMEOUT_MS`) | 5 s | `taskkill` and the process `exit` | the restart proceeds |
+| `toolbar/processManager.killProcessTree` (`POSIX_GRACE_MS`) | 2 s | process `exit` after `SIGTERM` to its process group on POSIX | escalates to `SIGKILL` |
+| `toolbar/processManager.killProcessTree` (`KILL_TIMEOUT_MS`) | 5 s | `taskkill` (Windows) or process-group termination (POSIX) and the process `exit` | the restart proceeds |
 | `pipeline/processRunner` | per call | the child process | process is killed, `process-timeout` event |
 | `pipeline/mcp/tools` wait, `pipelineServer` wait | per request | a significant pipeline event | returns a `timeout` result to the caller. The MCP wait's limit (50 min) is also the point: it is under the 1-hour prompt-cache lifetime, so the tick keeps the waiting agent's cache warm (`docs/plan-mode-spec.md`) |
 | `pipeline/plan/planService` Orchestrator call (`ORCHESTRATOR_TIMEOUT_MS`) | 15 min | the Orchestrator's answer | the plan holds and the Strategist is woken |
