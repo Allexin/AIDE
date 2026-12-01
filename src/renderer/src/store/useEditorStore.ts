@@ -4,6 +4,7 @@ import { usePanelStore } from './usePanelStore'
 interface EditorState {
   openFile: string | null // absolute OS path
   openRelativePath: string | null // forward-slash relative path (for display)
+  previewBaseUrl: string | null // aide-preview://<token>/ for project media files
   editorConfig: EditorConfig | null // Monaco editor options from app config
   /** Per-project save mode override; null inherits editorConfig.saveMode. */
   projectSaveMode: EditorSaveMode | null
@@ -14,6 +15,7 @@ interface EditorState {
 
   openFileInEditor: (absolutePath: string, relativePath: string) => void
   closeEditor: () => void
+  setPreviewBaseUrl: (url: string | null) => void
   setEditorConfig: (config: EditorConfig) => void
   setProjectSaveMode: (mode: EditorSaveMode | null) => void
   setOpenDiffOnLoad: (val: boolean) => void
@@ -26,6 +28,7 @@ interface EditorState {
 export const useEditorStore = create<EditorState>((set, get) => ({
   openFile: null,
   openRelativePath: null,
+  previewBaseUrl: null,
   editorConfig: null,
   projectSaveMode: null,
   openDiffOnLoad: false,
@@ -49,6 +52,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     })
     usePanelStore.getState().setEditorVisible(false)
   },
+
+  setPreviewBaseUrl: (url: string | null) => set({ previewBaseUrl: url }),
 
   setEditorConfig: (config: EditorConfig) => set({ editorConfig: config }),
 

@@ -1,12 +1,21 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
+export type GalleryMode = 'hidden' | 'shown' | 'auto'
+
+export interface AssociatedApp {
+  id: string
+  name: string
+  exePath: string
+}
 
 export interface ProjectSettings {
   activePanelRatio: number
   editorSplitRatio?: number
   collapsedWidthPx: number
   fileTreeWidth: number
+  galleryMode?: GalleryMode
+  galleryWidth?: number
   editorSaveMode?: EditorSaveMode
 }
 
@@ -88,7 +97,9 @@ export interface EditorAPI {
 
   getProjectPath: () => Promise<string | null>
   getProjectSettings: () => Promise<ProjectSettings>
+  getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
+  saveGallerySettings: (payload: { galleryMode?: GalleryMode; galleryWidth?: number }) => Promise<void>
   savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
   saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
@@ -209,6 +220,8 @@ export interface EditorAPI {
   // Shell / FS operations
   shellShowItemInFolder: (filePath: string) => Promise<void>
   shellOpenPath: (filePath: string) => Promise<void>
+  getAssociatedApps: (filePath: string) => Promise<AssociatedApp[]>
+  openWithApp: (filePath: string, appId: string) => Promise<{ ok: boolean; error?: string }>
   fsDeleteFile: (filePath: string) => Promise<void>
   fsTrashFile: (filePath: string) => Promise<void>
   fsRenameFile: (oldPath: string, newPath: string) => Promise<void>
@@ -296,7 +309,9 @@ const editorApi: EditorAPI = {
 
   getProjectPath: () => ipcRenderer.invoke('editor:get-project-path'),
   getProjectSettings: () => ipcRenderer.invoke('editor:get-project-settings'),
+  getPreviewBaseUrl: () => ipcRenderer.invoke('editor:get-preview-base-url'),
   saveFileTreeWidth: (width: number) => ipcRenderer.invoke('editor:save-file-tree-width', width),
+  saveGallerySettings: (payload) => ipcRenderer.invoke('editor:save-gallery-settings', payload),
   savePanelSplit: (payload) => ipcRenderer.invoke('editor:save-panel-split', payload),
   saveProjectSaveMode: (mode) => ipcRenderer.invoke('editor:save-project-save-mode', mode),
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => {
@@ -547,6 +562,8 @@ const editorApi: EditorAPI = {
   // Shell / FS operations
   shellShowItemInFolder: (filePath) => ipcRenderer.invoke('shell:show-item-in-folder', filePath),
   shellOpenPath: (filePath) => ipcRenderer.invoke('shell:open-path', filePath),
+  getAssociatedApps: (filePath) => ipcRenderer.invoke('shell:get-associated-apps', filePath),
+  openWithApp: (filePath, appId) => ipcRenderer.invoke('shell:open-with-app', filePath, appId),
   fsDeleteFile: (filePath) => ipcRenderer.invoke('fs:delete-file', filePath),
   fsTrashFile: (filePath) => ipcRenderer.invoke('fs:trash-file', filePath),
   fsRenameFile: (oldPath, newPath) => ipcRenderer.invoke('fs:rename-file', oldPath, newPath),

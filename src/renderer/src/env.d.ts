@@ -16,12 +16,21 @@ interface PickerAPI {
 }
 
 type EditorSaveMode = 'auto' | 'ask' | 'readonly'
+type GalleryMode = 'hidden' | 'shown' | 'auto'
+
+interface AssociatedApp {
+  id: string
+  name: string
+  exePath: string
+}
 
 interface ProjectSettings {
   activePanelRatio: number
   editorSplitRatio?: number
   collapsedWidthPx: number
   fileTreeWidth: number
+  galleryMode?: GalleryMode
+  galleryWidth?: number
   editorSaveMode?: EditorSaveMode
 }
 
@@ -181,7 +190,9 @@ interface EditorAPI {
 
   getProjectPath: () => Promise<string | null>
   getProjectSettings: () => Promise<ProjectSettings>
+  getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
+  saveGallerySettings: (payload: { galleryMode?: GalleryMode; galleryWidth?: number }) => Promise<void>
   savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
   saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
@@ -301,6 +312,8 @@ interface EditorAPI {
   // Shell / FS operations
   shellShowItemInFolder: (filePath: string) => Promise<void>
   shellOpenPath: (filePath: string) => Promise<void>
+  getAssociatedApps: (filePath: string) => Promise<AssociatedApp[]>
+  openWithApp: (filePath: string, appId: string) => Promise<{ ok: boolean; error?: string }>
   fsDeleteFile: (filePath: string) => Promise<void>
   fsTrashFile: (filePath: string) => Promise<void>
   fsRenameFile: (oldPath: string, newPath: string) => Promise<void>

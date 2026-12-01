@@ -642,8 +642,17 @@ function NodeItem({
 }: NodeItemProps): React.ReactElement {
   const [hovered, setHovered] = useState(false)
 
-  const { expandedDirs, dirContents, gitStatus, expandDir, collapseDir, selectFile, setContextMenu } =
-    useFileTreeStore()
+  const {
+    expandedDirs,
+    selectedDir,
+    dirContents,
+    gitStatus,
+    expandDir,
+    collapseDir,
+    selectDir,
+    selectFile,
+    setContextMenu
+  } = useFileTreeStore()
   const { openFile } = useEditorStore()
 
   const isDir = node.type === 'directory'
@@ -651,7 +660,7 @@ function NodeItem({
   const children: AnyNode[] =
     preloadedChildren ?? (isExpanded ? ((dirContents.get(node.path) as AnyNode[]) ?? []) : [])
 
-  const isSelected = openFile === node.path
+  const isSelected = isDir ? selectedDir === node.path : openFile === node.path
   const allChanged = gitStatus ? [...gitStatus.changed, ...gitStatus.untracked] : []
   const isChanged = isDir
     ? allChanged.some((p) => p.startsWith(node.relativePath + '/'))
@@ -660,10 +669,11 @@ function NodeItem({
         (p) => p.endsWith('/') && node.relativePath.startsWith(p)
       ) ?? false)
 
-  const bgColor = isSelected ? '#37373d' : hovered ? '#2a2d2e' : 'transparent'
+  const bgColor = isSelected ? (isDir ? '#2d333b' : '#37373d') : hovered ? '#2a2d2e' : 'transparent'
 
   const handleClick = (): void => {
     if (isDir) {
+      void selectDir(node.path)
       if (isModifiedOnly) return
       if (isExpanded) collapseDir(node.path)
       else expandDir(node.path)

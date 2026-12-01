@@ -6,6 +6,8 @@ interface PanelConfig {
   swapPanelsOnFocus: boolean
   collapsedWidthPx: number
   fileTreeWidthPx: number
+  galleryMode?: GalleryMode
+  galleryWidthPx?: number
   logPanelExpandedHeightPx: number
 }
 
@@ -15,6 +17,8 @@ interface PanelState {
   swapPanelsOnFocus: boolean
   collapsedWidthPx: number
   fileTreeWidthPx: number
+  galleryMode: GalleryMode
+  galleryWidthPx: number
   logPanelExpandedHeightPx: number
   // Runtime state
   editorVisible: boolean
@@ -33,6 +37,8 @@ interface PanelState {
   setActivePanelRatio: (ratio: number) => void
   setEditorSplitRatio: (ratio: number) => void
   setFileTreeWidth: (width: number) => void
+  setGalleryMode: (mode: GalleryMode) => void
+  setGalleryWidth: (width: number) => void
   setLogPanelHeight: (height: number) => void
   toggleLogPanel: () => void
 }
@@ -44,6 +50,8 @@ export const usePanelStore = create<PanelState>((set) => ({
   swapPanelsOnFocus: true,
   collapsedWidthPx: 20,
   fileTreeWidthPx: 220,
+  galleryMode: 'auto',
+  galleryWidthPx: 260,
   logPanelExpandedHeightPx: 200,
 
   // Runtime state
@@ -59,6 +67,8 @@ export const usePanelStore = create<PanelState>((set) => ({
       swapPanelsOnFocus: config.swapPanelsOnFocus,
       collapsedWidthPx: config.collapsedWidthPx,
       fileTreeWidthPx: config.fileTreeWidthPx,
+      galleryMode: config.galleryMode ?? 'auto',
+      galleryWidthPx: config.galleryWidthPx ?? 260,
       logPanelExpandedHeightPx: config.logPanelExpandedHeightPx
     }),
 
@@ -80,6 +90,8 @@ export const usePanelStore = create<PanelState>((set) => ({
   setEditorSplitRatio: (ratio: number) => set({ editorSplitRatio: ratio }),
 
   setFileTreeWidth: (width: number) => set({ fileTreeWidthPx: width }),
+  setGalleryMode: (mode: GalleryMode) => set({ galleryMode: mode }),
+  setGalleryWidth: (width: number) => set({ galleryWidthPx: width }),
   setLogPanelHeight: (height: number) => set({ logPanelExpandedHeightPx: height }),
   toggleLogPanel: () => set((state) => ({ logPanelExpanded: !state.logPanelExpanded }))
 }))

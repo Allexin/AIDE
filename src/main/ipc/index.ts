@@ -1,9 +1,11 @@
 import { ipcMain, dialog, shell, BrowserWindow } from 'electron'
 import { AIDE_MCP_KEY, aideMcpEnabled, aideMcpField } from '../aideMcp/launch'
 import { currentAccountDisplay } from '../accounts/accountInfo'
-import { existsSync, readdirSync, readFileSync, writeFileSync, statSync, promises as fsAsync } from 'fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, writeFileSync, statSync, promises as fsAsync } from 'fs'
 import { join } from 'path'
 import { spawn } from 'child_process'
+import { getMediaKind, isBinaryMediaKind, type GalleryMode } from '../../shared/mediaTypes'
+import { getAssociatedApps, openFileWithApp } from '../shell/associatedApps'
 import { removeRecentProject, getAppState, loadOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
 import { getAppConfig, getToolConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
 import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, UpdatesConfig } from '../config/appConfig'
@@ -63,6 +65,7 @@ import { thinkingRegistry } from '../thinking/thinkingRegistry'
 import { accountLoadedByUser } from '../accounts/accountSwitch'
 import { tabActivity } from '../pty/tabActivity'
 import { EVENT_MESSAGES_FIELD, EVENT_MESSAGES_KEY, eventMessagesEnabled } from '../pipeline/eventRelay'
+import { viewerService } from '../viewer/viewerService'
 
 // Helper: spawn one git subcommand, stream stdout/stderr lines, return success/error.
 function runGitSubcommand(
@@ -241,6 +244,42 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       }
     }
   })
+
+  // ── Editor: preview base URL for serving project media files ──────────────────
+  ipcMain.handle('editor:get-preview-base-url', (event) => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    if (!senderWin) return null
+
+    for (const [projectPath, win] of openProjects) {
+      if (win === senderWin) {
+        return viewerService.getPreviewBaseUrl(projectPath)
+      }
+    }
+    return null
+  })
+
+  // ── Editor: save gallery mode / width to project settings ─────────────────────
+  ipcMain.handle(
+    'editor:save-gallery-settings',
+    (event, payload: { galleryMode?: GalleryMode; galleryWidth?: number }) => {
+      const senderWin = BrowserWindow.fromWebContents(event.sender)
+      if (!senderWin) return
+
+      for (const [projectPath, win] of openProjects) {
+        if (win === senderWin) {
+          const s = readProjectSettings(projectPath)
+          if (payload.galleryMode === 'hidden' || payload.galleryMode === 'shown' || payload.galleryMode === 'auto') {
+            s.galleryMode = payload.galleryMode
+          }
+          if (typeof payload.galleryWidth === 'number' && Number.isFinite(payload.galleryWidth)) {
+            s.galleryWidth = payload.galleryWidth
+          }
+          writeProjectSettings(projectPath, s)
+          return
+        }
+      }
+    }
+  )
 
   // ── Editor: save log panel height to app config ────────────────────────────────
   ipcMain.handle('editor:save-log-panel-height', (_event, height: number) => {
@@ -861,13 +900,29 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Editor: read file sync (content + mtime + size) ────────────────────────────
   ipcMain.on('editor:read-file-sync', (event, filePath: string) => {
     try {
-      const buf = readFileSync(filePath)
       const stat = statSync(filePath)
-      // Detect binary: null byte anywhere in first 512 bytes
-      const probe = buf.subarray(0, 512)
-      const isBinary = probe.includes(0)
-      const content = isBinary ? '' : buf.toString('utf-8')
-      event.returnValue = { content, mtime: stat.mtimeMs, size: stat.size, isBinary }
+      // Fast path for known binary media (images, audio, video, pdf): skip reading into memory
+      if (isBinaryMediaKind(getMediaKind(filePath))) {
+        event.returnValue = { content: '', mtime: stat.mtimeMs, size: stat.size, isBinary: true }
+        return
+      }
+      // Probe first 512 bytes for a NUL byte before reading the whole file
+      const probeLen = Math.min(512, stat.size)
+      if (probeLen > 0) {
+        const probe = Buffer.allocUnsafe(probeLen)
+        const fd = openSync(filePath, 'r')
+        try {
+          readSync(fd, probe, 0, probeLen, 0)
+        } finally {
+          closeSync(fd)
+        }
+        if (probe.includes(0)) {
+          event.returnValue = { content: '', mtime: stat.mtimeMs, size: stat.size, isBinary: true }
+          return
+        }
+      }
+      const content = readFileSync(filePath, 'utf-8')
+      event.returnValue = { content, mtime: stat.mtimeMs, size: stat.size, isBinary: false }
     } catch (err) {
       event.returnValue = { error: (err as Error).message }
     }
@@ -1138,6 +1193,16 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Shell: open with default application (file) or Explorer (folder) ──────────
   ipcMain.handle('shell:open-path', (_event, filePath: string) => {
     shell.openPath(filePath)
+  })
+
+  // ── Shell: discover Windows associated applications for a file ────────────────
+  ipcMain.handle('shell:get-associated-apps', async (_event, filePath: string) => {
+    return getAssociatedApps(filePath)
+  })
+
+  // ── Shell: open file with a specific discovered associated application ────────
+  ipcMain.handle('shell:open-with-app', (_event, filePath: string, appId: string) => {
+    return openFileWithApp(filePath, appId)
   })
 
   // ── FS: delete file permanently ───────────────────────────────────────────────

@@ -4,6 +4,8 @@ import { logManager } from './useLogStore'
 
 interface FileTreeState {
   projectPath: string | null
+  /** Currently selected directory shown in the Folder Gallery column (defaults to projectPath). */
+  selectedDir: string | null
   // Each loaded directory maps to its direct children (sorted by main process)
   dirContents: Map<string, TreeNode[]>
   expandedDirs: Set<string>
@@ -11,6 +13,8 @@ interface FileTreeState {
   modifiedOnly: boolean
   filterQuery: string
   fileIndexRevision: number
+  /** Incremented on FS changes to bust cached image/media thumbnails in Gallery. */
+  fsRevision: number
   contextMenu: { x: number; y: number; filePath: string; relativePath: string; isDir: boolean } | null
   loading: boolean
   newFileDraft: { parentPath: string; name: string } | null
@@ -18,6 +22,7 @@ interface FileTreeState {
   init: (projectPath: string) => Promise<void>
   expandDir: (dirPath: string) => Promise<void>
   collapseDir: (dirPath: string) => void
+  selectDir: (dirPath: string) => Promise<void>
   selectFile: (node: TreeNode) => void
   toggleModifiedOnly: () => void
   setFilterQuery: (query: string) => void
@@ -30,18 +35,20 @@ interface FileTreeState {
 
 export const useFileTreeStore = create<FileTreeState>((set, get) => ({
   projectPath: null,
+  selectedDir: null,
   dirContents: new Map(),
   expandedDirs: new Set(),
   gitStatus: null,
   modifiedOnly: false,
   filterQuery: '',
   fileIndexRevision: 0,
+  fsRevision: 0,
   contextMenu: null,
   loading: false,
   newFileDraft: null,
 
   init: async (projectPath: string) => {
-    set({ projectPath, loading: true, dirContents: new Map(), expandedDirs: new Set() })
+    set({ projectPath, selectedDir: projectPath, loading: true, dirContents: new Map(), expandedDirs: new Set() })
 
     const [rootNodes, gitStatus] = await Promise.all([
       window.editorApi.readDir(projectPath),
@@ -83,6 +90,20 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
     set({ expandedDirs: newExpanded })
   },
 
+  selectDir: async (dirPath: string) => {
+    set({ selectedDir: dirPath })
+    if (!get().dirContents.has(dirPath)) {
+      try {
+        const children = await window.editorApi.readDir(dirPath)
+        const newContents = new Map(get().dirContents)
+        newContents.set(dirPath, children)
+        set({ dirContents: newContents })
+      } catch {
+        // Directory may have been removed
+      }
+    }
+  },
+
   selectFile: (node: TreeNode) => {
     useEditorStore.getState().openFileInEditor(node.path, node.relativePath)
   },
@@ -91,11 +112,13 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
   setFilterQuery: (filterQuery) => set({ filterQuery }),
 
   refresh: async () => {
-    const { projectPath, expandedDirs, dirContents } = get()
+    const { projectPath, expandedDirs, selectedDir, dirContents } = get()
     if (!projectPath) return
 
-    // Re-read root and all currently expanded directories
-    const dirsToRead = [projectPath, ...Array.from(expandedDirs)]
+    // Re-read root, selectedDir, and all currently expanded directories
+    const dirsToRead = Array.from(
+      new Set([projectPath, ...(selectedDir ? [selectedDir] : []), ...Array.from(expandedDirs)])
+    )
     const newContents = new Map<string, TreeNode[]>()
 
     await Promise.all(
@@ -124,13 +147,13 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
       )
     }
 
-    set({ dirContents: newContents, gitStatus })
+    set((s) => ({ dirContents: newContents, gitStatus, fsRevision: s.fsRevision + 1 }))
   },
 
   updateGitStatus: (status: GitStatusResult) => set({ gitStatus: status }),
 
   handleFsChange: async (event: { path: string }) => {
-    const { dirContents, expandedDirs, projectPath } = get()
+    const { expandedDirs, selectedDir, projectPath } = get()
     if (!projectPath) return
 
     const changedPath = event.path
@@ -138,14 +161,14 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
     const parentDir = lastSep > 0 ? changedPath.substring(0, lastSep) : projectPath
 
     // Only update directories that are currently loaded/visible
-    const isLoaded = parentDir === projectPath || expandedDirs.has(parentDir)
+    const isLoaded = parentDir === projectPath || expandedDirs.has(parentDir) || parentDir === selectedDir
     if (!isLoaded) return
 
     try {
       const newChildren = await window.editorApi.readDir(parentDir)
       const newContents = new Map(get().dirContents)
       newContents.set(parentDir, newChildren)
-      set({ dirContents: newContents })
+      set((s) => ({ dirContents: newContents, fsRevision: s.fsRevision + 1 }))
 
       // Close editor if the open file no longer exists in this directory
       const { openFile, closeEditor } = useEditorStore.getState()
@@ -163,7 +186,12 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
       newExpanded.delete(parentDir)
       const newContents = new Map(get().dirContents)
       newContents.delete(parentDir)
-      set({ dirContents: newContents, expandedDirs: newExpanded })
+      set((s) => ({
+        dirContents: newContents,
+        expandedDirs: newExpanded,
+        selectedDir: s.selectedDir === parentDir ? projectPath : s.selectedDir,
+        fsRevision: s.fsRevision + 1
+      }))
 
       const { openFile, closeEditor } = useEditorStore.getState()
       if (openFile?.startsWith(parentDir)) closeEditor()

@@ -2,6 +2,7 @@ import { join } from 'path'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { ensureProjectUserDirectory, getProjectUserPath } from './projectUserData'
 import type { FeatureLayer } from '../../shared/features'
+import type { GalleryMode } from '../../shared/mediaTypes'
 import type { EditorSaveMode } from './appConfig'
 
 export interface ProjectSettings {
@@ -10,6 +11,10 @@ export interface ProjectSettings {
   editorSplitRatio?: number
   collapsedWidthPx: number
   fileTreeWidth: number
+  /** Folder Gallery column visibility mode: hidden, shown, or auto (show when folder has media). */
+  galleryMode?: GalleryMode
+  /** Folder Gallery column width in pixels. */
+  galleryWidth?: number
   /** Per-project save mode override; absent inherits global EditorConfig.saveMode. */
   editorSaveMode?: EditorSaveMode
   /** The personal layer of the feature switches (src/shared/features.ts); absent when it sets none. */

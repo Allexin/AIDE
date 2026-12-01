@@ -1,10 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Editor, { DiffEditor, OnMount } from '@monaco-editor/react'
 import type * as MonacoNS from 'monaco-editor'
 import '../../monacoSetup'
 import { useEditorStore } from '../../store/useEditorStore'
 import { usePanelStore } from '../../store/usePanelStore'
+import { useFileTreeStore } from '../../store/useFileTreeStore'
 import { logManager } from '../../store/useLogStore'
+import BinaryViewer, { type BinaryViewKind } from '../editor/BinaryViewer'
+import { formatFileSize, getMediaKind, isBinaryMediaKind, isMarkdownFile } from '../../../../shared/mediaTypes'
 
 const LOG_CH = 'Editor Debug'
 function editorLog(msg: string): void {
@@ -320,6 +323,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
   const {
     openFile,
     openRelativePath,
+    previewBaseUrl,
     editorConfig,
     projectSaveMode,
     openDiffOnLoad,
@@ -384,6 +388,75 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     reason: 'identical' | 'untracked'
     source: 'button' | 'context'
   } | null>(null)
+  const [binaryView, setBinaryView] = useState<{ kind: BinaryViewKind; size: number; mtime: number } | null>(null)
+  const binaryViewRef = useRef<{ kind: BinaryViewKind; size: number; mtime: number } | null>(null)
+  binaryViewRef.current = binaryView
+  const [previewMode, setPreviewMode] = useState<'preview' | 'code'>('preview')
+  const [markdownPreviewContent, setMarkdownPreviewContent] = useState<string>('')
+  const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null)
+
+  const isDualMode = binaryView?.kind === 'svg' || binaryView?.kind === 'markdown'
+  const isShowingBinary = binaryView !== null && !(isDualMode && previewMode === 'code')
+
+  // ── Sibling navigation for previewed files (← / →) ──────────────────────────
+  const dirContents = useFileTreeStore((s) => s.dirContents)
+  const siblings = useMemo((): TreeNode[] => {
+    if (!openFile || !binaryView) return []
+    const lastSep = Math.max(openFile.lastIndexOf('/'), openFile.lastIndexOf('\\'))
+    if (lastSep <= 0) return []
+    const parentDir = openFile.slice(0, lastSep)
+    const nodes = (dirContents.get(parentDir) ?? []).filter((n) => n.type === 'file')
+    if (nodes.length === 0) return []
+    const kind = binaryView.kind
+    if (kind === 'image' || kind === 'svg') {
+      return nodes.filter((n) => {
+        const mk = getMediaKind(n.name)
+        return mk === 'image' || mk === 'svg'
+      })
+    }
+    if (kind === 'audio' || kind === 'video') {
+      return nodes.filter((n) => getMediaKind(n.name) === kind)
+    }
+    if (kind === 'markdown') {
+      return nodes.filter((n) => isMarkdownFile(n.name))
+    }
+    return nodes
+  }, [openFile, binaryView, dirContents])
+
+  const siblingIndex = useMemo(
+    () => (openFile ? siblings.findIndex((n) => n.path === openFile) : -1),
+    [siblings, openFile]
+  )
+
+  const stepSibling = useCallback(
+    (delta: -1 | 1) => {
+      if (siblings.length <= 1 || siblingIndex < 0) return
+      const nextIdx = (siblingIndex + delta + siblings.length) % siblings.length
+      const next = siblings[nextIdx]
+      if (next) openFileInEditor(next.path, next.relativePath)
+    },
+    [siblings, siblingIndex, openFileInEditor]
+  )
+
+  useEffect(() => {
+    if (!isShowingBinary || siblings.length <= 1) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      if (usePanelStore.getState().focusedPanel !== 'editor') return
+      const target = e.target as HTMLElement | null
+      if (target) {
+        const tag = target.tagName
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'AUDIO' || tag === 'VIDEO' || target.isContentEditable) {
+          return
+        }
+      }
+      e.preventDefault()
+      stepSibling(e.key === 'ArrowLeft' ? -1 : 1)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isShowingBinary, siblings.length, stepSibling])
 
   // ── Apply loaded content to Monaco ─────────────────────────────────────────
 
@@ -469,9 +542,22 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         return
       }
 
-      if (readResult.isBinary) {
-        editorLog(`loadFile: binary file detected, not opening in editor`)
-        useEditorStore.getState().closeEditor()
+      const mediaKind = getMediaKind(filePath)
+      if (isBinaryMediaKind(mediaKind) || readResult.isBinary) {
+        const kind: BinaryViewKind = mediaKind ?? 'binary'
+        editorLog(`loadFile: binary/media file (${kind}), opening in read-only viewer`)
+        loadedFileRef.current = filePath
+        loadedRelativePathRef.current = useEditorStore.getState().openRelativePath
+        diskContentRef.current = ''
+        diskMtimeRef.current = readResult.mtime
+        setDirty(false)
+        setDiffMode(false)
+        setImageDims(null)
+        setBinaryView({ kind, size: readResult.size, mtime: readResult.mtime })
+        useEditorStore.getState().setCursorPosition(null)
+        useEditorStore
+          .getState()
+          .setCurrentLanguage(kind === 'pdf' ? 'PDF' : kind.charAt(0).toUpperCase() + kind.slice(1))
         return
       }
 
@@ -482,6 +568,21 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         return
       }
 
+      const isMd = isMarkdownFile(filePath)
+      if (mediaKind === 'svg') {
+        setBinaryView({ kind: 'svg', size: readResult.size, mtime: readResult.mtime })
+        setPreviewMode('preview')
+        setImageDims(null)
+      } else if (isMd) {
+        setBinaryView({ kind: 'markdown', size: readResult.size, mtime: readResult.mtime })
+        setPreviewMode('preview')
+        setMarkdownPreviewContent(readResult.content)
+        setImageDims(null)
+      } else {
+        setBinaryView(null)
+        setImageDims(null)
+      }
+
       applyFileToEditor(filePath, readResult.content, readResult.mtime)
       setDiffMode(false)
 
@@ -489,6 +590,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       const shouldDiff = useEditorStore.getState().openDiffOnLoad
       if (shouldDiff) {
         setOpenDiffOnLoad(false)
+        if (mediaKind === 'svg' || isMd) setPreviewMode('code')
         loadDiff(filePath, readResult.content, 'context')
       }
     },
@@ -550,6 +652,10 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       setNoDiffState(null)
       setLargeFileSizeMb(null)
       pendingLargeFileRef.current = null
+      setBinaryView(null)
+      setImageDims(null)
+      setPreviewMode('preview')
+      setMarkdownPreviewContent('')
       useEditorStore.getState().setCursorPosition(null)
       useEditorStore.getState().setCurrentLanguage(null)
       return
@@ -628,6 +734,19 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       if (result.mtime <= diskMtimeRef.current) {
         editorLog(`onFsChanged ignored — mtime not advanced (${result.mtime} <= ${diskMtimeRef.current})`)
         return
+      }
+
+      // Binary/media files: silently refresh preview URL with new mtime
+      if (binaryViewRef.current && binaryViewRef.current.kind !== 'svg' && binaryViewRef.current.kind !== 'markdown') {
+        diskMtimeRef.current = result.mtime
+        setBinaryView({ kind: binaryViewRef.current.kind, size: result.size, mtime: result.mtime })
+        return
+      }
+      if (binaryViewRef.current?.kind === 'svg' || binaryViewRef.current?.kind === 'markdown') {
+        setBinaryView({ kind: binaryViewRef.current.kind, size: result.size, mtime: result.mtime })
+        if (binaryViewRef.current.kind === 'markdown' && !dirtyRef.current) {
+          setMarkdownPreviewContent(result.content)
+        }
       }
 
       if (conflictSuppressedRef.current) {
@@ -976,75 +1095,175 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
           {openRelativePath ? `${openRelativePath}${isDirty ? ' *' : ''}` : '— no file open —'}
         </span>
 
-        <button
-          title={isDirty ? 'Save file (Ctrl+S)' : 'No unsaved changes'}
-          disabled={!isDirty}
-          style={{
-            ...headerBtnStyle,
-            background: isDirty ? '#0e639c' : 'none',
-            borderColor: isDirty ? '#0e639c' : '#3d3d3d',
-            color: isDirty ? '#ffffff' : '#777777',
-            cursor: isDirty ? 'pointer' : 'default'
-          }}
-          onMouseDown={(e) => {
-            e.preventDefault()
-            e.stopPropagation()
-          }}
-          onClick={(e) => {
-            e.stopPropagation()
-            handleManualSave()
-          }}
-        >
-          Save
-        </button>
+        {isDualMode && (
+          <button
+            title={
+              previewMode === 'preview'
+                ? 'Switch to source code'
+                : 'Switch to rendered preview'
+            }
+            style={{
+              ...headerBtnStyle,
+              background: previewMode === 'preview' ? '#0e639c' : 'none',
+              borderColor: previewMode === 'preview' ? '#0e639c' : '#3d3d3d',
+              color: previewMode === 'preview' ? '#ffffff' : '#cccccc'
+            }}
+            onMouseDown={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+            }}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (previewMode === 'code') {
+                setDiffMode(false)
+                if (binaryView?.kind === 'markdown') {
+                  setMarkdownPreviewContent(editorRef.current?.getValue() ?? diskContentRef.current)
+                }
+                setPreviewMode('preview')
+              } else {
+                setPreviewMode('code')
+              }
+            }}
+          >
+            {previewMode === 'preview' ? 'Code' : 'Preview'}
+          </button>
+        )}
 
-        <select
-          aria-label="Project save mode"
-          title={saveModeTooltip}
-          value={effectiveSaveMode}
-          onMouseDown={(e) => {
-            headerControlFocusedRef.current = true
-            e.stopPropagation()
-          }}
-          onBlur={() => {
-            headerControlFocusedRef.current = false
-          }}
-          onChange={(e) => {
-            headerControlFocusedRef.current = false
-            handleSaveModeChange(e.target.value as EditorSaveMode)
-          }}
-          style={{
-            background: '#252526',
-            border: '1px solid #3d3d3d',
-            color: '#cccccc',
-            fontSize: 12,
-            padding: '2px 5px',
-            borderRadius: 3,
-            lineHeight: 1.4,
-            cursor: 'pointer',
-            flexShrink: 0,
-            outline: 'none'
-          }}
-        >
-          <option value="ask">Ask</option>
-          <option value="auto">Auto</option>
-          <option value="readonly">Read-only</option>
-        </select>
+        {isShowingBinary && binaryView ? (
+          <>
+            {siblings.length > 1 && siblingIndex >= 0 && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+                <button
+                  title="Previous file (←)"
+                  style={{ ...headerBtnStyle, padding: '1px 6px' }}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    stepSibling(-1)
+                  }}
+                >
+                  ‹
+                </button>
+                <span style={{ fontSize: 11, color: '#999999', minWidth: 32, textAlign: 'center' }}>
+                  {siblingIndex + 1}/{siblings.length}
+                </span>
+                <button
+                  title="Next file (→)"
+                  style={{ ...headerBtnStyle, padding: '1px 6px' }}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    stepSibling(1)
+                  }}
+                >
+                  ›
+                </button>
+              </div>
+            )}
+            <span
+              style={{
+                fontSize: 11,
+                color: '#858585',
+                flexShrink: 0,
+                whiteSpace: 'nowrap'
+              }}
+            >
+              {imageDims ? `${imageDims.width} × ${imageDims.height} · ` : ''}
+              {formatFileSize(binaryView.size)}
+            </span>
+            <span
+              style={{
+                fontSize: 11,
+                color: '#9cdcfe',
+                background: '#252526',
+                border: '1px solid #3d3d3d',
+                borderRadius: 3,
+                padding: '1px 6px',
+                flexShrink: 0
+              }}
+            >
+              Read-only
+            </span>
+          </>
+        ) : (
+          <>
+            <button
+              title={isDirty ? 'Save file (Ctrl+S)' : 'No unsaved changes'}
+              disabled={!isDirty}
+              style={{
+                ...headerBtnStyle,
+                background: isDirty ? '#0e639c' : 'none',
+                borderColor: isDirty ? '#0e639c' : '#3d3d3d',
+                color: isDirty ? '#ffffff' : '#777777',
+                cursor: isDirty ? 'pointer' : 'default'
+              }}
+              onMouseDown={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+              }}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleManualSave()
+              }}
+            >
+              Save
+            </button>
 
-        <button
-          title={diffMode ? 'Back to editor' : 'View diff (HEAD vs disk)'}
-          style={headerBtnStyle}
-          onMouseDown={(e) => {
-            e.preventDefault()
-            e.stopPropagation()
-          }}
-          onClick={(e) => {
-            e.stopPropagation()
-            handleToggleDiff()
-          }}
-        >
-          {diffMode ? 'Edit' : 'Diff'}
-        </button>
+            <select
+              aria-label="Project save mode"
+              title={saveModeTooltip}
+              value={effectiveSaveMode}
+              onMouseDown={(e) => {
+                headerControlFocusedRef.current = true
+                e.stopPropagation()
+              }}
+              onBlur={() => {
+                headerControlFocusedRef.current = false
+              }}
+              onChange={(e) => {
+                headerControlFocusedRef.current = false
+                handleSaveModeChange(e.target.value as EditorSaveMode)
+              }}
+              style={{
+                background: '#252526',
+                border: '1px solid #3d3d3d',
+                color: '#cccccc',
+                fontSize: 12,
+                padding: '2px 5px',
+                borderRadius: 3,
+                lineHeight: 1.4,
+                cursor: 'pointer',
+                flexShrink: 0,
+                outline: 'none'
+              }}
+            >
+              <option value="ask">Ask</option>
+              <option value="auto">Auto</option>
+              <option value="readonly">Read-only</option>
+            </select>
+
+            <button
+              title={diffMode ? 'Back to editor' : 'View diff (HEAD vs disk)'}
+              style={headerBtnStyle}
+              onMouseDown={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+              }}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleToggleDiff()
+              }}
+            >
+              {diffMode ? 'Edit' : 'Diff'}
+            </button>
+          </>
+        )}
 
         <button
           title="Close file"
@@ -1062,14 +1281,14 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         </button>
       </div>
 
-      {/* ── Editor area — both Editor and DiffEditor always mounted ── */}
+      {/* ── Editor area — Monaco stays mounted; BinaryViewer overlays when active ── */}
       <div style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
         {/* Regular Monaco Editor */}
         <div
           style={{
             position: 'absolute',
             inset: 0,
-            display: diffMode ? 'none' : 'block'
+            display: isShowingBinary || diffMode ? 'none' : 'block'
           }}
         >
           <Editor
@@ -1086,7 +1305,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
           style={{
             position: 'absolute',
             inset: 0,
-            display: diffMode ? 'block' : 'none'
+            display: !isShowingBinary && diffMode ? 'block' : 'none'
           }}
         >
           <DiffEditor
@@ -1102,6 +1321,22 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
             }}
           />
         </div>
+
+        {/* Read-only Binary / Media Viewer */}
+        {isShowingBinary && binaryView && openFile && openRelativePath && (
+          <div style={{ position: 'absolute', inset: 0 }}>
+            <BinaryViewer
+              filePath={openFile}
+              relativePath={openRelativePath}
+              kind={binaryView.kind}
+              size={binaryView.size}
+              mtime={binaryView.mtime}
+              previewBaseUrl={previewBaseUrl}
+              markdownContent={binaryView.kind === 'markdown' ? markdownPreviewContent : undefined}
+              onDimensionsChange={setImageDims}
+            />
+          </div>
+        )}
       </div>
 
       {/* ── Dialogs ── */}

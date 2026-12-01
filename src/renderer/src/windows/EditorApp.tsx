@@ -6,7 +6,9 @@ import { useFileTreeStore } from '../store/useFileTreeStore'
 import { useToastStore } from '../store/useToastStore'
 import MainToolbar from '../components/layout/MainToolbar'
 import FileTreeColumn from '../components/layout/FileTreeColumn'
+import GalleryColumn from '../components/layout/GalleryColumn'
 import EditorPanel from '../components/layout/EditorPanel'
+import { isMediaFile } from '../../../shared/mediaTypes'
 import TerminalPanel from '../components/layout/TerminalPanel'
 import LogPanel from '../components/layout/LogPanel'
 import ThinkingPanel from '../components/thinking/ThinkingPanel'
@@ -27,6 +29,7 @@ export default function EditorApp(): React.ReactElement {
     editorSplitRatio,
     swapPanelsOnFocus,
     collapsedWidthPx,
+    galleryMode,
     editorVisible,
     terminalCollapsed,
     focusedPanel,
@@ -36,6 +39,9 @@ export default function EditorApp(): React.ReactElement {
     setEditorSplitRatio
   } = usePanelStore()
 
+  const selectedDir = useFileTreeStore((s) => s.selectedDir)
+  const dirContents = useFileTreeStore((s) => s.dirContents)
+
   const centerAreaRef = useRef<HTMLDivElement>(null)
   const splitDraggingRef = useRef(false)
   const disabledSwapOnDragRef = useRef(false)
@@ -44,11 +50,12 @@ export default function EditorApp(): React.ReactElement {
   // Load config from main process, initialize panel store and file tree store
   useEffect(() => {
     async function init(): Promise<void> {
-      const [projectSettings, appConfig, projectPath, reasoningConfig] = await Promise.all([
+      const [projectSettings, appConfig, projectPath, reasoningConfig, previewBaseUrl] = await Promise.all([
         window.editorApi.getProjectSettings(),
         window.editorApi.getConfig(),
         window.editorApi.getProjectPath(),
-        window.editorApi.getReasoningConfig()
+        window.editorApi.getReasoningConfig(),
+        window.editorApi.getPreviewBaseUrl()
       ])
       setShowReasoningPanel(reasoningConfig.showPanel)
       initFromConfig({
@@ -57,8 +64,11 @@ export default function EditorApp(): React.ReactElement {
         swapPanelsOnFocus: appConfig.editor.swapPanelsOnFocus,
         collapsedWidthPx: projectSettings.collapsedWidthPx,
         fileTreeWidthPx: projectSettings.fileTreeWidth,
+        galleryMode: projectSettings.galleryMode,
+        galleryWidthPx: projectSettings.galleryWidth,
         logPanelExpandedHeightPx: appConfig.ui.logPanelExpandedHeightPx
       })
+      useEditorStore.getState().setPreviewBaseUrl(previewBaseUrl)
       useEditorStore.getState().setEditorConfig(appConfig.editor)
       useEditorStore.getState().setProjectSaveMode(projectSettings.editorSaveMode ?? null)
       if (projectPath) {
@@ -188,6 +198,11 @@ export default function EditorApp(): React.ReactElement {
     terminalStyle = { flex: 1, minWidth: 0, overflow: 'hidden' }
   }
 
+  const selectedDirHasMedia =
+    selectedDir !== null &&
+    (dirContents.get(selectedDir) ?? []).some((n) => n.type === 'file' && isMediaFile(n.name))
+  const galleryVisible = galleryMode === 'shown' || (galleryMode === 'auto' && selectedDirHasMedia)
+
   return (
     <div
       style={{
@@ -200,9 +215,10 @@ export default function EditorApp(): React.ReactElement {
     >
       <MainToolbar />
 
-      {/* Main content row: file tree + center area */}
+      {/* Main content row: file tree + optional gallery column + center area */}
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <FileTreeColumn />
+        {galleryVisible && <GalleryColumn />}
 
         {/* Center area: editor (left) + splitter + terminal (right); the pipeline view is a terminal-panel tab */}
         <div ref={centerAreaRef} style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>

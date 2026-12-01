@@ -12,7 +12,7 @@ import { getProjectUserPath } from '../config/projectUserData'
 import { getAppConfig } from '../config/appConfig'
 import { mkdirSync, writeFileSync } from 'fs'
 import { dirname, relative, sep } from 'path'
-import { addPreviewServedObserver, previewUrl, registerPreviewRoot, revokePreviewRoot, type PreviewTokens } from './previewProtocol'
+import { addPreviewServedObserver, previewBase, previewUrl, registerPreviewRoot, revokePreviewRoot, type PreviewTokens } from './previewProtocol'
 
 /**
  * The file viewer (docs/file-viewer-spec.md): snapshots per shown file, the window of each
@@ -151,6 +151,12 @@ class ViewerService {
   /** Unsent comments in the project's viewer: closing the project asks first. */
   pendingComments(projectPath: string): number {
     return this.projects.get(fold(projectPath))?.pending ?? 0
+  }
+
+  /** Offline `aide-preview://<token>/` base URL for serving project media files in the editor. */
+  getPreviewBaseUrl(projectPath: string): string | null {
+    const p = this.projects.get(fold(projectPath))
+    return p ? previewBase(p.tokens.offline) : null
   }
 
   tabClosed(projectPath: string, tabId: string): void {

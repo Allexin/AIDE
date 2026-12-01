@@ -4,6 +4,7 @@ import { useFileTreeStore } from '../../store/useFileTreeStore'
 import { useToastStore } from '../../store/useToastStore'
 import FileTree from '../filetree/FileTree'
 import CommitDialog from '../git/CommitDialog'
+import { nextGalleryMode } from './GalleryColumn'
 
 const MIN_WIDTH = 120
 const MAX_WIDTH = 600
@@ -29,7 +30,22 @@ function FileTreeToolbar(): React.ReactElement {
     filterQuery,
     setFilterQuery
   } = useFileTreeStore()
+  const { galleryMode, setGalleryMode } = usePanelStore()
   const [commitOpen, setCommitOpen] = useState(false)
+
+  const handleCycleGalleryMode = (): void => {
+    const next = nextGalleryMode(galleryMode)
+    setGalleryMode(next)
+    void window.editorApi.saveGallerySettings({ galleryMode: next })
+  }
+
+  const galleryTitle =
+    galleryMode === 'auto'
+      ? 'Folder Gallery: Auto (opens for folders with media). Click for Always Shown.'
+      : galleryMode === 'shown'
+        ? 'Folder Gallery: Shown (always visible). Click to Hide.'
+        : 'Folder Gallery: Hidden. Click for Auto.'
+  const galleryShort = galleryMode === 'auto' ? 'Auto' : galleryMode === 'shown' ? 'On' : 'Off'
 
   const handleCommitClick = (): void => {
     if (!gitStatus?.available) {
@@ -74,6 +90,27 @@ function FileTreeToolbar(): React.ReactElement {
           {/* Commit */}
           <button title="Commit" onClick={handleCommitClick} style={toolbarBtnStyle}>
             ◎
+          </button>
+
+          {/* Folder Gallery 3-state toggle: Auto / Shown / Hidden */}
+          <button
+            title={galleryTitle}
+            onClick={handleCycleGalleryMode}
+            style={{
+              ...toolbarBtnStyle,
+              marginLeft: 'auto',
+              fontSize: 11,
+              padding: '2px 6px',
+              border: '1px solid #3d3d3d',
+              color:
+                galleryMode === 'shown'
+                  ? '#75beff'
+                  : galleryMode === 'auto'
+                    ? '#cccccc'
+                    : '#777777'
+            }}
+          >
+            ⊞ {galleryShort}
           </button>
         </div>
 
