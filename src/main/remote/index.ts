@@ -20,7 +20,9 @@ import { addFsChangeObserver, addGitStatusObserver } from '../filetree/watcher'
 import { logEvent } from '../diagnostics'
 import { runGitStatus } from '../filetree/gitStatus'
 import type { HistoryEntry } from '../pty/cliTools/types'
-import { pipelineView, planService } from '../pipeline'
+import { agentMessaging, peerStore, pipelineView, planService } from '../pipeline'
+import { PairingRateLimiter } from './peerStore'
+import { checkSharedPinQuery, getClientIp, handlePeerEndpoint, handleSharedPinAuth, requireLoopback } from './peerEndpoints'
 import { buildRemotePlanView } from './planView'
 import type { RunSnapshot } from '../pipeline/manager'
 import type { AnswerAction, RunControl } from '../pipeline/viewService'
@@ -128,6 +130,7 @@ export class RemoteServer {
   private aggregatorWss: WebSocketServer | null = null
   private registry = new Map<string, RegistryEntry>()
   private sessions = new Map<string, number>()   // sessionToken → expiry timestamp
+  private pairingLimiter = new PairingRateLimiter()
   private lastUnauthNotify = 0
   private cleanupInterval: ReturnType<typeof setInterval> | null = null
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null
@@ -195,7 +198,7 @@ export class RemoteServer {
       logEvent('remote-own-wss-error', { message: err?.message ?? String(err) }, 'warn')
     })
 
-    this.ownServer.listen(0, () => {
+    this.ownServer.listen(0, '127.0.0.1', () => {
       this.ownPort = (this.ownServer!.address() as { port: number }).port
       this.connectToAggregator()
     })
@@ -660,6 +663,7 @@ export class RemoteServer {
       for (const [token, expiry] of this.sessions) {
         if (now > expiry) this.sessions.delete(token)
       }
+      this.pairingLimiter.cleanup()
     }, 15000)
   }
 
@@ -737,27 +741,17 @@ export class RemoteServer {
 
   // --- Aggregator HTTP handler (port 3847) ---
 
+  private createBrowserSession(): string {
+    const token = randomUUID()
+    this.sessions.set(token, Date.now() + SESSION_TTL)
+    return token
+  }
+
   private handleAggAuth(req: http.IncomingMessage, res: http.ServerResponse): void {
-    let body = ''
-    req.on('data', (chunk: Buffer) => { body += chunk.toString() })
-    req.on('end', () => {
-      try {
-        const data = JSON.parse(body) as { pin?: string }
-        if (validatePin(String(data.pin ?? ''))) {
-          const token = randomUUID()
-          this.sessions.set(token, Date.now() + SESSION_TTL)
-          res.writeHead(200, {
-            'Content-Type': 'application/json',
-            'Set-Cookie': `aide-session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`
-          })
-          res.end(JSON.stringify({ ok: true }))
-        } else {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: false }))
-        }
-      } catch {
-        res.writeHead(400); res.end()
-      }
+    handleSharedPinAuth(req, res, {
+      rateLimiter: this.pairingLimiter,
+      validatePin,
+      createSession: () => this.createBrowserSession()
     })
   }
 
@@ -863,18 +857,31 @@ export class RemoteServer {
       return
     }
 
+    // Remote peer pairing & authenticated cross-PC agent endpoints (PIN / Bearer auth).
+    if (
+      handlePeerEndpoint(req, res, path, {
+        peerStore,
+        rateLimiter: this.pairingLimiter,
+        validatePin,
+        listMachineAgents: () => agentMessaging.listMachineAgents(),
+        deliverFromRemotePeer: (payload, peerName) => agentMessaging.deliverFromRemotePeer(payload, peerName)
+      })
+    ) {
+      return
+    }
+
     // PIN in URL (from QR code) → create session and serve picker immediately.
     // No redirect: SameSite=Strict cookies are blocked on follow-redirects
     // initiated from cross-site contexts (QR scan, external navigation).
     const pinParam = urlObj.searchParams.get('pin')
-    if (pinParam && validatePin(pinParam)) {
-      const sessionToken = randomUUID()
-      this.sessions.set(sessionToken, Date.now() + SESSION_TTL)
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Set-Cookie': `aide-session=${sessionToken}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`
+    if (
+      checkSharedPinQuery(req, res, pinParam, {
+        rateLimiter: this.pairingLimiter,
+        validatePin,
+        createSession: () => this.createBrowserSession(),
+        pickerHtml: PICKER_HTML
       })
-      res.end(PICKER_HTML)
+    ) {
       return
     }
 
@@ -1196,7 +1203,8 @@ export class RemoteServer {
       return
     }
 
-    if (url === '/api/regenerate-pin' && req.method === 'POST') {
+    if (path === '/api/regenerate-pin' && req.method === 'POST') {
+      if (!requireLoopback(req, res)) return
       this.pin = regeneratePin(this.pinPath)
       const urls = this.getConnectionUrls()
       Promise.all(
@@ -1211,7 +1219,8 @@ export class RemoteServer {
       return
     }
 
-    if (url === '/connect' || url.startsWith('/connect?')) {
+    if (path === '/connect') {
+      if (!requireLoopback(req, res)) return
       const remoteHost = getAppConfig().remote.remoteHost.trim()
       const localUrls = this.getConnectionUrls()
       const baseUrls = remoteHost
@@ -1449,7 +1458,11 @@ export class RemoteServer {
         const msg = JSON.parse(raw.toString()) as Record<string, unknown>
 
         if (!authenticated) {
-          if (msg.type === 'auth' && validatePin(String(msg.token ?? ''))) {
+          const wsIp = getClientIp(req)
+          const outcome = msg.type === 'auth'
+            ? this.pairingLimiter.attempt(wsIp, () => validatePin(String(msg.token ?? '')))
+            : 'invalid'
+          if (outcome === 'allowed') {
             authenticated = true
             if (projectPath) this.fileWatchers.set(ws, projectPath)
             send({ type: 'auth-ok' })

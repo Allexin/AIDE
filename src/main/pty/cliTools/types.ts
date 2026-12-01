@@ -334,6 +334,10 @@ export interface AgentDeliverSender {
   toolId: string | null
   toolName: string | null
   title: string | null
+  /** Remote hostname / peer name when the message originated from another PC. */
+  host?: string
+  /** Optional `@<peer>:<projectKey>:<tabId>` address for replying directly to a remote sender. */
+  replyTo?: string
 }
 
 export interface AgentDeliverContext {

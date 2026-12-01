@@ -30,6 +30,7 @@ import { TaskService } from '../tasks/taskService'
 import { isTrackerPath } from '../tasks/taskStore'
 import { ptyRegistry } from '../pty/registry'
 import { AgentMessagingService } from '../agents/agentMessaging'
+import { PeerStore, REMOTE_PEERS_FILENAME } from '../remote/peerStore'
 import { addFsChangeObserver } from '../filetree/watcher'
 import { projectFeatures } from '../config/features'
 import { featureBusyReason } from './featureBusy'
@@ -101,13 +102,17 @@ export const taskService = new TaskService({
   runActive: (projectPath) => pipelineManager.activeRun(projectPath) !== null
 })
 
-/** Inter-agent discovery and messaging across local and peer AIDE windows. */
+/** Paired remote AIDE peers stored in userData (`remote-peers.json`). */
+export const peerStore = new PeerStore(() => join(app.getPath('userData'), REMOTE_PEERS_FILENAME))
+
+/** Inter-agent discovery and messaging across local windows and paired remote peers. */
 export const agentMessaging = new AgentMessagingService({
   managers: () => ptyRegistry.values(),
   agentsEnabled: (projectPath) => projectFeatures(projectPath).agents,
   tabTasks: (projectPath) => projectFeatures(projectPath).tracker ? taskService.tabTasks(projectPath) : {},
   runtimeDir,
-  localPort: () => pipelineServer.getPort()
+  localPort: () => pipelineServer.getPort(),
+  peerStore
 })
 
 /** Whether a tab id names a terminal tab open in this AIDE. */
@@ -201,7 +206,7 @@ export async function startPipelineServer(): Promise<void> {
           features,
           viewShow: (projectPath, tabId, args) => viewerService.show(projectPath, tabId, args),
           agents: {
-            list: (projectPath, tabId, scope) => agentMessaging.listAgents(projectPath, tabId, scope),
+            list: (projectPath, tabId, scope) => agentMessaging.listAgentsWithPeers(projectPath, tabId, scope),
             send: (projectPath, tabId, to, message) => agentMessaging.sendMessage(projectPath, tabId, to, message)
           }
         }))
