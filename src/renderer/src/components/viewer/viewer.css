@@ -24,6 +24,69 @@
   min-height: 32px;
 }
 .vw-path { font-weight: 600; color: #e0e0e0; overflow: hidden; text-overflow: ellipsis; min-width: 60px; }
+.vw-history { display: inline-flex; align-items: center; gap: 4px; position: relative; min-width: 0; max-width: 55%; }
+.vw-header button.vw-hist-btn { padding: 2px 6px; flex-shrink: 0; }
+.vw-header button.vw-path-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  background: transparent;
+  border-color: transparent;
+  padding: 2px 6px;
+  text-align: left;
+}
+.vw-header button.vw-path-btn:hover:not(:disabled) { background: #333; border-color: #444; }
+.vw-hist-count { color: #888; font-size: 11px; flex-shrink: 0; }
+.vw-hist-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  width: 420px;
+  max-width: 80vw;
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  background: #252526;
+  border: 1px solid #454545;
+  border-radius: 4px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+}
+.vw-hist-filter {
+  margin: 6px;
+  padding: 4px 8px;
+  background: #1e1e1e;
+  color: #ddd;
+  border: 1px solid #3c3c3c;
+  border-radius: 3px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.vw-hist-filter:focus { outline: none; border-color: #0e639c; }
+.vw-hist-list { overflow-y: auto; padding: 2px 0 6px; }
+.vw-hist-item {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: #d4d4d4;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12px;
+}
+.vw-header .vw-hist-item { background: transparent; border: none; border-radius: 0; padding: 5px 10px; }
+.vw-header .vw-hist-item:hover { background: #2a2d2e; }
+.vw-header .vw-hist-item.active { background: #094771; color: #fff; }
+.vw-hist-name { font-weight: 600; flex-shrink: 0; }
+.vw-hist-dir { color: #888; font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.vw-header .vw-hist-item.active .vw-hist-dir { color: #c5e1f5; }
+.vw-hist-empty { padding: 10px 12px; color: #777; font-size: 12px; }
 .vw-range { color: #9cdcfe; font-size: 12px; overflow: hidden; text-overflow: ellipsis; max-width: 30%; }
 .vw-spacer { flex: 1; }
 .vw-status { color: #888; font-size: 12px; }

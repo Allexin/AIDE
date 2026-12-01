@@ -265,6 +265,9 @@ export interface EditorAPI {
   // Remote access
   onRemoteTabLockChanged: (cb: (tabId: string, locked: boolean) => void) => () => void
   remoteTakeBack: (tabId: string) => void
+
+  // File viewer
+  openFileViewer: () => void
 }
 
 interface ReleaseInfo {
@@ -622,7 +625,10 @@ const editorApi: EditorAPI = {
     ipcRenderer.on('remote:tab-lock-changed', handler)
     return () => ipcRenderer.removeListener('remote:tab-lock-changed', handler)
   },
-  remoteTakeBack: (tabId: string) => ipcRenderer.send('remote:take-back', tabId)
+  remoteTakeBack: (tabId: string) => ipcRenderer.send('remote:take-back', tabId),
+
+  // File viewer
+  openFileViewer: () => ipcRenderer.send('viewer:open')
 }
 
 contextBridge.exposeInMainWorld('editorApi', editorApi)

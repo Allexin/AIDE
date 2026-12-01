@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ViewerLivePayload, ViewerReplyTab, ViewerShowPayload } from '../../../shared/viewer/types'
+import type { ViewerHistoryState, ViewerLivePayload, ViewerReplyTab, ViewerShowPayload } from '../../../shared/viewer/types'
 import { composeMessage, type ViewerComment } from '../../../shared/viewer/compose'
 import { DocumentView, type DisplaySpec } from '../components/viewer/DocumentView'
 import { CommentsPanel } from '../components/viewer/CommentsPanel'
@@ -48,6 +48,11 @@ export default function FileViewerApp(): React.ReactElement {
   const [network, setNetwork] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
   const [pageStale, setPageStale] = useState(false)
+  const [history, setHistory] = useState<ViewerHistoryState>({ entries: [], index: -1 })
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyFilter, setHistoryFilter] = useState('')
+  const historyRef = useRef<HTMLDivElement>(null)
+  const historyFilterRef = useRef<HTMLInputElement>(null)
   const frameRef = useRef<HTMLIFrameElement>(null)
   const markViewRef = useRef<MarkViewHandle>(null)
   const docRef = useRef<HTMLDivElement>(null)
@@ -61,6 +66,7 @@ export default function FileViewerApp(): React.ReactElement {
     if (!payload || payload.seq <= seqRef.current) return
     seqRef.current = payload.seq
     setShow(payload)
+    setHistory(payload.history ?? { entries: [], index: -1 })
     setLatestLive(null)
     setAppliedLive(null)
     setSeen(null)
@@ -93,7 +99,8 @@ export default function FileViewerApp(): React.ReactElement {
       if (liveOnRef.current) setReloadKey((k) => k + 1)
       else setPageStale(true)
     })
-    return () => { offShow(); offLive(); offReply(); offPage() }
+    const offHistory = api.onHistory(setHistory)
+    return () => { offShow(); offLive(); offReply(); offPage(); offHistory() }
   }, [applyShow])
 
   useEffect(() => {
@@ -102,6 +109,55 @@ export default function FileViewerApp(): React.ReactElement {
 
   /** Whether the marks differ from what the agent drew: something to send. */
   const marksChanged = marks !== null && JSON.stringify(marks.map(({ moved: _m, ...rest }) => rest)) !== JSON.stringify(agentMarks)
+
+  const canPrev = history.entries.length > 0 && (history.index === -1 || history.index > 0)
+  const canNext = history.entries.length > 0 && history.index >= 0 && history.index < history.entries.length - 1
+
+  const confirmDiscardMarks = useCallback((): boolean => {
+    if (!marksChanged) return true
+    return window.confirm('You have unsent marks on this image. Switching files will discard them. Switch anyway?')
+  }, [marksChanged])
+
+  const stepHistory = useCallback(async (direction: -1 | 1) => {
+    if (!confirmDiscardMarks()) return
+    setHistoryOpen(false)
+    const res = await api.navigateHistory(direction)
+    if (!res.ok && res.error) setNotice({ text: res.error, error: true })
+  }, [confirmDiscardMarks])
+
+  const pickHistory = useCallback(async (relPath: string) => {
+    if (relPath === show?.relPath) { setHistoryOpen(false); return }
+    if (!confirmDiscardMarks()) return
+    setHistoryOpen(false)
+    const res = await api.openHistoryFile(relPath)
+    if (!res.ok && res.error) setNotice({ text: res.error, error: true })
+  }, [confirmDiscardMarks, show?.relPath])
+
+  useEffect(() => {
+    if (!historyOpen) { setHistoryFilter(''); return }
+    historyFilterRef.current?.focus()
+    const onDown = (e: MouseEvent): void => {
+      if (historyRef.current && !historyRef.current.contains(e.target as Node)) setHistoryOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [historyOpen])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      if (e.key === 'ArrowLeft' && canPrev) { e.preventDefault(); void stepHistory(-1) }
+      else if (e.key === 'ArrowRight' && canNext) { e.preventDefault(); void stepHistory(1) }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [canPrev, canNext, stepHistory])
+
+  const filteredHistory = useMemo(() => {
+    const q = historyFilter.trim().toLowerCase()
+    const reversed = [...history.entries].reverse()
+    return q ? reversed.filter((p) => p.toLowerCase().includes(q)) : reversed
+  }, [history.entries, historyFilter])
 
   // Unsent work is reported, so closing the project asks first.
   useEffect(() => {
@@ -282,7 +338,66 @@ export default function FileViewerApp(): React.ReactElement {
     <div className={`vw-root${showRemoved ? '' : ' vw-hide-removed'}`}>
       <div className="vw-main">
         <div className="vw-header">
-          <span className="vw-path" title={show?.relPath}>{show?.relPath ?? 'Nothing shown yet'}</span>
+          <div className="vw-history" ref={historyRef}>
+            <button
+              className="vw-hist-btn"
+              disabled={!canPrev}
+              onClick={() => void stepHistory(-1)}
+              title="Previous file in history (Alt+Left)"
+            >‹</button>
+            <button
+              className="vw-hist-btn"
+              disabled={!canNext}
+              onClick={() => void stepHistory(1)}
+              title="Next file in history (Alt+Right)"
+            >›</button>
+            <button
+              className="vw-path-btn"
+              disabled={history.entries.length === 0}
+              onClick={() => setHistoryOpen((o) => !o)}
+              title={show?.relPath ?? 'File history'}
+            >
+              <span className="vw-path">{show?.relPath ?? 'Nothing shown yet'}</span>
+              {history.entries.length > 0 && (
+                <span className="vw-hist-count">
+                  {history.index >= 0 ? `${history.index + 1}/${history.entries.length}` : `${history.entries.length}`} ▾
+                </span>
+              )}
+            </button>
+            {historyOpen && (
+              <div className="vw-hist-menu">
+                <input
+                  ref={historyFilterRef}
+                  className="vw-hist-filter"
+                  placeholder="Filter history…"
+                  value={historyFilter}
+                  onChange={(e) => setHistoryFilter(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Escape') setHistoryOpen(false) }}
+                />
+                <div className="vw-hist-list">
+                  {filteredHistory.length === 0
+                    ? <div className="vw-hist-empty">No matching files</div>
+                    : filteredHistory.map((relPath) => {
+                      const slash = relPath.lastIndexOf('/')
+                      const name = slash >= 0 ? relPath.slice(slash + 1) : relPath
+                      const dir = slash >= 0 ? relPath.slice(0, slash) : ''
+                      const active = relPath === show?.relPath
+                      return (
+                        <button
+                          key={relPath}
+                          className={`vw-hist-item${active ? ' active' : ''}`}
+                          title={relPath}
+                          onClick={() => void pickHistory(relPath)}
+                        >
+                          <span className="vw-hist-name">{name}</span>
+                          {dir && <span className="vw-hist-dir">{dir}</span>}
+                        </button>
+                      )
+                    })}
+                </div>
+              </div>
+            )}
+          </div>
           {show?.rangeLabel && <span className="vw-range" title="Only this part of the file is shown">{show.rangeLabel}</span>}
           <span className="vw-spacer" />
           {show && <span className={`vw-status${liveMode ? ' live' : ''}`}>{status}</span>}
@@ -335,7 +450,7 @@ export default function FileViewerApp(): React.ReactElement {
                 sandbox="allow-scripts" allow="autoplay; fullscreen" src={network ? show.page.network : show.page.offline} />
           : spec
             ? <DocumentView ref={docRef} spec={spec} onMouseUp={onDocMouseUp} onMouseDown={() => setSelection(null)} />
-            : <div className="vw-empty">The agent has not shown a file yet.</div>}
+            : <div className="vw-empty">No files in viewer history yet.</div>}
         {selection && show && (
           <button
             className="vw-comment-btn"

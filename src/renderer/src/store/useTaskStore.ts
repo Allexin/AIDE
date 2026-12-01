@@ -27,12 +27,18 @@ interface TaskStoreState {
   version: number
   /** The Tasks tab is the selected tab of the terminal panel (the session tabs keep their own selection). */
   viewActive: boolean
+  /** User explicitly closed the Tasks tab; reopened from '+'. */
+  tabDismissed: boolean
+  /** User explicitly opened the Tasks tab from '+' even if aide/tasks/ does not exist yet. */
+  tabForced: boolean
   /** The task shown in the card. */
   selectedId: string | null
   setTabTasks: (tabTasks: Record<string, TabTask>) => void
   setBoard: (board: TaskBoard | null) => void
   changed: () => void
   setViewActive: (active: boolean) => void
+  openTab: () => void
+  dismissTab: () => void
   select: (id: string | null) => void
 }
 
@@ -42,6 +48,8 @@ export const useTaskStore = create<TaskStoreState>((set) => ({
   boardError: null,
   version: 0,
   viewActive: false,
+  tabDismissed: false,
+  tabForced: false,
   selectedId: null,
   setTabTasks: (tabTasks) => set({ tabTasks }),
   setBoard: (board) => set({ board }),
@@ -51,6 +59,11 @@ export const useTaskStore = create<TaskStoreState>((set) => ({
     if (viewActive) usePipelineStore.getState().setViewActive(false)
     set({ viewActive })
   },
+  openTab: () => {
+    usePipelineStore.getState().setViewActive(false)
+    set({ tabDismissed: false, tabForced: true, viewActive: true })
+  },
+  dismissTab: () => set({ tabDismissed: true, tabForced: false, viewActive: false }),
   select: (selectedId) => set({ selectedId })
 }))
 

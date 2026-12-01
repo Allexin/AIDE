@@ -25,16 +25,23 @@ const inputStyle: React.CSSProperties = { width: '100%', padding: '3px 6px', col
 const headingStyle: React.CSSProperties = { padding: '10px 10px 2px', color: '#888', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1 }
 const subheadingStyle: React.CSSProperties = { padding: '5px 10px 1px', color: '#9cdcfe', fontSize: 11 }
 const quietStyle: React.CSSProperties = { padding: '2px 10px', color: '#777' }
-const tabStyle = (isActive: boolean, color: string): React.CSSProperties => ({ background: isActive ? '#1e1e1e' : '#2d2d2d', color, fontSize: 12, padding: '4px 8px', borderRadius: '3px 3px 0 0', cursor: 'pointer', border: '1px solid #3d3d3d', borderBottom: isActive ? '1px solid #1e1e1e' : 'none', whiteSpace: 'nowrap', lineHeight: 1.5, flexShrink: 0, userSelect: 'none' })
+const tabStyle = (isActive: boolean, color: string): React.CSSProperties => ({ background: isActive ? '#1e1e1e' : '#2d2d2d', color, fontSize: 12, padding: '4px 6px 4px 8px', borderRadius: '3px 3px 0 0', cursor: 'pointer', border: '1px solid #3d3d3d', borderBottom: isActive ? '1px solid #1e1e1e' : 'none', whiteSpace: 'nowrap', lineHeight: 1.5, flexShrink: 0, userSelect: 'none', display: 'flex', alignItems: 'center', gap: 6 })
 
-/** The Tasks tab button, next to the pipeline tab button; shown when the project has aide/tasks/. */
-export function TasksTabButton({ isActive, onSelect }: { isActive: boolean; onSelect: () => void }): React.ReactElement | null {
+/** The Tasks tab button, next to the pipeline tab button. */
+export function TasksTabButton({ isActive, onSelect }: { isActive: boolean; onSelect: () => void }): React.ReactElement {
   const board = useTaskStore((s) => s.board)
-  if (!board || !hasTasksTab({ board })) return null
-  const problems = board.problems.length
+  const dismissTab = useTaskStore((s) => s.dismissTab)
+  const problems = board?.problems.length ?? 0
+  const activeCount = board?.active.length ?? 0
+  const plannedCount = board?.planned.length ?? 0
   const color = problems && !isActive ? '#f0a500' : isActive ? '#d4d4d4' : '#858585'
-  const title = `Task tracker: ${board.active.length} active, ${board.planned.length} planned${problems ? `, ${problems} problem${problems === 1 ? '' : 's'}` : ''}`
-  return <div onClick={onSelect} title={title} style={tabStyle(isActive, color)}>Tasks{board.active.length ? ` ${board.active.length}` : ''}{problems ? ' !' : ''}</div>
+  const title = board && hasTasksTab({ board })
+    ? `Task tracker: ${activeCount} active, ${plannedCount} planned${problems ? `, ${problems} problem${problems === 1 ? '' : 's'}` : ''}`
+    : 'Task tracker'
+  return <div onClick={onSelect} title={title} style={tabStyle(isActive, color)}>
+    <span>Tasks{activeCount ? ` ${activeCount}` : ''}{problems ? ' !' : ''}</span>
+    <span onClick={(e) => { e.stopPropagation(); dismissTab() }} title="Close tab" style={{ fontSize: 14, lineHeight: 1, color: '#858585', cursor: 'pointer', flexShrink: 0, padding: '0 2px' }}>×</span>
+  </div>
 }
 
 /** Writes from the tab: the error stays on screen until the next write. */

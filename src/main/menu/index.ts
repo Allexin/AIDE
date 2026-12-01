@@ -17,6 +17,7 @@ import { offerRestartAfterAccountChange } from '../pty/registry'
 import { getCommandLineArgumentsHelp } from '../startupArgs'
 import { accountLoadedByUser } from '../accounts/accountSwitch'
 import { accountText } from '../accounts/accountDisplay'
+import { viewerService } from '../viewer/viewerService'
 
 // Injected by setupMenu — avoids circular dep with windows/editor.ts
 type OpenProjectFn = (path: string) => { success: boolean; error?: string }
@@ -370,6 +371,18 @@ export function rebuildMenu(): void {
         { label: 'New Window',    click: (): void => { createPickerWindow() } },
         { label: 'Open Folder...', click: (): void => { handleOpenFolder() } },
         { label: 'Open Recent',   submenu: recentSubmenu },
+        { type: 'separator' },
+        {
+          label: 'File Viewer',
+          click: (): void => {
+            if (!openProjectsRef) return
+            const focused = BrowserWindow.getFocusedWindow()
+            const targetPath = (focused
+              ? [...openProjectsRef.entries()].find(([, w]) => w.id === focused.id)?.[0]
+              : undefined) ?? openProjectsRef.keys().next().value
+            if (targetPath) viewerService.open(targetPath)
+          }
+        },
         { type: 'separator' },
         { label: 'Exit',          click: (): void => { app.quit() } }
       ]

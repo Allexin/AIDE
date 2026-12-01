@@ -353,6 +353,9 @@ interface EditorAPI {
   // Remote access
   onRemoteTabLockChanged: (cb: (tabId: string, locked: boolean) => void) => () => void
   remoteTakeBack: (tabId: string) => void
+
+  // File viewer
+  openFileViewer: () => void
 }
 
 interface ReleaseInfo {
@@ -439,6 +442,9 @@ interface FileViewerAPI {
   onLive: (cb: (payload: import('../../shared/viewer/types').ViewerLivePayload) => void) => () => void
   onReply: (cb: (reply: import('../../shared/viewer/types').ViewerReplyTab) => void) => () => void
   onPageChanged: (cb: (payload: import('../../shared/viewer/types').ViewerPageChanged) => void) => () => void
+  onHistory: (cb: (history: import('../../shared/viewer/types').ViewerHistoryState) => void) => () => void
+  navigateHistory: (direction: -1 | 1) => Promise<import('../../shared/viewer/types').ViewerNavigateResult>
+  openHistoryFile: (relPath: string) => Promise<import('../../shared/viewer/types').ViewerNavigateResult>
   send: (text: string) => Promise<import('../../shared/viewer/types').ViewerSendResult>
   setPending: (count: number) => void
   openInEditor: (relPath: string) => void

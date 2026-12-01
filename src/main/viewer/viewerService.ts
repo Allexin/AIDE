@@ -5,8 +5,9 @@ import type { PtyManager } from '../pty/ptyManager'
 import { createFileViewerWindow } from '../windows/fileViewer'
 import { describeRange, sliceRange, type ViewRange } from '../../shared/viewer/range'
 import { countChanges, prepareShow } from './showPrep'
-import type { ViewerKind, ViewerLivePayload, ViewerPageChanged, ViewerReplyTab, ViewerSendResult, ViewerShowPayload } from '../../shared/viewer/types'
+import type { ViewerHistoryState, ViewerKind, ViewerLivePayload, ViewerNavigateResult, ViewerPageChanged, ViewerReplyTab, ViewerSendResult, ViewerShowPayload } from '../../shared/viewer/types'
 import { gitShowHead, readForView, resolveProjectFile, viewerKind } from './viewerFiles'
+import { indexInHistory, loadViewerHistory, recordHistory, removeFromHistory, saveViewerHistory } from './viewerHistory'
 import type { Mark } from '../../shared/viewer/marks'
 import { getProjectUserPath } from '../config/projectUserData'
 import { getAppConfig } from '../config/appConfig'
@@ -37,6 +38,13 @@ interface Displayed {
   range: ViewRange | null
 }
 
+interface SessionShowMeta {
+  baseFull: string | null
+  range: ViewRange | null
+  marks: Mark[] | null
+  shownAt: number
+}
+
 interface ProjectViewer {
   projectPath: string
   editorWin: BrowserWindow
@@ -44,6 +52,10 @@ interface ProjectViewer {
   win: BrowserWindow | null
   /** Whole content (or data URL) of each path at its latest show: the next show's base. */
   shown: Map<string, { content: string; shownAt: number }>
+  /** Per-session metadata for reopening files from history with their diff/range/marks. */
+  sessionMeta: Map<string, SessionShowMeta>
+  /** Persisted history of shown files, oldest → newest. */
+  history: string[]
   displayed: Displayed | null
   lastShow: ViewerShowPayload | null
   replyTabId: string | null
@@ -88,7 +100,19 @@ class ViewerService {
     }
     ipcMain.handle('viewer:get-state', (event) => {
       const p = byWindow(event)
-      return p?.lastShow ? { ...p.lastShow, reply: this.replyState(p) } : null
+      return p?.lastShow ? { ...p.lastShow, reply: this.replyState(p), history: this.historyState(p) } : null
+    })
+    ipcMain.handle('viewer:navigate', (event, direction: unknown): ViewerNavigateResult => {
+      const p = byWindow(event)
+      if (!p) return { ok: false, error: 'The project is closed.' }
+      if (direction !== -1 && direction !== 1) return { ok: false, error: 'Invalid direction.' }
+      return this.navigateHistory(p, direction)
+    })
+    ipcMain.handle('viewer:open-history', (event, relPath: unknown): ViewerNavigateResult => {
+      const p = byWindow(event)
+      if (!p) return { ok: false, error: 'The project is closed.' }
+      if (typeof relPath !== 'string' || !relPath.trim()) return { ok: false, error: 'Invalid path.' }
+      return this.openHistoryEntry(p, relPath)
     })
     ipcMain.handle('viewer:send', async (event, text: unknown): Promise<ViewerSendResult> => {
       const p = byWindow(event)
@@ -133,7 +157,9 @@ class ViewerService {
 
   attachProject(projectPath: string, editorWin: BrowserWindow, pty: PtyManager): void {
     this.projects.set(fold(projectPath), {
-      projectPath, editorWin, pty, win: null, shown: new Map(), displayed: null, lastShow: null, replyTabId: null, pending: 0,
+      projectPath, editorWin, pty, win: null, shown: new Map(), sessionMeta: new Map(),
+      history: loadViewerHistory(projectPath),
+      displayed: null, lastShow: null, replyTabId: null, pending: 0,
       tokens: registerPreviewRoot(projectPath), loadedFiles: new Set(), pageTimer: null
     })
   }
@@ -157,6 +183,30 @@ class ViewerService {
   getPreviewBaseUrl(projectPath: string): string | null {
     const p = this.projects.get(fold(projectPath))
     return p ? previewBase(p.tokens.offline) : null
+  }
+
+  /** Open (or focus) the viewer window on user request, loading the latest file from history if nothing is shown yet. */
+  open(projectPath: string): void {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return
+    if (!p.lastShow && p.history.length > 0) {
+      this.navigateHistory(p, -1)
+    }
+    if (!p.win || p.win.isDestroyed()) {
+      p.win = createFileViewerWindow(p.editorWin, p.projectPath)
+      const win = p.win
+      p.editorWin.once('closed', () => { if (!win.isDestroyed()) win.destroy() })
+      win.once('ready-to-show', () => {
+        if (!win.isDestroyed()) {
+          win.show()
+          win.focus()
+        }
+      })
+      return
+    }
+    if (p.win.isMinimized()) p.win.restore()
+    p.win.show()
+    p.win.focus()
   }
 
   tabClosed(projectPath: string, tabId: string): void {
@@ -188,7 +238,11 @@ class ViewerService {
     const range = kind === 'image' ? null : (args.range ?? null)
     const prepared = prepareShow(kind, current, baseFull, range)
     const shownAt = Date.now()
+    const payloadMarks = args.marks === undefined ? null : args.marks === true ? [] : args.marks
     p.shown.set(relPath, { content: current, shownAt })
+    p.sessionMeta.set(fold(relPath), { baseFull, range, marks: payloadMarks, shownAt })
+    p.history = recordHistory(p.history, relPath)
+    saveViewerHistory(p.projectPath, p.history)
     if (tabId && p.pty.getTabs().some((t) => t.tabId === tabId)) p.replyTabId = tabId
     else p.replyTabId = null
     p.displayed = { relPath, absolute, kind, range }
@@ -204,10 +258,11 @@ class ViewerService {
       shownAt,
       anchor: args.anchor ?? null,
       reply: this.replyState(p),
-      marks: args.marks === undefined ? null : args.marks === true ? [] : args.marks,
+      marks: payloadMarks,
       page: kind === 'html' ? { offline: previewUrl(p.tokens.offline, relPath), network: previewUrl(p.tokens.network, relPath) } : null,
       pageNetwork: getAppConfig().privacy.viewerPagesNetwork,
-      assetBase: previewUrl(p.tokens.offline, relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/') + 1) : '')
+      assetBase: previewUrl(p.tokens.offline, relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/') + 1) : ''),
+      history: this.historyState(p)
     }
     delete (payload as { note?: string }).note
     p.lastShow = payload
@@ -221,6 +276,104 @@ class ViewerService {
     const marked = payload.marks ? ` Marks mode is on${payload.marks.length ? ` with your ${payload.marks.length} mark${payload.marks.length === 1 ? '' : 's'}` : ''}.` : ''
     const reply = p.replyTabId ? `${marked} The user's comments will arrive as a message.` : `${marked} This session is not an AIDE terminal tab: the user cannot send comments back.`
     return `Shown ${relPath}${where}: ${what}${reply}`
+  }
+
+  private historyState(p: ProjectViewer): ViewerHistoryState {
+    return { entries: [...p.history], index: indexInHistory(p.history, p.displayed?.relPath ?? null) }
+  }
+
+  /**
+   * Open a file from history without altering `p.shown` (diff base for the agent) or reordering `p.history`.
+   * Returns `missing: true` when the file no longer exists inside the project.
+   */
+  private openFromHistory(p: ProjectViewer, relPath: string): { ok: true } | { ok: false; missing: boolean; error: string } {
+    let resolved: { absolute: string; relPath: string }
+    try {
+      resolved = resolveProjectFile(p.projectPath, relPath)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return { ok: false, missing: true, error: message }
+    }
+    const kind = viewerKind(resolved.relPath)
+    let current: string
+    try {
+      current = readForView(resolved.absolute, kind)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return { ok: false, missing: /ENOENT|no such file|not found/i.test(message), error: message }
+    }
+    const meta = p.sessionMeta.get(fold(resolved.relPath))
+    let effectiveRange: ViewRange | null = meta?.range ?? null
+    let prepared: ReturnType<typeof prepareShow>
+    if (meta) {
+      try {
+        prepared = prepareShow(kind, current, meta.baseFull, effectiveRange)
+      } catch {
+        effectiveRange = null
+        prepared = prepareShow(kind, current, null, null)
+      }
+    } else {
+      effectiveRange = null
+      prepared = prepareShow(kind, current, null, null)
+    }
+
+    p.displayed = { relPath: resolved.relPath, absolute: resolved.absolute, kind, range: effectiveRange }
+    p.loadedFiles = new Set([fold(resolved.absolute)])
+    const payload: ViewerShowPayload = {
+      seq: ++this.seq,
+      relPath: resolved.relPath,
+      kind,
+      ...prepared,
+      range: effectiveRange,
+      rangeLabel: describeRange(effectiveRange),
+      shownAt: meta?.shownAt ?? Date.now(),
+      anchor: null,
+      reply: this.replyState(p),
+      marks: meta?.marks ?? null,
+      page: kind === 'html' ? { offline: previewUrl(p.tokens.offline, resolved.relPath), network: previewUrl(p.tokens.network, resolved.relPath) } : null,
+      pageNetwork: getAppConfig().privacy.viewerPagesNetwork,
+      assetBase: previewUrl(p.tokens.offline, resolved.relPath.includes('/') ? resolved.relPath.slice(0, resolved.relPath.lastIndexOf('/') + 1) : ''),
+      history: this.historyState(p)
+    }
+    delete (payload as { note?: string }).note
+    p.lastShow = payload
+    this.send(p, 'viewer:show', payload)
+    return { ok: true }
+  }
+
+  private navigateHistory(p: ProjectViewer, direction: -1 | 1): ViewerNavigateResult {
+    const curIdx = indexInHistory(p.history, p.displayed?.relPath ?? null)
+    let idx = curIdx === -1
+      ? (direction === -1 ? p.history.length - 1 : 0)
+      : curIdx + direction
+    let pruned = 0
+    while (idx >= 0 && idx < p.history.length) {
+      const res = this.openFromHistory(p, p.history[idx])
+      if (res.ok) return { ok: true, pruned }
+      if (res.missing) {
+        p.history.splice(idx, 1)
+        pruned++
+        saveViewerHistory(p.projectPath, p.history)
+        if (direction === -1) idx--
+        continue
+      }
+      if (pruned > 0) this.send(p, 'viewer:history', this.historyState(p))
+      return { ok: false, error: res.error, pruned }
+    }
+    if (pruned > 0) this.send(p, 'viewer:history', this.historyState(p))
+    return { ok: false, pruned }
+  }
+
+  private openHistoryEntry(p: ProjectViewer, relPath: string): ViewerNavigateResult {
+    const res = this.openFromHistory(p, relPath)
+    if (res.ok) return { ok: true }
+    if (res.missing) {
+      p.history = removeFromHistory(p.history, relPath)
+      saveViewerHistory(p.projectPath, p.history)
+      this.send(p, 'viewer:history', this.historyState(p))
+      return { ok: false, error: 'File no longer exists (removed from history).', pruned: 1 }
+    }
+    return { ok: false, error: res.error }
   }
 
   private replyState(p: ProjectViewer): ViewerReplyTab {

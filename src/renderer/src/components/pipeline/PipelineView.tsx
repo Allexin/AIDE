@@ -75,7 +75,7 @@ function useTick(active: boolean): void {
 export function PipelineTabButton({ isActive, onSelect }: { isActive: boolean; onSelect: () => void }): React.ReactElement | null {
   const run = usePipelineStore((s) => s.run)
   const seenRunId = usePipelineStore((s) => s.seenRunId)
-  const dismiss = usePipelineStore((s) => s.dismiss)
+  const dismissTab = usePipelineStore((s) => s.dismissTab)
   const plans = usePlanStore(hasPlans)
   const snapshot = usePlanStore((s) => s.snapshot)
   const seenAttention = usePlanStore((s) => s.seenAttentionAt)
@@ -92,20 +92,23 @@ export function PipelineTabButton({ isActive, onSelect }: { isActive: boolean; o
   useEffect(() => { if (isActive) usePlanStore.getState().markSeen() }, [isActive, planAttention?.at])
   const activePlan = snapshot?.plans.find((p) => p.id === snapshot.activeId)?.plan ?? null
   const color = attention ? (dim ? '#555' : '#f0a500') : isActive ? '#d4d4d4' : '#858585'
-  const tabStyle: React.CSSProperties = { background: isActive ? '#1e1e1e' : '#2d2d2d', color, fontSize: 12, padding: '4px 8px', borderRadius: '3px 3px 0 0', cursor: 'pointer', border: '1px solid #3d3d3d', borderBottom: isActive ? '1px solid #1e1e1e' : 'none', whiteSpace: 'nowrap', lineHeight: 1.5, flexShrink: 0, userSelect: 'none' }
+  const closeBtn = <span onClick={(e) => { e.stopPropagation(); dismissTab() }} title="Close tab" style={{ fontSize: 14, lineHeight: 1, color: '#858585', cursor: 'pointer', flexShrink: 0, padding: '0 2px' }}>×</span>
+  const tabStyle: React.CSSProperties = { background: isActive ? '#1e1e1e' : '#2d2d2d', color, fontSize: 12, padding: '4px 6px 4px 8px', borderRadius: '3px 3px 0 0', cursor: 'pointer', border: '1px solid #3d3d3d', borderBottom: isActive ? '1px solid #1e1e1e' : 'none', whiteSpace: 'nowrap', lineHeight: 1.5, flexShrink: 0, userSelect: 'none', display: 'flex', alignItems: 'center', gap: 6 }
   const planLabel = activePlan ? `${planProgress(activePlan).done}/${planProgress(activePlan).total}` : null
   if (!run || !status) {
-    if (!plans) return null
-    return <div onClick={onSelect} title={activePlan ? `Plan: ${activePlan.title}` : 'Plans of this project'} style={tabStyle}>Plan{planLabel ? ` ${planLabel}` : ''}</div>
+    return <div onClick={onSelect} title={activePlan ? `Plan: ${activePlan.title}` : 'Plans & Pipelines'} style={tabStyle}>
+      <span>{plans ? `Plan${planLabel ? ` ${planLabel}` : ''}` : 'Plans & Pipelines'}</span>
+      {closeBtn}
+    </div>
   }
   const loop = currentLoopLabel(run.machine, run.state)
   return <div onClick={onSelect} title={`Pipeline run ${run.runId}\n${STATUS_LABEL[status]}${run.state.current ? ` — ${run.state.current}` : ''}`}
-    style={{ background: isActive ? '#1e1e1e' : '#2d2d2d', color, fontSize: 12, padding: '4px 6px 4px 8px', borderRadius: '3px 3px 0 0', cursor: 'pointer', border: '1px solid #3d3d3d', borderBottom: isActive ? '1px solid #1e1e1e' : 'none', whiteSpace: 'nowrap', lineHeight: 1.5, flexShrink: 0, maxWidth: 260, overflow: 'hidden', userSelect: 'none', display: 'flex', alignItems: 'center', gap: 6 }}>
+    style={{ ...tabStyle, maxWidth: 260, overflow: 'hidden' }}>
     <span style={{ color: STATUS_COLOR[status], flexShrink: 0 }} className={status === 'running' ? 'pipeline-pulse' : undefined}>●</span>
     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{run.machine.name}</span>
     {loop && isRunActive(status) && <span style={{ color: '#888', flexShrink: 0 }}>↺ {loop}</span>}
     {planLabel && <span style={{ color: '#888', flexShrink: 0 }}>{planLabel}</span>}
-    {!isRunActive(status) && !plans && <span onClick={(e) => { e.stopPropagation(); dismiss() }} title="Close the pipeline tab" style={{ fontSize: 14, lineHeight: 1, color: '#858585', cursor: 'pointer', flexShrink: 0, padding: '0 2px' }}>×</span>}
+    {closeBtn}
   </div>
 }
 
@@ -121,7 +124,7 @@ export default function PipelineView(): React.ReactElement | null {
   const pane = detail?.kind === 'decision' ? <DecisionDetail key={detail.number} planId={detail.planId} number={detail.number} />
     : !features.pipelines ? <div style={{ padding: 16, color: '#777', fontSize: 12, fontFamily: 'Segoe UI, sans-serif' }}>Pipelines are turned off in Settings. Runs and their history are kept and come back when pipelines are on again.</div>
     : shownRun ? <RunView key={shownRun.runId} run={shownRun} past={detail?.kind === 'run' && current?.runId !== shownRun.runId} withPlan={plans} />
-      : <div style={{ padding: 16, color: '#777', fontSize: 12, fontFamily: 'Segoe UI, sans-serif' }}>{detail?.kind === 'run' ? 'Loading…' : 'No run yet. Open a task to see what happened to it.'}</div>
+      : <div style={{ padding: 16, color: '#777', fontSize: 12, fontFamily: 'Segoe UI, sans-serif' }}>{detail?.kind === 'run' ? 'Loading…' : plans ? 'No run yet. Open a task to see what happened to it.' : 'No plans or pipeline runs yet.'}</div>
   return <div style={{ position: 'absolute', inset: 0, display: 'flex', background: '#1e1e1e' }}>
     {plans && <PlanPanel />}
     <div style={{ flex: 1, minWidth: 0, position: 'relative' }}>{pane}</div>

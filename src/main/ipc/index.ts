@@ -1629,4 +1629,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.on('remote:take-back', (_, tabId: string) => {
     remoteServer?.forceReleaseTab(tabId)
   })
+
+  // ── File viewer ──────────────────────────────────────────────────────────────
+  ipcMain.on('viewer:open', (event) => {
+    const projectPath = projectOf(event.sender)
+    if (projectPath) viewerService.open(projectPath)
+  })
 }

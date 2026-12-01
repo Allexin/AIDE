@@ -319,6 +319,24 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
   const projectPath = useFileTreeStore((s) => s.projectPath)
 
   const [deadSessionDialog, setDeadSessionDialog] = useState(false)
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const addMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!addMenuOpen) return
+    const onDown = (e: MouseEvent): void => {
+      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) setAddMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setAddMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [addMenuOpen])
 
   // The pipeline tab sits in the same strip but outside the session store: while it is
   // selected the session tabs keep their selection (PTY input, history, remote stay bound to it).
@@ -326,13 +344,22 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
   // A feature turned off in Settings hides its tab (docs/task-tracker-implementation.md §10).
   const features = useFeatureStore(shownFeatures)
   const planExists = usePlanStore(hasPlans)
-  const pipelineTab = pipelineTabShown(features, usePipelineStore(hasPipelineTab), planExists)
-  const pipelineActive = usePipelineStore((s) => s.viewActive) && pipelineTab
+  const hasRunTab = usePipelineStore(hasPipelineTab)
+  const pipelineTabDismissed = usePipelineStore((s) => s.tabDismissed)
+  const pipelineTabForced = usePipelineStore((s) => s.tabForced)
+  const pipelineViewActive = usePipelineStore((s) => s.viewActive)
   const setPipelineActive = usePipelineStore((s) => s.setViewActive)
-  // The Tasks tab sits next to it the same way, shown when the project has aide/tasks/.
-  const tasksTab = useTaskStore(hasTasksTab) && features.tracker
-  const tasksActive = useTaskStore((s) => s.viewActive) && tasksTab && !pipelineActive
+  const pipelineAvailable = features.pipelines || features.plans
+  const pipelineTab = pipelineAvailable && (pipelineTabForced || (!pipelineTabDismissed && pipelineTabShown(features, hasRunTab, planExists)))
+  const pipelineActive = pipelineViewActive && pipelineTab
+  // The Tasks tab sits next to it the same way, shown when the project has aide/tasks/ or opened from '+'.
+  const hasTasks = useTaskStore(hasTasksTab)
+  const tasksTabDismissed = useTaskStore((s) => s.tabDismissed)
+  const tasksTabForced = useTaskStore((s) => s.tabForced)
+  const tasksViewActive = useTaskStore((s) => s.viewActive)
   const setTasksActive = useTaskStore((s) => s.setViewActive)
+  const tasksTab = features.tracker && (tasksTabForced || (!tasksTabDismissed && hasTasks))
+  const tasksActive = tasksViewActive && tasksTab && !pipelineActive
   const terminalVisible = !pipelineActive && !tasksActive
 
   // Any session tab switch (click, keyboard, main process) leaves the pipeline and Tasks tabs.
@@ -613,17 +640,73 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
           )
         })()}
 
-        {/* [ + ] open session picker */}
-        <button
-          title="Open session picker"
-          style={headerBtnStyle}
-          onClick={(e) => {
-            e.stopPropagation()
-            window.editorApi.terminalOpenSessionPicker()
-          }}
-        >
-          +
-        </button>
+        {/* [ + ] open session, viewer, plans/pipelines, or tasks */}
+        <div ref={addMenuRef} style={{ position: 'relative', flexShrink: 0 }}>
+          <button
+            title="Open session, viewer, or panel"
+            style={{ ...headerBtnStyle, color: addMenuOpen ? '#d4d4d4' : '#858585' }}
+            onClick={(e) => {
+              e.stopPropagation()
+              setAddMenuOpen((o) => !o)
+            }}
+          >
+            +
+          </button>
+          {addMenuOpen && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'absolute',
+                top: '100%',
+                right: 0,
+                marginTop: 2,
+                zIndex: 100,
+                minWidth: 180,
+                background: '#252526',
+                border: '1px solid #454545',
+                borderRadius: 4,
+                boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+                padding: '4px 0',
+                fontFamily: 'Segoe UI, sans-serif',
+                fontSize: 12
+              }}
+            >
+              <AddMenuItem
+                label="Session…"
+                onClick={() => {
+                  setAddMenuOpen(false)
+                  window.editorApi.terminalOpenSessionPicker()
+                }}
+              />
+              <div style={{ height: 1, background: '#3d3d3d', margin: '4px 0' }} />
+              <AddMenuItem
+                label="File Viewer"
+                onClick={() => {
+                  setAddMenuOpen(false)
+                  window.editorApi.openFileViewer()
+                }}
+              />
+              {pipelineAvailable && (
+                <AddMenuItem
+                  label="Plans & Pipelines"
+                  onClick={() => {
+                    setAddMenuOpen(false)
+                    usePipelineStore.getState().openTab()
+                  }}
+                />
+              )}
+              {features.tracker && (
+                <AddMenuItem
+                  label="Tasks"
+                  onClick={() => {
+                    setAddMenuOpen(false)
+                    useTaskStore.getState().openTab()
+                  }}
+                />
+              )}
+            </div>
+          )}
+        </div>
 
         {/* [ collapse ] */}
         <button
@@ -900,5 +983,31 @@ function TabStrip({ tabs, activeTabId, remoteLockedTabs, onSelectTab, onCloseTab
         </button>
       )}
     </>
+  )
+}
+
+function AddMenuItem({ label, onClick }: { label: string; onClick: () => void }): React.ReactElement {
+  const [hovered, setHovered] = useState(false)
+  return (
+    <button
+      onClick={onClick}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        display: 'block',
+        width: '100%',
+        textAlign: 'left',
+        padding: '6px 12px',
+        background: hovered ? '#094771' : 'transparent',
+        color: hovered ? '#ffffff' : '#d4d4d4',
+        border: 'none',
+        cursor: 'pointer',
+        fontSize: 12,
+        fontFamily: 'inherit',
+        whiteSpace: 'nowrap'
+      }}
+    >
+      {label}
+    </button>
   )
 }

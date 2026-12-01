@@ -10,6 +10,20 @@ export interface ViewerReplyTab {
   title?: string
 }
 
+/** Per-project history of shown files, ordered oldest → newest. */
+export interface ViewerHistoryState {
+  entries: string[]
+  /** Index of the currently displayed file in entries, or -1. */
+  index: number
+}
+
+export interface ViewerNavigateResult {
+  ok: boolean
+  error?: string
+  /** Number of missing files pruned while stepping. */
+  pruned?: number
+}
+
 /** A `view_show`: the presented diff is base → shown. */
 export interface ViewerShowPayload {
   seq: number
@@ -34,6 +48,8 @@ export interface ViewerShowPayload {
   pageNetwork: boolean
   /** aide-preview:// URL of the shown file's folder (ends with /): relative images of Markdown resolve against it. */
   assetBase: string
+  /** Current project file history and position. */
+  history: ViewerHistoryState
 }
 
 /** The displayed file changed on disk: live diff is shown → content. */

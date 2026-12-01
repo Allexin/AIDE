@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ViewerLivePayload, ViewerPageChanged, ViewerReplyTab, ViewerSendResult, ViewerShowPayload } from '../shared/viewer/types'
+import type { ViewerHistoryState, ViewerLivePayload, ViewerNavigateResult, ViewerPageChanged, ViewerReplyTab, ViewerSendResult, ViewerShowPayload } from '../shared/viewer/types'
 
 /** Bridge of the file viewer window (docs/file-viewer-spec.md). */
 interface FileViewerAPI {
@@ -8,6 +8,9 @@ interface FileViewerAPI {
   onLive: (cb: (payload: ViewerLivePayload) => void) => () => void
   onReply: (cb: (reply: ViewerReplyTab) => void) => () => void
   onPageChanged: (cb: (payload: ViewerPageChanged) => void) => () => void
+  onHistory: (cb: (history: ViewerHistoryState) => void) => () => void
+  navigateHistory: (direction: -1 | 1) => Promise<ViewerNavigateResult>
+  openHistoryFile: (relPath: string) => Promise<ViewerNavigateResult>
   send: (text: string) => Promise<ViewerSendResult>
   setPending: (count: number) => void
   openInEditor: (relPath: string) => void
@@ -26,6 +29,9 @@ const fileViewerApi: FileViewerAPI = {
   onLive: (cb) => listen('viewer:live', cb),
   onReply: (cb) => listen('viewer:reply', cb),
   onPageChanged: (cb) => listen('viewer:page-changed', cb),
+  onHistory: (cb) => listen('viewer:history', cb),
+  navigateHistory: (direction) => ipcRenderer.invoke('viewer:navigate', direction),
+  openHistoryFile: (relPath) => ipcRenderer.invoke('viewer:open-history', relPath),
   send: (text) => ipcRenderer.invoke('viewer:send', text),
   setPending: (count) => ipcRenderer.send('viewer:pending', count),
   openInEditor: (relPath) => ipcRenderer.send('viewer:open-in-editor', relPath),
