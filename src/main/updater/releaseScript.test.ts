@@ -234,12 +234,16 @@ describe('scripts/release.mjs cross-platform support', () => {
   it('verifies electron-builder.yml unpacks native modules, mcp, hooks, and updater scripts', () => {
     const raw = readFileSync(join(ROOT, 'electron-builder.yml'), 'utf8')
     const cfg = parseYaml(raw) as {
+      files?: string[]
+      afterPack?: string
       asarUnpack?: string[]
       win?: { artifactName?: string }
       linux?: { icon?: string; target?: Array<{ target: string }> }
       appImage?: { artifactName?: string }
       deb?: { artifactName?: string }
     }
+    expect(cfg.files).toEqual(['out/**', 'resources/**', 'app_icon.ico', 'app_icon.png', 'LICENSE'])
+    expect(cfg.afterPack).toBe('scripts/verify-packaged-app.cjs')
     expect(cfg.asarUnpack).toEqual(
       expect.arrayContaining([
         '**/*.node',

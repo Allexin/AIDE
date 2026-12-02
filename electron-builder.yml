@@ -4,6 +4,17 @@ productName: AIDE
 directories:
   output: release
 
+# Package only runtime files. The working tree can contain local project data
+# and credentials in .aide and other directories that Git ignores.
+files:
+  - out/**
+  - resources/**
+  - app_icon.ico
+  - app_icon.png
+  - LICENSE
+
+afterPack: scripts/verify-packaged-app.cjs
+
 # Native modules must be unpacked from the asar so their .node binaries can be
 # dlopen'd at runtime (applies to every target, incl. Linux AppImage/deb).
 asarUnpack:

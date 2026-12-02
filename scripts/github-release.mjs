@@ -61,7 +61,9 @@ function requestRaw(url, { method = 'GET', headers = {}, body, file, redirects =
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8')
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`${method} ${url} → HTTP ${res.statusCode}: ${text.slice(0, 500)}`))
+          const error = new Error(`${method} ${url} → HTTP ${res.statusCode}: ${text.slice(0, 500)}`)
+          error.statusCode = res.statusCode
+          reject(error)
           return
         }
         resolve(text)
@@ -215,6 +217,13 @@ export async function checkAccess(token) {
 
 /** Find a release (drafts included) by tag, or null. */
 export async function findRelease(token, tag) {
+  // The published release is available by tag before it appears in the listing.
+  try {
+    return await request(token, 'GET', `${API}/releases/tags/${encodeURIComponent(tag)}`)
+  } catch (err) {
+    if (err.statusCode !== 404) throw err
+  }
+  // The releases list is also needed to find drafts, which may not resolve by tag.
   for (let page = 1; ; page++) {
     const releases = await request(token, 'GET', `${API}/releases?per_page=100&page=${page}`)
     const found = releases.find((r) => r.tag_name === tag)
