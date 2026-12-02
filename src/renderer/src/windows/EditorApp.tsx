@@ -16,7 +16,6 @@ import StatusBar from '../components/layout/StatusBar'
 import { connectPipelineStore } from '../store/usePipelineStore'
 import { connectPlanStore } from '../store/usePlanStore'
 import { connectFeatureStore } from '../store/useFeatureStore'
-import { connectTaskStore } from '../store/useTaskStore'
 
 export default function EditorApp(): React.ReactElement {
   const [initialized, setInitialized] = useState(false)
@@ -147,7 +146,6 @@ export default function EditorApp(): React.ReactElement {
   useEffect(() => connectFeatureStore(), [])
   useEffect(() => connectPipelineStore(), [])
   useEffect(() => connectPlanStore(), [])
-  useEffect(() => connectTaskStore(), [])
   // "Open in editor" from the file viewer window.
   useEffect(() => window.editorApi.onViewerOpenFile(({ absolute, relPath }) => {
     useEditorStore.getState().openFileInEditor(absolute, relPath)

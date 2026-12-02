@@ -2,7 +2,7 @@ import type { RunStatus } from './engine/types'
 import type { FeatureName } from '../../shared/features'
 
 /**
- * Why a feature switch cannot be turned off in a project now (docs/task-tracker-implementation.md §10),
+ * Why a feature switch cannot be turned off in a project now,
  * or null. Only work in progress refuses it: a run that is running or pausing (its step is still
  * going), and the plan autopilot while the Orchestrator decides or its step's run works. A run that
  * is paused, stopped or waiting for an answer is kept on disk and comes back with pipelines.

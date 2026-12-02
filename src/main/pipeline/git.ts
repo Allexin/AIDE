@@ -3,7 +3,6 @@ import { copyFileSync, existsSync, rmSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { PLANS_DIR, isPlanPath } from './plan/planStore'
-import { TASKS_DIR, isTrackerPath } from '../tasks/taskStore'
 import type { GitSetup } from './gitConfig'
 
 /**
@@ -12,12 +11,12 @@ import type { GitSetup } from './gitConfig'
  * stalls a run.
  */
 
-/** Pathspec of a diff that leaves plan and tracker files out. */
-const NOT_RECORDS = ['--', '.', `:(exclude)${PLANS_DIR}`, `:(exclude)${TASKS_DIR}`]
+/** Pathspec of a diff that leaves plan files out. */
+const NOT_RECORDS = ['--', '.', `:(exclude)${PLANS_DIR}`]
 
-/** Plan and tracker files: AIDE writes them while a run works, they are not part of its work and AIDE never stages them. */
+/** Plan files: AIDE writes them while a run works, they are not part of its work and AIDE never stages them. */
 function isAideRecordPath(path: string): boolean {
-  return isPlanPath(path) || isTrackerPath(path)
+  return isPlanPath(path)
 }
 
 const GIT_TIMEOUT_MS = 15_000

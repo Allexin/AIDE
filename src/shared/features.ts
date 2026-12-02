@@ -1,7 +1,6 @@
 /**
- * Feature switches (docs/task-tracker-implementation.md §10): pipelines, plans and the
- * task tracker can each be turned off. The value of a switch for a project is the last
- * layer that sets it, in this order:
+ * Feature switches: pipelines, plans and agent messaging can each be turned off. The value
+ * of a switch for a project is the last layer that sets it, in this order:
  *
  *   1. built-in default: on
  *   2. global: `features` in the user's app config (Settings, all projects)
@@ -12,9 +11,9 @@
  * layer. Pure functions, shared by the main process and the Settings window.
  */
 
-export type FeatureName = 'pipelines' | 'plans' | 'tracker' | 'agents'
+export type FeatureName = 'pipelines' | 'plans' | 'agents'
 
-export const FEATURE_NAMES: readonly FeatureName[] = ['pipelines', 'plans', 'tracker', 'agents']
+export const FEATURE_NAMES: readonly FeatureName[] = ['pipelines', 'plans', 'agents']
 
 /** What one layer sets: a key per switch it sets. */
 export type FeatureLayer = Partial<Record<FeatureName, boolean>>
@@ -43,9 +42,9 @@ export interface FeatureSettings {
   project: { path: string; config: FeatureLayer; personal: FeatureLayer } | null
 }
 
-export const ALL_FEATURES_ON: FeatureSet = Object.freeze({ pipelines: true, plans: true, tracker: true, agents: true })
+export const ALL_FEATURES_ON: FeatureSet = Object.freeze({ pipelines: true, plans: true, agents: true })
 
-export const FEATURE_LABEL: Record<FeatureName, string> = { pipelines: 'Pipelines', plans: 'Plans', tracker: 'Task tracker', agents: 'Agent messaging' }
+export const FEATURE_LABEL: Record<FeatureName, string> = { pipelines: 'Pipelines', plans: 'Plans', agents: 'Agent messaging' }
 
 const SOURCE_LABEL: Record<FeatureSource, string> = { default: 'built-in default', global: 'global', project: 'project config', personal: 'personal' }
 
@@ -77,7 +76,6 @@ export function resolveFeatures(layers: FeatureLayers): FeatureSet {
   return {
     pipelines: resolveFeature(layers, 'pipelines').on,
     plans: resolveFeature(layers, 'plans').on,
-    tracker: resolveFeature(layers, 'tracker').on,
     agents: resolveFeature(layers, 'agents').on
   }
 }
@@ -97,7 +95,6 @@ export function withFeatureChoice(layer: FeatureLayer, name: FeatureName, choice
 
 /** What a handler of a switched-off feature answers instead of acting. */
 export function featureOffText(name: FeatureName): string {
-  if (name === 'tracker') return 'The task tracker is turned off in Settings.'
   if (name === 'agents') return 'Agent messaging is turned off in Settings.'
   return `${FEATURE_LABEL[name]} are turned off in Settings.`
 }
@@ -109,7 +106,6 @@ export const PLAN_RUN_OFF_TEXT = 'The plan autopilot is unavailable: plans run t
 export function toolFeature(toolName: string): FeatureName | null {
   if (toolName.startsWith('pipeline_')) return 'pipelines'
   if (toolName.startsWith('plan_')) return 'plans'
-  if (toolName.startsWith('task_')) return 'tracker'
   if (toolName.startsWith('agent_')) return 'agents'
   return null
 }

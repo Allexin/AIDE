@@ -113,14 +113,13 @@ describe('AgentMessagingService (local)', () => {
     service = new AgentMessagingService({
       managers: () => [mgrA, mgrB],
       agentsEnabled: (p) => enabled[p] ?? true,
-      tabTasks: (p): Record<string, { id: string; title: string }> => p === projA ? { 'tab-1': { id: 'api-fix', title: 'Fix API' } } : {},
       runtimeDir: () => runtimeDir,
       activity
     })
     detach = service.attach()
   })
 
-  it('lists agents in current project by default, excludes plain-shell, and includes task & draft info', async () => {
+  it('lists agents in current project by default, excludes plain-shell, and includes draft info', async () => {
     activity.drafts.add('tab-2')
     const projectOnly = await service.listAgents(projA, 'tab-1', 'project')
     expect(projectOnly).toHaveLength(2)
@@ -131,8 +130,7 @@ describe('AgentMessagingService (local)', () => {
       sameProject: true,
       isSelf: true,
       status: 'idle',
-      hasUserDraft: false,
-      task: { id: 'api-fix', title: 'Fix API' }
+      hasUserDraft: false
     })
     expect(projectOnly[1]).toMatchObject({
       isSelf: false,

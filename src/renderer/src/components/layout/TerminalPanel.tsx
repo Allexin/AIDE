@@ -10,9 +10,7 @@ import RunStateBanner from '../pipeline/RunStateBanner'
 import PipelineView, { PipelineTabButton } from '../pipeline/PipelineView'
 import { hasPipelineTab, usePipelineStore } from '../../store/usePipelineStore'
 import { hasPlans, usePlanStore } from '../../store/usePlanStore'
-import { hasTasksTab, tabTaskLabel, useTaskStore } from '../../store/useTaskStore'
 import { pipelineTabShown, shownFeatures, useFeatureStore } from '../../store/useFeatureStore'
-import TasksView, { TasksTabButton } from '../tasks/TasksView'
 
 // VS Dark terminal theme
 const VS_DARK_THEME = {
@@ -352,20 +350,10 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
   const pipelineAvailable = features.pipelines || features.plans
   const pipelineTab = pipelineAvailable && (pipelineTabForced || (!pipelineTabDismissed && pipelineTabShown(features, hasRunTab, planExists)))
   const pipelineActive = pipelineViewActive && pipelineTab
-  // The Tasks tab sits next to it the same way, shown when the project has aide/tasks/ or opened from '+'.
-  const hasTasks = useTaskStore(hasTasksTab)
-  const tasksTabDismissed = useTaskStore((s) => s.tabDismissed)
-  const tasksTabForced = useTaskStore((s) => s.tabForced)
-  const tasksViewActive = useTaskStore((s) => s.viewActive)
-  const setTasksActive = useTaskStore((s) => s.setViewActive)
-  const tasksTab = features.tracker && (tasksTabForced || (!tasksTabDismissed && hasTasks))
-  const tasksActive = tasksViewActive && tasksTab && !pipelineActive
-  const terminalVisible = !pipelineActive && !tasksActive
+  const terminalVisible = !pipelineActive
 
-  // Any session tab switch (click, keyboard, main process) leaves the pipeline and Tasks tabs.
-  useEffect(() => { setPipelineActive(false); setTasksActive(false) }, [activeTabId, setPipelineActive, setTasksActive])
-  // The pipeline tab opened (here or from the run banner) leaves the Tasks tab.
-  useEffect(() => { if (pipelineActive) setTasksActive(false) }, [pipelineActive, setTasksActive])
+  // Any session tab switch (click, keyboard, main process) leaves the pipeline tab.
+  useEffect(() => { setPipelineActive(false) }, [activeTabId, setPipelineActive])
 
   const activeTab = tabs.find((tab) => tab.tabId === activeTabId)
 
@@ -409,11 +397,10 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
     // Render the switch synchronously: a terminal that is still hidden cannot take focus.
     flushSync(() => {
       setPipelineActive(false)
-      setTasksActive(false)
       setActiveTab(tabId)
     })
     fitFunctions.current.get(tabId)?.focus()
-  }, [setActiveTab, setPipelineActive, setTasksActive])
+  }, [setActiveTab, setPipelineActive])
 
   // H3: Close tab — kill PTY, remove from store
   const handleCloseTab = useCallback((tabId: string) => {
@@ -596,7 +583,6 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
       >
         {/* Session tab strip — scrolls horizontally on overflow */}
         {pipelineTab && <PipelineTabButton isActive={pipelineActive} onSelect={() => setPipelineActive(true)} />}
-        {tasksTab && <TasksTabButton isActive={tasksActive} onSelect={() => setTasksActive(true)} />}
         <TabStrip
           tabs={tabs}
           activeTabId={terminalVisible ? activeTabId : null}
@@ -640,7 +626,7 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
           )
         })()}
 
-        {/* [ + ] open session, viewer, plans/pipelines, or tasks */}
+        {/* [ + ] open session, viewer, or plans/pipelines */}
         <div ref={addMenuRef} style={{ position: 'relative', flexShrink: 0 }}>
           <button
             title="Open session, viewer, or panel"
@@ -695,15 +681,6 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
                   }}
                 />
               )}
-              {features.tracker && (
-                <AddMenuItem
-                  label="Tasks"
-                  onClick={() => {
-                    setAddMenuOpen(false)
-                    useTaskStore.getState().openTab()
-                  }}
-                />
-              )}
             </div>
           )}
         </div>
@@ -740,7 +717,6 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
           />
         ))}
         {pipelineActive && <PipelineView />}
-        {tasksActive && <TasksView />}
         {!initialized && (
           <div
             style={{
@@ -839,10 +815,7 @@ interface TabButtonProps {
 function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: TabButtonProps): React.ReactElement {
   const [dim, setDim] = useState(false)
   const [hovered, setHovered] = useState(false)
-  const tracker = useFeatureStore((s) => shownFeatures(s).tracker)
-  const task = useTaskStore((s) => s.tabTasks[tab.tabId])
-  const taskLabel = tracker ? tabTaskLabel(task) : null
-  const tooltip = [tab.slug, ...(tab.sessionId ? [`[${tab.sessionId}]`] : []), ...(tracker ? [task ? `Task: ${task.title} (${task.id})` : 'no task'] : [])].join('\n')
+  const tooltip = [tab.slug, ...(tab.sessionId ? [`[${tab.sessionId}]`] : [])].join('\n')
 
   useEffect(() => {
     if (!tab.attention) {
@@ -879,7 +852,7 @@ function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: Tab
         whiteSpace: 'nowrap',
         lineHeight: 1.5,
         flexShrink: 0,
-        maxWidth: taskLabel ? 320 : 200,
+        maxWidth: 200,
         overflow: 'hidden',
         textOverflow: 'ellipsis',
         userSelect: 'none',
@@ -890,7 +863,6 @@ function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: Tab
     >
       {isLocked && <span title="Remotely controlled" style={{ flexShrink: 0, fontSize: 12 }}>📱</span>}
       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{tab.slug}</span>
-      {taskLabel && <span style={{ flexShrink: 0, color: '#858585', fontSize: 11 }}>{taskLabel}</span>}
       {canClose && (hovered || isActive) && (
         <span
           onClick={(e) => { e.stopPropagation(); onClose() }}

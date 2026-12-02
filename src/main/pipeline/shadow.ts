@@ -5,7 +5,6 @@ import { join } from 'path'
 import { MAX_UNTRACKED_DIFF_BYTES, git, kindOf, prefixArgs, prefixRenameLines, type FileChange } from './git'
 import type { GitSetup } from './gitConfig'
 import { PLANS_DIR } from './plan/planStore'
-import { TASKS_DIR } from '../tasks/taskStore'
 
 /**
  * Shadow snapshots (docs/pipeline-git-modes-spec.md §5): a private git dir per
@@ -60,8 +59,8 @@ function dirWithin(dir: string, prefix: string): string | null {
 /** The scopes of a run: no git, the project; commits off, one per repo and the project's non-repo files if its root is not a repo. */
 export function shadowScopes(setup: GitSetup, projectPath: string): ShadowScope[] {
   const extra = setup.shadowExclude ?? []
-  // Plan and tracker files are AIDE's records, not a run's work.
-  const records = (prefix: string): string[] => [PLANS_DIR, TASKS_DIR].flatMap((folder) => { const dir = dirWithin(folder, prefix); return dir ? [anchored(dir)] : [] })
+  // Plan files are AIDE's records, not a run's work.
+  const records = (prefix: string): string[] => [PLANS_DIR].flatMap((folder) => { const dir = dirWithin(folder, prefix); return dir ? [anchored(dir)] : [] })
   const project = (id: string, inside: string[]): ShadowScope => ({ id, abs: projectPath, prefix: '', excludes: ['.aide/', ...records(''), ...DEFAULT_EXCLUDES, ...inside.map(anchored), ...extra] })
   if (setup.mode === 'none') return [project('project', [])]
 

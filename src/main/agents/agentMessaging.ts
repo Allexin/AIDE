@@ -44,7 +44,6 @@ export interface AgentInfo {
   isSelf: boolean
   /** Paired remote peer name; absent for agents running on this machine. */
   host?: string
-  task?: { id: string; title: string }
 }
 
 export interface UnreachablePeer {
@@ -89,7 +88,6 @@ export interface AgentActivitySource {
 export interface AgentMessagingDeps {
   managers: () => Iterable<AgentPtyManager>
   agentsEnabled: (projectPath: string) => boolean
-  tabTasks?: (projectPath: string) => Record<string, { id: string; title: string }>
   runtimeDir: () => string
   localPort?: () => number
   activity?: AgentActivitySource
@@ -308,13 +306,11 @@ export class AgentMessagingService {
       const projectPath = mgr.getProjectPath()
       if (!this.deps.agentsEnabled(projectPath)) continue
       const projectName = basename(projectPath) || projectPath
-      const tasks = this.deps.tabTasks?.(projectPath) ?? {}
       const isSame = callerProjectPath !== undefined && samePath(projectPath, callerProjectPath)
       for (const tab of mgr.getTabs()) {
         if (tab.toolId === 'plain-shell') continue
         const ready = mgr.isTabReady(tab.tabId)
         const status: AgentStatus = !ready ? 'starting' : this.activity.isIdle(tab.tabId) ? 'idle' : 'busy'
-        const task = tasks[tab.tabId]
         result.push({
           id: formatAgentId(projectPath, tab.tabId),
           tabId: tab.tabId,
@@ -326,8 +322,7 @@ export class AgentMessagingService {
           title: tab.title?.trim() || tab.toolName,
           status,
           hasUserDraft: this.activity.hasUserDraft(tab.tabId),
-          isSelf: isSame && !!callerTabId && tab.tabId === callerTabId,
-          ...(task ? { task } : {})
+          isSelf: isSame && !!callerTabId && tab.tabId === callerTabId
         })
       }
     }

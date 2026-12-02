@@ -54,8 +54,8 @@ describe('AIDE MCP server at launch', () => {
     const env = { ...server.env, ...server.tabEnv }
     expect(JSON.parse(claudeMcpConfig([server]))).toEqual({ mcpServers: { aide: { type: 'stdio', command: server.command, args: server.args, env } } })
     expect(claudeMcpEnv([server], {})).toBeUndefined()
-    expect(claudeMcpEnv([{ ...server, eagerTools: ['task_snapshot'] }], {})).toEqual({ ENABLE_TOOL_SEARCH: 'false' })
-    expect(claudeMcpEnv([{ ...server, eagerTools: ['task_snapshot'] }], { ENABLE_TOOL_SEARCH: 'auto:5' })).toBeUndefined()
+    expect(claudeMcpEnv([{ ...server, eagerTools: ['pipeline_hello'] }], {})).toEqual({ ENABLE_TOOL_SEARCH: 'false' })
+    expect(claudeMcpEnv([{ ...server, eagerTools: ['pipeline_hello'] }], { ENABLE_TOOL_SEARCH: 'auto:5' })).toBeUndefined()
     expect(JSON.parse(cursorMcpPlugin([server]))).toMatchObject({ name: 'aide', mcpServers: { aide: { command: server.command, args: server.args, env } } })
     const content = JSON.parse(openCodeMcpConfigContent([server], JSON.stringify({ theme: 'dark', mcp: { mine: { type: 'remote', url: 'http://x' } } })))
     expect(content).toEqual({
@@ -103,7 +103,7 @@ describe('AIDE MCP server at launch', () => {
     const path = join(project, '.agents', 'mcp_config.json')
     writeFileSync(path, JSON.stringify({ mcpServers: { mine: { command: 'node', args: ['x.js'] } } }))
 
-    const agyServer: LaunchMcpServer = { ...server, eagerTools: ['task_snapshot', 'agent_list', 'agent_send'] }
+    const agyServer: LaunchMcpServer = { ...server, eagerTools: ['pipeline_hello', 'agent_list', 'agent_send'] }
     expect(syncAntigravityMcpConfig(project, [agyServer], ['aide'])).toBe(true)
     expect(JSON.parse(readFileSync(path, 'utf-8')).mcpServers).toEqual({
       mine: { command: 'node', args: ['x.js'] },
@@ -113,7 +113,7 @@ describe('AIDE MCP server at launch', () => {
         env: server.env,
         timeoutSeconds: 3100,
         tools: {
-          task_snapshot: { eager: true },
+          pipeline_hello: { eager: true },
           agent_list: { eager: true },
           agent_send: { eager: true }
         }

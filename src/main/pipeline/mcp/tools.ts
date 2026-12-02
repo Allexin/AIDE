@@ -8,13 +8,10 @@ import { compactReport } from '../engine/reportView'
 import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compat'
 import type { PlanService } from '../plan/planService'
 import { buildPlanTools } from './planTools'
-import { buildTaskTools, withTrackerTail } from './taskTools'
 import { buildViewTools, type ViewToolEnvironment } from './viewTools'
 import { buildAgentTools, type AgentToolEnvironment } from './agentTools'
 import { buildSubagentTools, type SubagentToolEnvironment } from './subagentTools'
-import type { TaskService } from '../../tasks/taskService'
 import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, toolFeature, type FeatureSet } from '../../../shared/features'
-import { TRACKER_NO_PLAN_CLAUSE, TRACKER_PLAN_CLAUSE } from '../../tasks/taskSnapshot'
 
 /**
  * Pipeline MCP tools — the orchestrator's interface to AIDE (plan §4.2).
@@ -39,12 +36,6 @@ export interface ToolEnvironment {
   plans?: PlanService
   /** Plan guide text (`plan_guide`). */
   planGuide?: () => string
-  /** The task tracker (`task_*` tools). */
-  tasks?: TaskService
-  /** Task guide text (`task_guide`). */
-  taskGuide?: () => string
-  /** Whether a tab id names a terminal tab open in this AIDE: tracker writes need one. */
-  liveTab?: (tabId: string) => boolean
   /** Toolbar guide text (`toolbar_guide`). */
   toolbarGuide?: () => string
   /** The work instruction in effect (AIDE's or the user's override); empty for none. */
@@ -101,13 +92,12 @@ export function workInstructionFor(text: string, features: FeatureSet): string {
  * server is and when to turn to it. The server carries pipeline orchestration
  * today; other AIDE tools may join it.
  */
-export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTION, tracker: string = '', features: FeatureSet = ALL_FEATURES_ON): string {
-  // A feature turned off in Settings leaves its sentences out (docs/task-tracker-implementation.md §10).
+export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTION, features: FeatureSet = ALL_FEATURES_ON): string {
+  // A feature turned off in Settings leaves its sentences out.
   // Start with a compact index (<= 240 chars) so clients that truncate server instructions in
   // deferred tool listings (e.g. Codex CLI at ~250 chars) still expose every enabled domain;
   // full per-domain details follow for clients that read the entire instructions string.
   const summaryParts = [
-    ...(features.tracker ? ['task tracker (task_snapshot, task_*)'] : []),
     ...(features.plans ? ['plans (plan_*)'] : []),
     ...(features.pipelines ? ['pipelines (pipeline_*)'] : []),
     'file viewer (view_show)',
@@ -124,7 +114,6 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
   const guides = [
     ...(features.pipelines ? ['pipeline_guide (writing machines)'] : []),
     ...(features.plans ? ['plan_guide (writing plans)'] : []),
-    ...(features.tracker ? ['task_guide (the task tracker)'] : []),
     'toolbar_guide (toolbar buttons in aide/toolbar.json)'
   ]
   const rest = [
@@ -133,10 +122,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     features.pipelines ? 'Start with pipeline_hello: it returns the rules and how to receive pipeline events.' : '',
     `Guides, read when the task calls for them: ${guides.join(', ')}.`
   ].filter(Boolean).join(' ')
-  // The tracker part (task tracker §7) is a paragraph of its own: it has lines of its own.
-  // The tracker's rule sends short-lived work to a plan: not with plans off.
-  const trackerPart = features.plans ? tracker : tracker.replace(TRACKER_PLAN_CLAUSE, TRACKER_NO_PLAN_CLAUSE)
-  return [intro, features.tracker ? trackerPart.trim() : '', rest].filter(Boolean).join('\n\n')
+  return [intro, rest].filter(Boolean).join('\n\n')
 }
 
 /** How the Strategist receives pipeline events; with plans off, nothing about plans. */
@@ -514,18 +500,14 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
         return waitText(await waitForEvent(context, null, since, waitSeconds(seconds, DEFAULT_WAIT_SEC)), env(), context.projectPath, context.tabId)
       }
     })),
-    ...buildTaskTools(() => ({ tasks: env().tasks, guide: env().taskGuide, liveTab: env().liveTab })),
     ...buildViewTools(() => ({ show: env().viewShow })),
     ...buildAgentTools(() => env().agents ?? {}),
     ...buildSubagentTools(() => env().subagents)
   )
-  const onTailError = (err: unknown): void => { logEvent('task-tail-failed', { message: err instanceof Error ? err.message : String(err) }, 'warn') }
-  // Feature switches (docs/task-tracker-implementation.md §10): the tools of a feature that is
-  // off are not offered, the tracker tail is not added with the tracker off, and plan_run says
+  // Feature switches: the tools of a feature that is off are not offered, and plan_run says
   // up front that it cannot run while pipelines are off.
   const features = env().features ?? ALL_FEATURES_ON
   return tools
     .filter((tool) => { const feature = toolFeature(tool.name); return feature === null || features[feature] })
     .map((tool) => tool.name === 'plan_run' && !features.pipelines ? { ...tool, description: `${PLAN_RUN_OFF_TEXT} ${tool.description}`, handler: () => fail(PLAN_RUN_OFF_TEXT) } : tool)
-    .map((tool) => withTrackerTail(tool, () => (env().features ?? ALL_FEATURES_ON).tracker ? env().tasks : undefined, onTailError))
 }

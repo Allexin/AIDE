@@ -28,9 +28,9 @@ describe('feature switches: layers', () => {
   })
 
   it('switches of different layers combine', () => {
-    const layers = { global: { pipelines: false, tracker: false }, project: { plans: false, tracker: true }, personal: { pipelines: true } }
-    expect(resolveFeatures(layers)).toEqual({ pipelines: true, plans: false, tracker: true, agents: true })
-    expect(resolveFeature(layers, 'tracker')).toEqual({ on: true, source: 'project' })
+    const layers = { global: { pipelines: false, agents: false }, project: { plans: false, agents: true }, personal: { pipelines: true } }
+    expect(resolveFeatures(layers)).toEqual({ pipelines: true, plans: false, agents: true })
+    expect(resolveFeature(layers, 'agents')).toEqual({ on: true, source: 'project' })
   })
 
   it('the inherited value stops at a layer', () => {
@@ -46,8 +46,8 @@ describe('feature switches: layers', () => {
     expect(parseFeatureLayer(undefined)).toEqual({})
     expect(parseFeatureLayer('off')).toEqual({})
     expect(parseFeatureLayer([false])).toEqual({})
-    expect(parseFeatureLayer({ pipelines: 'false', plans: 0, tracker: null, other: false })).toEqual({})
-    expect(parseFeatureLayer({ pipelines: false, tracker: true })).toEqual({ pipelines: false, tracker: true })
+    expect(parseFeatureLayer({ pipelines: 'false', plans: 0, agents: null, other: false })).toEqual({})
+    expect(parseFeatureLayer({ pipelines: false, agents: true })).toEqual({ pipelines: false, agents: true })
     expect(resolveFeatures({ global: { pipelines: 'off' } })).toEqual(ALL_FEATURES_ON)
   })
 })
@@ -55,15 +55,14 @@ describe('feature switches: layers', () => {
 describe('feature switches: helpers', () => {
   it('a choice of Default removes the key; On and Off set it', () => {
     expect(withFeatureChoice({ plans: false }, 'plans', 'default')).toEqual({})
-    expect(withFeatureChoice({}, 'tracker', 'off')).toEqual({ tracker: false })
-    expect(withFeatureChoice({ tracker: false }, 'tracker', 'on')).toEqual({ tracker: true })
+    expect(withFeatureChoice({}, 'agents', 'off')).toEqual({ agents: false })
+    expect(withFeatureChoice({ agents: false }, 'agents', 'on')).toEqual({ agents: true })
   })
 
   it('tools belong to a switch by name prefix; other tools to none', () => {
     const expected: Array<[string, FeatureName | null]> = [
       ['pipeline_hello', 'pipelines'],
       ['plan_run', 'plans'],
-      ['task_snapshot', 'tracker'],
       ['agent_list', 'agents'],
       ['agent_send', 'agents'],
       ['toolbar_guide', null]
@@ -73,7 +72,6 @@ describe('feature switches: helpers', () => {
 
   it('says a feature is turned off in Settings', () => {
     for (const name of FEATURE_NAMES) expect(featureOffText(name)).toContain('turned off in Settings')
-    expect(featureOffText('tracker')).toBe('The task tracker is turned off in Settings.')
     expect(featureOffText('agents')).toBe('Agent messaging is turned off in Settings.')
   })
 })

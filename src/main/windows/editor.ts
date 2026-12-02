@@ -22,18 +22,9 @@ import { startToolbarWatcher } from '../toolbar/toolbarWatcher'
 import { rebuildMenu, removeEditorWindow } from '../menu'
 import type { StartupTerminalOptions } from '../pty/ptyManager'
 import { getProjectUserPath } from '../config/projectUserData'
-import { attachPipelineProject, taskService } from '../pipeline'
+import { attachPipelineProject } from '../pipeline'
 import { viewerService } from '../viewer/viewerService'
 
-
-/** Drop the task bindings of closed tabs; a failure to write them is recorded, never thrown into a close. */
-function unbindTaskTabs(projectPath: string, tabIds: string[]): void {
-  try {
-    taskService.unbindTabs(projectPath, tabIds)
-  } catch (err) {
-    logEvent('task-unbind-failed', { projectPath, tabIds, message: err instanceof Error ? err.message : String(err) }, 'warn')
-  }
-}
 
 export interface OpenProjectOptions {
   terminal?: StartupTerminalOptions
@@ -138,8 +129,6 @@ export function openProjectAndTrack(
   }
   ptyMgr.onTabClosed = (tabId) => {
     thinkingWatcher.stopWatching(tabId)
-    // A closed tab works on no task any more (task tracker §6).
-    unbindTaskTabs(projectPath, [tabId])
     viewerService.tabClosed(projectPath, tabId)
   }
 
@@ -207,8 +196,6 @@ export function openProjectAndTrack(
   })
 
   editorWin.on('closed', () => {
-    // The window's tabs close with it, so they work on no task any more.
-    unbindTaskTabs(projectPath, ptyMgr.getTabs().map((tab) => tab.tabId))
     detachPipeline()
     viewerService.detachProject(projectPath)
     // Save active sessions before disposing (must be before disposeAll clears tabs)

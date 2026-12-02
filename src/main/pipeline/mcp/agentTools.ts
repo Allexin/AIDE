@@ -16,7 +16,7 @@ export function buildAgentTools(env: () => AgentToolEnvironment): ToolDefinition
         'List running interactive AI agent tabs in AIDE. Default scope is "project" (this project only); ' +
         'pass scope: "all" to list agents across all open AIDE windows on this machine and any paired remote AIDE peers ' +
         '(remote agent ids use "@<peer>:<projectKey>:<tabId>" and include a "host" field; unreachable peers are reported in "unreachablePeers"). ' +
-        'Returns each agent\'s id (use with agent_send), title, tool, status (idle/busy/starting), whether the user has unsent text in its input box, and its current task if any.',
+        'Returns each agent\'s id (use with agent_send), title, tool, status (idle/busy/starting), and whether the user has unsent text in its input box.',
       inputSchema: {
         type: 'object',
         properties: {

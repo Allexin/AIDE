@@ -69,7 +69,6 @@ const TABS: { id: TabId; label: string }[] = [
 const FEATURE_NOTE: Record<FeatureName, string> = {
   pipelines: 'The Pipeline tab and the pipeline_* tools of agents.',
   plans: 'The plan views, the plan sensor in the status bar and the plan_* tools. Plans run through pipelines: with pipelines off, the plan autopilot cannot run.',
-  tracker: 'The Tasks tab, the current task on terminal tabs and the task_* tools.',
   agents: 'Inter-agent messaging across AIDE windows and headless subagents (agent_spawn) in this project.'
 }
 
@@ -579,9 +578,9 @@ function RemotePeersSection({ remoteEnabled, active }: { remoteEnabled: boolean;
 }
 
 /**
- * Feature switches (docs/task-tracker-implementation.md §10): the global part for every
- * project, and this user's choice for the project whose window opened Settings. The project
- * layer (`features` in aide/config.json) has no UI; it shows here as what a project inherits.
+ * Feature switches: the global part for every project, and this user's choice for the
+ * project whose window opened Settings. The project layer (`features` in aide/config.json)
+ * has no UI; it shows here as what a project inherits.
  */
 function FeaturesSection({ value, onChange }: {
   value: FeatureSettings
@@ -592,7 +591,7 @@ function FeaturesSection({ value, onChange }: {
   return (
     <>
       <p style={noteStyle}>
-        A switch that is off hides its views and its MCP tools; nothing on disk is deleted (aide/plans/, aide/tasks/
+        A switch that is off hides its views and its MCP tools; nothing on disk is deleted (aide/plans/
         and the run history stay and come back when it is on again). Views change when you save; agents get the change
         in CLI sessions started after saving, since a session reads its tool list when it starts.
       </p>

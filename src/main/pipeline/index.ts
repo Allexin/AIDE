@@ -26,8 +26,6 @@ import { ShadowStore } from './shadow'
 import { PlanService } from './plan/planService'
 import { tabCacheTtl } from './promptCache'
 import { smokeTestMachine } from './smoke'
-import { TaskService } from '../tasks/taskService'
-import { isTrackerPath } from '../tasks/taskStore'
 import { ptyRegistry } from '../pty/registry'
 import { tabActivity } from '../pty/tabActivity'
 import { AgentMessagingService } from '../agents/agentMessaging'
@@ -97,13 +95,6 @@ export function featureBusy(projectPath: string, feature: FeatureName): string |
   })
 }
 
-/** The task trackers of the open projects; the MCP tools and the tasks tab work through this. */
-export const taskService = new TaskService({
-  userDir: (projectPath) => getProjectUserPath(projectPath, 'tasks'),
-  liveTab,
-  runActive: (projectPath) => pipelineManager.activeRun(projectPath) !== null
-})
-
 /** Paired remote AIDE peers stored in userData (`remote-peers.json`). */
 export const peerStore = new PeerStore(() => join(app.getPath('userData'), REMOTE_PEERS_FILENAME))
 
@@ -111,7 +102,6 @@ export const peerStore = new PeerStore(() => join(app.getPath('userData'), REMOT
 export const agentMessaging = new AgentMessagingService({
   managers: () => ptyRegistry.values(),
   agentsEnabled: (projectPath) => projectFeatures(projectPath).agents,
-  tabTasks: (projectPath) => projectFeatures(projectPath).tracker ? taskService.tabTasks(projectPath) : {},
   runtimeDir,
   localPort: () => pipelineServer.getPort(),
   peerStore
@@ -128,28 +118,6 @@ const subagents = new SubagentService(
 )
 
 const forgetSubagents = (tabId: string): void => subagents.forgetTab(tabId)
-
-/** Whether a tab id names a terminal tab open in this AIDE. */
-function liveTab(tabId: string): boolean {
-  for (const mgr of ptyRegistry.values()) if (mgr.getTabs().some((tab) => tab.tabId === tabId)) return true
-  return false
-}
-
-/** The tracker part of the server instructions for a session that starts; its tracker tail counts from now. */
-function trackerOrientation(projectPath: string, connectionId: string): string {
-  try {
-    const text = taskService.orientation(projectPath)
-    taskService.beginConnection(projectPath, connectionId)
-    return text
-  } catch (err) {
-    logEvent('task-orientation-failed', { projectPath, message: err instanceof Error ? err.message : String(err) }, 'warn')
-    return ''
-  }
-}
-
-function taskGuide(): string {
-  return readFileSync(join(__dirname, '../../resources/docs/task-guide.md'), 'utf8')
-}
 
 function planGuide(): string {
   return readFileSync(join(__dirname, '../../resources/docs/plan-guide.md'), 'utf8')
@@ -191,10 +159,10 @@ export async function startPipelineServer(): Promise<void> {
         list: () => agentMessaging.listLocal(),
         send: (req) => agentMessaging.deliverLocal(req)
       },
-      // A feature switched off in Settings leaves its part out; with the tracker off no tail starts.
+      // A feature switched off in Settings leaves its part out.
       instructions: (context) => {
         const features = projectFeatures(context.projectPath)
-        return serverInstructions(workInstruction(), features.tracker ? trackerOrientation(context.projectPath, context.connectionId) : '', features)
+        return serverInstructions(workInstruction(), features)
       },
       // The switches of the asking project, read for every request (a client reads the list at initialize).
       unavailableTool: (name, context) => {
@@ -211,9 +179,6 @@ export async function startPipelineServer(): Promise<void> {
           smoke: (projectPath, machineId, pingAgents) => smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents),
           plans: planService,
           planGuide,
-          tasks: taskService,
-          taskGuide,
-          liveTab,
           toolbarGuide,
           workInstruction,
           cacheTtl: tabCacheTtl,
@@ -281,29 +246,11 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
   planService.on('changed', onPlanChanged)
   const onDecisionEntry = (path: string, planId: string, decision: number): void => { if (path === projectPath) send('plan:decision-entry', { planId, decision }) }
   planService.on('decision-entry', onDecisionEntry)
-  // A write of the service comes back through the FS watcher as a second 'changed': the
-  // window hears of a change only when what a view shows differs from the last notice.
-  let tasksKey: string | null = null
-  const onTasksChanged = (path: string): void => {
-    if (path !== projectPath) return
-    let key: string | null = null
-    try {
-      key = taskService.changeKey(projectPath)
-    } catch (err) {
-      logEvent('task-change-key-failed', { projectPath, message: err instanceof Error ? err.message : String(err) }, 'warn')
-    }
-    if (key !== null && key === tasksKey) return
-    tasksKey = key
-    send('tasks:changed', projectPath)
-  }
-  taskService.on('changed', onTasksChanged)
-  // The FS watcher skips dot paths only: changes under aide/tasks/ reach it, the lease file does not.
   // aide/config.json may carry the project layer of the feature switches (put there by hand):
   // the window reads its switches again, as it does after Settings saves them.
-  const stopTaskWatch = addFsChangeObserver((path, fullPath) => {
+  const stopConfigWatch = addFsChangeObserver((path, fullPath) => {
     if (path !== projectPath) return
     const inProject = relative(projectPath, fullPath)
-    if (isTrackerPath(inProject)) taskService.notifyDiskChange(projectPath)
     if (inProject.split(sep).join('/') === 'aide/config.json') send('features:changed', projectPath)
   })
   try {
@@ -317,9 +264,7 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
     unsubscribe()
     planService.off('changed', onPlanChanged)
     planService.off('decision-entry', onDecisionEntry)
-    taskService.off('changed', onTasksChanged)
-    stopTaskWatch()
-    taskService.forget(projectPath)
+    stopConfigWatch()
     planService.forget(projectPath)
     pipelineManager.forget(projectPath)
     orchestrators.forgetProject(projectPath)

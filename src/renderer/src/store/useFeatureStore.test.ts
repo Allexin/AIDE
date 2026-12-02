@@ -19,11 +19,11 @@ describe('feature store', () => {
   it('a watcher hears a switch once it is known and each time it changes', () => {
     useFeatureStore.setState({ features: null })
     const heard: boolean[] = []
-    const stop = watchFeature('tracker', (on) => heard.push(on))
+    const stop = watchFeature('agents', (on) => heard.push(on))
     expect(heard).toEqual([])
     useFeatureStore.getState().setFeatures(ALL_FEATURES_ON)
     useFeatureStore.getState().setFeatures({ ...ALL_FEATURES_ON, plans: false })
-    useFeatureStore.getState().setFeatures({ ...ALL_FEATURES_ON, tracker: false })
+    useFeatureStore.getState().setFeatures({ ...ALL_FEATURES_ON, agents: false })
     stop()
     useFeatureStore.getState().setFeatures(ALL_FEATURES_ON)
     expect(heard).toEqual([true, false])

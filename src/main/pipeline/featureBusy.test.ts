@@ -27,7 +27,7 @@ describe('turning a feature off while work is going on', () => {
     expect(featureBusyReason('P', 'plans', { run: run('running'), autopilotPlan: null })).toBeNull()
   })
 
-  it('the tracker is never held back', () => {
-    expect(featureBusyReason('P', 'tracker', { run: run('running'), autopilotPlan: 'p' })).toBeNull()
+  it('agent messaging is never held back', () => {
+    expect(featureBusyReason('P', 'agents', { run: run('running'), autopilotPlan: 'p' })).toBeNull()
   })
 })
