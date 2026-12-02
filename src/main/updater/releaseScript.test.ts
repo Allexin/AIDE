@@ -22,6 +22,7 @@ interface ReleaseStub {
 }
 
 interface ReleaseModule {
+  hasValidReleaseNotes: (notes: string, version: string) => boolean
   resolveTargetPlatform: (argv: string[], hostPlatform?: string) => 'win' | 'linux'
   getPlatformConfig: (
     targetPlatform: string,
@@ -109,6 +110,15 @@ beforeAll(async () => {
 })
 
 describe('scripts/release.mjs cross-platform support', () => {
+  it('requires a matching version, changelog and valid date in release notes', () => {
+    const notes = 'AIDE Stable Release 0.1.503\n\n## Fixes\n\n- Fix packaging.\n\nAIDE Release Date 2026-12-02'
+    expect(releaseMod.hasValidReleaseNotes(notes, '0.1.503')).toBe(true)
+    expect(releaseMod.hasValidReleaseNotes(notes.replaceAll('\n', '\r\n'), '0.1.503')).toBe(true)
+    expect(releaseMod.hasValidReleaseNotes(notes, '0.1.504')).toBe(false)
+    expect(releaseMod.hasValidReleaseNotes('## Changes\n\n- Fix packaging.', '0.1.503')).toBe(false)
+    expect(releaseMod.hasValidReleaseNotes(notes.replace('2026-12-02', '2026-02-30'), '0.1.503')).toBe(false)
+    expect(releaseMod.hasValidReleaseNotes(notes.replace('## Fixes\n\n- Fix packaging.', ' '), '0.1.503')).toBe(false)
+  })
   it('resolves --platform win|linux|auto with host OS default', () => {
     expect(releaseMod.resolveTargetPlatform([], 'win32')).toBe('win')
     expect(releaseMod.resolveTargetPlatform([], 'linux')).toBe('linux')

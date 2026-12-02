@@ -100,7 +100,9 @@ opens the GitHub releases page: `https://github.com/Allexin/AIDE/releases`
 ## Release checklist
 
 To supply a reviewed description to the release script, save it as
-`release/AIDE-<version>-release-notes.txt` before running the release.
+`release/AIDE-<version>-release-notes.txt` before running the release. The
+release script rejects descriptions without the matching version header, a
+non-empty changelog, and a valid date footer before uploading any artifacts.
 
 1. Bump `version` in `package.json`
 2. Run `npm run build`

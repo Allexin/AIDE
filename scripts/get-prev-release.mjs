@@ -7,7 +7,7 @@
 
 import https from 'https'
 
-const RELEASES_API_URL = 'https://api.github.com/repos/Allexin/AIDE/releases?per_page=100'
+const RELEASES_API_URL = 'https://api.github.com/repos/Allexin/AIDE/releases'
 
 function fetchPage(url, redirects = 5) {
   return new Promise((resolve, reject) => {
@@ -25,7 +25,7 @@ function fetchPage(url, redirects = 5) {
       }
       if (res.statusCode !== 200) {
         res.resume()
-        reject(new Error(`HTTP ${res.statusCode}`))
+        reject(Object.assign(new Error(`HTTP ${res.statusCode}`), { statusCode: res.statusCode }))
         return
       }
       const chunks = []
@@ -40,9 +40,17 @@ async function main() {
   const excludeVersion = process.argv[2]
   let releases
   try {
-    const json = await fetchPage(RELEASES_API_URL)
-    releases = JSON.parse(json)
+    // A newly published release can appear at /latest before it appears in the list.
+    const [list, latest] = await Promise.all([
+      fetchPage(`${RELEASES_API_URL}?per_page=100`).then(JSON.parse),
+      fetchPage(`${RELEASES_API_URL}/latest`).then(JSON.parse).catch((err) => {
+        if (err.statusCode !== 404) throw err
+        return null
+      })
+    ])
+    releases = list
     if (!Array.isArray(releases)) throw new Error('Unexpected GitHub releases response')
+    if (latest) releases.push(latest)
   } catch (err) {
     console.error(`ERROR: Cannot read GitHub releases: ${err.message}`)
     console.error(`       Release notes generation requires internet access.`)

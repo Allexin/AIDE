@@ -141,6 +141,15 @@ export function parseAgyResult(stdout) {
   return resultEvent
 }
 
+export function hasValidReleaseNotes(notes, version) {
+  const text = notes.trim().replace(/\r\n/g, '\n')
+  const block = /^AIDE Stable Release (\d+\.\d+\.\d+)\n\n([\s\S]+)\n\nAIDE Release Date (\d{4}-\d{2}-\d{2})$/.exec(text)
+  if (!block || block[1] !== version || !block[2].trim()) return false
+  if (/^\s*AIDE (?:Stable Release|Release Date)\b/m.test(block[2])) return false
+  const date = new Date(`${block[3]}T00:00:00Z`)
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(block[3])
+}
+
 /**
  * Parse sha256sum-format text into a Map<filename, lowercaseHex>.
  * Keeps the first occurrence per filename to match the in-app updater (`findChecksum` in installer.ts).
@@ -603,6 +612,7 @@ async function main() {
 
   const notesPath = resolve(ROOT, `release/AIDE-${version}-release-notes.txt`)
   let notes = ''
+  let generatedNotes = false
   if (resume && existingRelease?.body?.trim()) {
     notes = existingRelease.body.trim()
     console.log(`✓ Reusing release notes from existing GitHub release v${version}`)
@@ -710,6 +720,13 @@ Rules:
     }
 
     notes = responseText
+    generatedNotes = true
+  }
+
+  if (!hasValidReleaseNotes(notes, version)) {
+    fail(`Invalid release description for v${version}. Use the version header, non-empty changelog and date footer from docs/release-format.md.`)
+  }
+  if (generatedNotes) {
     writeFileSync(notesPath, notes, 'utf8')
     console.log(`✓ Release notes written to release/AIDE-${version}-release-notes.txt`)
   }
