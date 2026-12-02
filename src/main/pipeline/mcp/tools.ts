@@ -114,7 +114,8 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
   const guides = [
     ...(features.pipelines ? ['pipeline_guide (writing machines)'] : []),
     ...(features.plans ? ['plan_guide (writing plans)'] : []),
-    'toolbar_guide (toolbar buttons in aide/toolbar.json)'
+    'toolbar_guide (toolbar buttons in aide/toolbar.json)',
+    'aide_guide (questions about AIDE itself — points to its GitHub source & docs)'
   ]
   const rest = [
     // The work instruction sends agents to pipeline runs: it goes with pipelines.
@@ -480,6 +481,30 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       handler: () => {
         const guide = env().toolbarGuide?.()
         return guide ? ok(guide) : fail('The toolbar guide is not available.')
+      }
+    },
+    {
+      name: 'aide_guide',
+      description: 'How to answer user questions about AIDE itself (UI, settings, shortcuts, remote access, accounts, CLIs, troubleshooting): points to AIDE\'s public GitHub repository so you can inspect the actual docs and source code instead of guessing.',
+      inputSchema: OBJECT({}),
+      handler: () => {
+        const version = env().aideVersion
+        return ok([
+          `AIDE v${version} is open-source: https://github.com/Allexin/AIDE`,
+          '',
+          'When the user asks how to use AIDE, where a feature or setting lives, what shortcuts exist, or how something works internally, inspect the actual docs and source on GitHub instead of guessing:',
+          '- Repository: https://github.com/Allexin/AIDE',
+          `- Raw files (main / release tag v${version}): https://raw.githubusercontent.com/Allexin/AIDE/main/<path> (or replace \`main\` with \`v${version}\`)`,
+          '- File tree API: https://api.github.com/repos/Allexin/AIDE/git/trees/main?recursive=1',
+          '',
+          'Where to look first:',
+          '- `README.md` — user-facing overview of AIDE features and UI',
+          '- `AGENTS.md` — architecture, panels, config paths, and conventions',
+          '- `docs/` — feature specs (remote access, self-update, file viewer, crash diagnostics, etc.)',
+          '- `src/main/` and `src/renderer/src/` — exact implementation, shortcuts, settings, and UI',
+          '',
+          'Use whatever tool you have available (web fetch, curl, or gh) to read the relevant files and give an accurate answer. For pipelines, plans, and toolbar buttons, the local MCP guides (`pipeline_guide`, `plan_guide`, `toolbar_guide`) are already bundled and need no network.'
+        ].join('\n'))
       }
     },
     {

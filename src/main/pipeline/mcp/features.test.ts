@@ -119,9 +119,17 @@ describe('feature switches in the MCP server', () => {
     const mcp = server((projectPath) => projectPath === 'a' ? { pipelines: false, plans: false, agents: false } : ALL_FEATURES_ON)
     const a = await session(mcp, 'a')
     const b = await session(mcp, 'b')
-    expect(a.tools).toEqual(['toolbar_guide', 'view_show'])
+    expect(a.tools).toEqual(['toolbar_guide', 'aide_guide', 'view_show'])
     expect(b.tools.length).toBeGreaterThan(20)
     expect(b.instructions).toContain('pipeline_hello')
+  })
+
+  it('aide_guide points agents to the public GitHub repository with the running version', async () => {
+    const mcp = server(() => ({ pipelines: false, plans: false, agents: false }))
+    const res = await call(mcp, 'aide_guide')
+    expect(res.isError).toBeUndefined()
+    expect(res.text).toContain('https://github.com/Allexin/AIDE')
+    expect(res.text).toContain('AIDE vt')
   })
 
   it('a change of the switches reaches the next session', async () => {
