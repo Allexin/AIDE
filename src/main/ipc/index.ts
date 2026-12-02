@@ -11,7 +11,7 @@ import { getAppConfig, getToolConfig, updateAppConfig, updateToolConfig } from '
 import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, UpdatesConfig } from '../config/appConfig'
 import { AIDE_WORK_INSTRUCTION } from '../pipeline/mcp/tools'
 import { getUpdateStatus, skipVersion, dismissNotification, getInstallTarget, RELEASES_URL } from '../updater/updater'
-import { applyInstall, cancelInstall, getInstallState, initSelfUpdate, startInstall, type InstallAnswer } from '../updater/selfUpdate'
+import { applyInstall, cancelInstall, canSelfUpdate, getInstallState, initSelfUpdate, startInstall, type InstallAnswer } from '../updater/selfUpdate'
 import { readProjectSettings, writeProjectSettings } from '../config/projectConfig'
 import {
   readToolbarButtons,
@@ -1565,6 +1565,7 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   initSelfUpdate(() => openProjects)
   ipcMain.handle('updater:install-state', () => getInstallState())
   ipcMain.handle('updater:install-start', (): InstallAnswer => {
+    if (!canSelfUpdate()) return { ok: false, blockers: { work: [], toolbarProcesses: 0, otherInstances: [] } }
     const target = getInstallTarget()
     if (!target) return { ok: false, blockers: { work: [], toolbarProcesses: 0, otherInstances: [] } }
     return startInstall(target.version, target)

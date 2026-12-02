@@ -8,9 +8,9 @@ Target: x64, glibc-based distros (Ubuntu 22.04+ / Debian 12+ / Linux Mint 21–2
 Wayland and X11 both work.
 
 > **Current status (Phase 2 in progress):** Core Linux support, cross-PC **Remote Peers**
-> pairing/messaging, `curl`-independent CLI hooks, and XDG "Open With..." associated apps
-> are implemented. Remaining Phase 2 items (AppImage self-update and Linux release script
-> automation) are tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
+> pairing/messaging, `curl`-independent CLI hooks, XDG "Open With..." associated apps,
+> and AppImage self-update are implemented. The remaining Phase 2 item (Linux release
+> script automation and final polish) is tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
 
 ## System prerequisites
 
@@ -203,11 +203,12 @@ command -v claude
   (Cross-PC Agents) → Add Peer** form (port `3847`). Pairing issues a per-peer
   bearer token; once paired, `agent_list` (`scope: "all"`) and `agent_send` reach
   remote interactive agent tabs via `@<peerName>:<projectKey>:<tabId>`.
-- **Updater:** packaged Windows builds support in-app self-update (downloading and
-  swapping the portable `.7z` archive; see [`docs/self-update.md`](docs/self-update.md)).
-  On Linux, the updater is currently **notify-only** — it checks GitHub Releases for
-  newer versions and links to the release page. AppImage self-update is planned for
-  Phase 2; packaged `.deb` installs remain notify-only.
+- **Updater:** packaged Windows portable builds and packaged Linux **AppImage** builds
+  (when `APPIMAGE` is set) support in-app self-update (downloading, verifying against
+  `SHA256SUMS`, and swapping in place via a detached helper with rollback; see
+  [`docs/self-update.md`](docs/self-update.md)). Packaged `.deb` installs and dev runs
+  remain **notify-only** — they check GitHub Releases for newer versions and link to
+  the release page.
 - **Unreal/Unity integration:** Windows-only — their preset groups are hidden and
   project auto-detection is skipped off Windows (registry-based engine discovery has
   no Linux equivalent).

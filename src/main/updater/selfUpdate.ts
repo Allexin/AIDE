@@ -1,13 +1,15 @@
 import { app, BrowserWindow, net } from 'electron'
 import { execFile, spawn } from 'child_process'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { randomBytes } from 'crypto'
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { logEvent } from '../diagnostics'
 import { pipelineManager, planService } from '../pipeline'
 import { getRunningCount } from '../toolbar/processManager'
 import {
-  APPLY_CONFIG, STAGING_PREFIX, downloadFile, findBuildRoot, findChecksum, otherInstances, settleUpdateFolder,
-  type AideProcess, type InstallAssets
+  APPLY_CONFIG, STAGING_PREFIX, detectAppImageExtractAndRun, downloadFile, findBuildRoot, findChecksum,
+  isSelfUpdateSupported, listLinuxAppImageProcesses, otherInstances, resolveUpdateDir, safeRealpath,
+  settleUpdateFolder, type AideProcess, type InstallAssets
 } from './installer'
 
 export type InstallPhase = 'idle' | 'downloading' | 'verifying' | 'unpacking' | 'ready' | 'failed'
@@ -37,10 +39,15 @@ const PROCESS_LIST_TIMEOUT_MS = 15_000
 let state: InstallState = { phase: 'idle', version: null, received: 0, total: null, error: null }
 let abort: AbortController | null = null
 let stagedBuild: string | null = null
+let pendingApplyBuild: string | null = null
 let projects: () => Map<string, BrowserWindow> = () => new Map()
 
 export function initSelfUpdate(openProjects: () => Map<string, BrowserWindow>): void {
   projects = openProjects
+}
+
+function isLinuxAppImage(): boolean {
+  return process.platform === 'linux' && isSelfUpdateSupported('linux', app.isPackaged, process.env, process.execPath)
 }
 
 function installDir(): string {
@@ -48,7 +55,7 @@ function installDir(): string {
 }
 
 function updateDir(): string {
-  return join(installDir(), '.update')
+  return resolveUpdateDir(process.platform, process.execPath, app.getPath('userData'), process.env.APPIMAGE)
 }
 
 function stagingDir(): string {
@@ -66,9 +73,21 @@ export function getInstallState(): InstallState {
   return state
 }
 
-/** Self-update replaces the portable folder; a dev run and the Linux packages have none. */
+/** Self-update replaces the portable folder (Windows) or AppImage file (Linux); dev runs and .deb packages stay notify-only. */
 export function canSelfUpdate(): boolean {
-  return process.platform === 'win32' && app.isPackaged
+  return isSelfUpdateSupported(process.platform, app.isPackaged, process.env, process.execPath)
+}
+
+function onWillQuit(): void {
+  const build = pendingApplyBuild
+  pendingApplyBuild = null
+  if (!build) return
+  startHelper(build)
+}
+
+function clearPendingApply(): void {
+  pendingApplyBuild = null
+  app.removeListener('will-quit', onWillQuit)
 }
 
 function isAlive(pid: number): boolean {
@@ -82,9 +101,14 @@ function isAlive(pid: number): boolean {
 
 /** Finish what the last update left. True when it failed, so the user should hear about it. */
 export function settleLastUpdate(): boolean {
+  const attemptId = process.env.AIDE_SELF_UPDATE_ATTEMPT
+  if (attemptId !== undefined) delete process.env.AIDE_SELF_UPDATE_ATTEMPT
   if (!canSelfUpdate()) return false
   try {
-    const { error, log } = settleUpdateFolder(updateDir(), isAlive)
+    const context = isLinuxAppImage()
+      ? { appImagePath: process.env.APPIMAGE, attemptId }
+      : undefined
+    const { error, log } = settleUpdateFolder(updateDir(), isAlive, context)
     if (!error) return false
     logEvent('self-update-failed', { error, log }, 'warn')
     state = { ...state, phase: 'failed', error }
@@ -113,6 +137,17 @@ function workInProgress(): string[] {
 
 /** Every process of this executable; empty when the list cannot be read (the helper still waits for them). */
 function listAideProcesses(): Promise<AideProcess[]> {
+  if (process.platform === 'linux') {
+    const appImage = process.env.APPIMAGE
+    if (!appImage) return Promise.resolve([])
+    try {
+      return Promise.resolve(listLinuxAppImageProcesses(appImage, basename(process.execPath)))
+    } catch (error) {
+      logEvent('self-update-process-list-failed', { message: error instanceof Error ? error.message : String(error) }, 'warn')
+      return Promise.resolve([])
+    }
+  }
+
   const script = `$e = $env:AIDE_EXE; @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $e } | ForEach-Object {
     [pscustomobject]@{ pid = $_.ProcessId; commandLine = $_.CommandLine; title = (Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue).MainWindowTitle }
   }) | ConvertTo-Json -Compress`
@@ -136,12 +171,14 @@ function listAideProcesses(): Promise<AideProcess[]> {
 
 /** Start downloading in the background; the answer comes before the download ends. */
 export function startInstall(version: string, assets: InstallAssets): InstallAnswer {
+  if (!canSelfUpdate()) return { ok: false, blockers: NO_BLOCKERS }
   const work = workInProgress()
   if (work.length > 0) return { ok: false, blockers: { ...NO_BLOCKERS, work } }
   if (abort) return { ok: true }
 
   const controller = new AbortController()
   abort = controller
+  clearPendingApply()
   stagedBuild = null
   setState({ phase: 'downloading', version, received: 0, total: null, error: null })
   void download(version, assets, controller)
@@ -151,6 +188,15 @@ export function startInstall(version: string, assets: InstallAssets): InstallAns
 async function download(version: string, assets: InstallAssets, controller: AbortController): Promise<void> {
   const staging = stagingDir()
   try {
+    if (isLinuxAppImage()) {
+      const targetAppImage = safeRealpath(process.env.APPIMAGE!)
+      try {
+        accessSync(dirname(targetAppImage), constants.W_OK)
+      } catch {
+        throw new Error(`Cannot update ${targetAppImage}: directory is not writable.`)
+      }
+    }
+
     rmSync(staging, { recursive: true, force: true })
     mkdirSync(staging, { recursive: true })
 
@@ -175,14 +221,19 @@ async function download(version: string, assets: InstallAssets, controller: Abor
     setState({ phase: 'verifying' })
     if (actual !== expected) throw new Error('The downloaded archive does not match the release checksum.')
 
-    setState({ phase: 'unpacking' })
-    const unpacked = join(staging, 'unpacked')
-    await unpack(archive, unpacked, controller.signal)
-    const build = findBuildRoot(unpacked, basename(process.execPath))
-    if (!build) throw new Error('The downloaded archive does not contain an AIDE build.')
-    rmSync(archive, { force: true })
+    if (isLinuxAppImage()) {
+      chmodSync(archive, 0o755)
+      stagedBuild = archive
+    } else {
+      setState({ phase: 'unpacking' })
+      const unpacked = join(staging, 'unpacked')
+      await unpack(archive, unpacked, controller.signal)
+      const build = findBuildRoot(unpacked, basename(process.execPath))
+      if (!build) throw new Error('The downloaded archive does not contain an AIDE build.')
+      rmSync(archive, { force: true })
+      stagedBuild = build
+    }
 
-    stagedBuild = build
     setState({ phase: 'ready' })
     logEvent('self-update-staged', { version })
   } catch (err) {
@@ -211,6 +262,7 @@ function unpack(archive: string, target: string, signal: AbortSignal): Promise<v
 
 /** Stop a download, or drop a staged or failed update. */
 export function cancelInstall(): void {
+  clearPendingApply()
   if (abort) {
     abort.abort()
     return
@@ -224,6 +276,7 @@ export function cancelInstall(): void {
 
 /** Quit and let the helper swap the folder, unless something must not be interrupted. */
 export async function applyInstall(): Promise<InstallAnswer> {
+  if (!canSelfUpdate()) return { ok: false, blockers: NO_BLOCKERS }
   const build = stagedBuild
   if (state.phase !== 'ready' || !build) return { ok: false, blockers: NO_BLOCKERS }
 
@@ -237,21 +290,39 @@ export async function applyInstall(): Promise<InstallAnswer> {
     return { ok: false, blockers }
   }
 
-  // will-quit: past the point where a window can still refuse to close.
-  app.once('will-quit', () => { startHelper(build) })
+  // Single-owner will-quit handoff: if a window cancels quit and the user retries,
+  // re-arming replaces the prior registration so only one helper can ever launch.
+  clearPendingApply()
+  pendingApplyBuild = build
+  app.once('will-quit', onWillQuit)
   logEvent('self-update-applying', { version: state.version })
   app.quit()
   return { ok: true }
 }
 
+function helperScriptSource(name: string): string {
+  const bundled = join(__dirname, '../../resources/updater', name)
+  if (existsSync(bundled)) return bundled
+  const fromSource = join(__dirname, '../../../resources/updater', name)
+  if (existsSync(fromSource)) return fromSource
+  return bundled
+}
+
 function startHelper(build: string): void {
   const dir = updateDir()
-  for (const leftover of ['started', 'result.json', 'old', 'helper.log']) {
+  mkdirSync(dir, { recursive: true })
+  for (const leftover of ['started', 'result.json', 'old', 'helper.log', 'helper.pid']) {
     rmSync(join(dir, leftover), { recursive: true, force: true })
   }
+
+  if (isLinuxAppImage()) {
+    startHelperLinux(dir, build)
+    return
+  }
+
   const script = join(dir, 'apply-update.ps1')
   // Read through Electron's asar support and written out: the helper must not depend on the folder it replaces.
-  writeFileSync(script, readFileSync(join(__dirname, '../../resources/updater/apply-update.ps1')))
+  writeFileSync(script, readFileSync(helperScriptSource('apply-update.ps1')))
   const config = join(dir, APPLY_CONFIG)
   writeFileSync(config, JSON.stringify({
     installDir: installDir(),
@@ -269,6 +340,42 @@ function startHelper(build: string): void {
     detached: true,
     stdio: 'ignore',
     windowsHide: true
+  })
+  child.on('error', (err) => { logEvent('self-update-helper-failed', { message: err.message }, 'warn') })
+  child.unref()
+}
+
+function startHelperLinux(dir: string, stagedAppImage: string): void {
+  const rawAppImage = process.env.APPIMAGE
+  if (!rawAppImage) return
+  const appImagePath = safeRealpath(rawAppImage)
+  const attemptId = randomBytes(16).toString('hex')
+  const extractAndRun = detectAppImageExtractAndRun()
+  const rawArgs = process.argv.slice(1)
+  const args = extractAndRun ? rawArgs.filter((arg) => arg !== '--appimage-extract-and-run') : rawArgs
+  const script = join(dir, 'apply-update.sh')
+  // Read through Electron's asar support and written out: the helper must not depend on the FUSE mount it replaces.
+  const scriptContent = readFileSync(helperScriptSource('apply-update.sh'), 'utf8').replace(/\r\n/g, '\n')
+  writeFileSync(script, scriptContent, { encoding: 'utf8', mode: 0o755 })
+  chmodSync(script, 0o755)
+  const config = join(dir, APPLY_CONFIG)
+  writeFileSync(config, JSON.stringify({
+    appImagePath,
+    stagedAppImage,
+    attemptId,
+    extractAndRun,
+    exeName: basename(process.execPath),
+    oldPids: [process.pid],
+    args,
+    workingDir: process.env.OWD || process.cwd(),
+    exitLimitSeconds: EXIT_LIMIT_SECONDS,
+    startLimitSeconds: START_LIMIT_SECONDS
+  }), 'utf8')
+
+  const child = spawn('/bin/sh', [script, config], {
+    cwd: dir,
+    detached: true,
+    stdio: 'ignore'
   })
   child.on('error', (err) => { logEvent('self-update-helper-failed', { message: err.message }, 'warn') })
   child.unref()
