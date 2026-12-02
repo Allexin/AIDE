@@ -8,8 +8,8 @@ Target: x64, glibc-based distros (Ubuntu 22.04+ / Debian 12+ / Linux Mint 21–2
 Wayland and X11 both work.
 
 > **Current status (Phase 2 in progress):** Core Linux support, cross-PC **Remote Peers**
-> pairing/messaging, and `curl`-independent CLI hooks are implemented. Remaining Phase 2
-> items (XDG "Open With..." associated apps, AppImage self-update, and Linux release script
+> pairing/messaging, `curl`-independent CLI hooks, and XDG "Open With..." associated apps
+> are implemented. Remaining Phase 2 items (AppImage self-update and Linux release script
 > automation) are tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
 
 ## System prerequisites
@@ -188,9 +188,12 @@ command -v claude
   terminated as a group (`SIGTERM` with `SIGKILL` escalation), so stopping a toolbar
   command cleans up child processes as well. "Open project in file manager" uses
   `xdg-open .` on Linux (`open .` on macOS, `explorer.exe .` on Windows).
-- **"Open With..." context menu:** associated-app discovery is not yet implemented on
-  Linux (scheduled for Phase 2 via XDG `.desktop` / `mimeapps.list`). "Open in File
-  Manager" and "Show in Folder" work via the system file manager.
+- **"Open With..." associated apps:** on Linux, AIDE detects file MIME types via
+  `xdg-mime` (falling back to `gio info`), discovers registered desktop handlers via
+  `gio mime` plus XDG `mimeapps.list` / `mimeinfo.cache`, parses `.desktop` entries
+  (skipping `NoDisplay=true`, `Hidden=true`, and `Terminal=true`), and launches apps
+  detached with FreeDesktop `Exec` field-code expansion. "Open in File Manager" and
+  "Show in Folder" work via the system file manager.
 - **Remote Peers (Cross-PC Agents):** Remote Access is disabled by default and
   starts when AIDE launches. Enable **Allow remote connect** under
   **Settings → Remote Access**, save Settings, and restart all AIDE instances on
