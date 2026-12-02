@@ -42,3 +42,4 @@ Stages 1–3 and Phases 1–2 of `docs/linux-port-spec.md` (including POSIX proc
 ## Journal
 - 2026-11-20 created by Allex/tab 2
 - 2026-12-02 moved to planned; recorded completed Debian 12 VM smoke tests (npm ci, rebuild, npm test + §7b fixes, 4 GB RAM build with NODE_OPTIONS, pack:linux AppImage/deb, FUSE boot with fuse+libfuse2) and listed remaining Phase 2 final release checks.
+- 2026-12-02 Allex/tab 7: Verified final Phase 2 tree (commit 79c4cf0) on Debian 12 VM (aide-linux, static 192.168.1.97): npm run typecheck PASS, npm test PASS (78/78 files, 806 passed, 0 failed), electron-vite build PASS, npm run pack:linux PASS (AIDE-0.1.499-x86_64.AppImage + AIDE-0.1.499-amd64.deb), xvfb-run boot PASS, and Allex confirmed basic interactive launch over RDP. Remaining for next release: live scripts/release.mjs --platform linux publish + packaged AppImage self-update E2E test.

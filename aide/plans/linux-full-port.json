@@ -1,0 +1,298 @@
+{
+  "id": "linux-full-port",
+  "title": "Full Linux support + Remote Peers: minimal bootable port & VM parity",
+  "goal": "Deliver full Linux (x64) support for AIDE in two phases. Phase 1 fixes all Linux blockers and high-impact bugs on Windows (filtered inotify-safe FS watcher, toolbar process-group kill, PNG window icons & OS-neutral UI labels, POSIX executable discovery & shell quoting & case-sensitive/XDG paths) and adds authenticated Remote Peers (cross-PC agent_list / agent_send with PIN pairing -> 256-bit bearer tokens & Settings UI), ending at a checkpoint. At the checkpoint, the user launches AIDE on a Linux VM, pairs Windows <-> Linux VM, and Phase 2 completes full parity (curl-independent CLI hooks, XDG Open With, AppImage self-update, Linux release script & final polish) with live Linux testing and cross-PC agent collaboration.",
+  "spec": "docs/linux-port-spec.md",
+  "state": "done",
+  "revision": 5,
+  "orchestrator": {
+    "cli": "antigravity",
+    "effort": "low",
+    "prompt": "Check that the completed step met all of its acceptance criteria and followed docs/linux-port-spec.md without breaking Windows behavior. Wake the Strategist if a run changed a shared interface differently from the spec, if a reviewer's non-blocking findings point to a real portability or lifecycle bug, if Windows behavior regressed, or if the run ended without a commit. You may answer a limit escalation with retry once when the last review findings are small and concrete; pass everything else on.",
+    "maxUnreviewed": 3,
+    "shadow": false,
+    "escalations": [
+      "limit"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "linux-fs-watcher",
+      "title": "Linux-safe filtered FS watcher",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §1 (Linux-safe FS Watcher) of docs/linux-port-spec.md: create src/main/filetree/linuxWatcher.ts with createFilteredTreeWatcher, wire it into src/main/filetree/watcher.ts on process.platform === 'linux' while keeping recursive fs.watch on win32/darwin, log errors/ENOSPC via logEvent from src/main/diagnostics instead of swallowing silently, and add unit tests in src/main/filetree/linuxWatcher.test.ts."
+      },
+      "spec": "docs/linux-port-spec.md#1-linux-safe-fs-watcher-linux-fs-watcher",
+      "acceptance": [
+        "createFilteredTreeWatcher skips dot-prefixed dirs (.git, .aide) and heavy ignored dirs (node_modules, dist, build, out, target, __pycache__, etc.) and does not follow symlinks",
+        "Changes in root and nested non-ignored dirs emit relative paths matching watcher.ts contract; newly created non-ignored subdirs are watched dynamically",
+        "Watch count is capped and ENOSPC/EMFILE/cap limits invoke onLimit once and log via logEvent without throwing or tearing down existing watches",
+        "watcher.ts uses createFilteredTreeWatcher on linux and keeps recursive fs.watch on win32/darwin; stopProjectWatcher closes all watchers cleanly",
+        "Unit tests in src/main/filetree/linuxWatcher.test.ts pass; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "toolbar-process-group",
+      "title": "Toolbar process-group kill on POSIX",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "after": [
+        "linux-fs-watcher"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §2 (Toolbar Process-Group Termination) of docs/linux-port-spec.md: update src/main/toolbar/processManager.ts to spawn with detached: process.platform !== 'win32' and kill the entire process group on POSIX (SIGTERM -> grace period -> SIGKILL fallback, matching pipeline/processRunner.ts), extracting a testable helper with unit tests."
+      },
+      "spec": "docs/linux-port-spec.md#2-toolbar-process-group-termination-toolbar-process-group",
+      "acceptance": [
+        "Toolbar processes on non-Windows spawn with detached: true so they lead their own process group",
+        "POSIX termination sends SIGTERM to the process group (-pid), resolves promptly on exit without SIGKILL, and escalates to SIGKILL after grace period if still alive; ESRCH is handled cleanly",
+        "Windows behavior (taskkill /pid <pid> /f /t) is preserved unchanged",
+        "Unit tests cover Windows and POSIX paths (graceful exit, SIGKILL escalation, ESRCH); npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "window-icons-and-ui",
+      "title": "PNG window icons and OS-neutral UI labels",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "after": [
+        "toolbar-process-group"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §3 (Window Icons and OS-Neutral UI) of docs/linux-port-spec.md: add a platform icon helper in src/main/platform/index.ts and update all 10 BrowserWindow constructors in src/main/windows/*.ts, replace 'Open in Explorer' / 'Show in Explorer' in FileTree.tsx and BinaryViewer.tsx, and make startupArgs.ts --help path examples platform-appropriate."
+      },
+      "spec": "docs/linux-port-spec.md#3-window-icons-and-os-neutral-ui-window-icons-and-ui",
+      "acceptance": [
+        "All 10 BrowserWindow constructors in src/main/windows/ use app_icon.ico on Windows and app_icon.png on non-Windows via a shared platform helper",
+        "FileTree.tsx uses 'Open in File Manager' instead of 'Open in Explorer' and BinaryViewer.tsx uses 'Show in Folder' instead of 'Show in Explorer'",
+        "startupArgs.ts --help examples use platform-appropriate project paths",
+        "npm run typecheck, npm test, and npm run build pass"
+      ]
+    },
+    {
+      "id": "platform-exec-and-shell",
+      "title": "POSIX exec discovery, shell quoting, case & XDG paths",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "after": [
+        "window-icons-and-ui"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §4 (Platform Executable Discovery, Shell Quoting & Case-Sensitive / XDG Paths) of docs/linux-port-spec.md across src/main/platform/index.ts, src/main/pipeline/headless/common.ts, src/main/pty/cliTools/{claudeCode,antigravity,devin,antigravityScanner,devinScanner,codexScanner,openCodeScanner}.ts, src/renderer/src/components/tasks/taskLinks.ts, and scripts/analyze-crashes.mjs, with unit tests."
+      },
+      "spec": "docs/linux-port-spec.md#4-platform-executable-discovery-shell-quoting--case-sensitive--xdg-paths-platform-exec-and-shell",
+      "acceptance": [
+        "findExecutablePosix and headless/common.ts resolveExecutable verify isFile() and X_OK on POSIX (rejecting directories) and findExecutablePosix includes ~/.local/bin",
+        "defaultShell(command) on POSIX runs command through /bin/sh -c when $SHELL is not a POSIX-compatible shell (e.g. fish/nu) and still execs the user's login shell afterwards",
+        "claudeCode.ts, antigravity.ts, and devin.ts quote config/settings paths with shellLiteral(...) instead of double quotes",
+        "Path comparison preserves case on Linux in antigravityScanner.ts, devinScanner.ts, codexScanner.ts, and taskLinks.ts while keeping case-insensitive matching on Windows/macOS",
+        "openCodeScanner.ts honors XDG_DATA_HOME and scripts/analyze-crashes.mjs honors XDG_CONFIG_HOME",
+        "Unit tests cover executable discovery, non-POSIX defaultShell fallback, and case-sensitive vs case-insensitive path normalization; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "remote-peers-backend",
+      "title": "Authenticated Remote Peers backend & MCP routing",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "after": [
+        "platform-exec-and-shell"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §5 (Remote Peers Backend & Authentication) of docs/linux-port-spec.md: create src/main/remote/peerStore.ts and src/main/remote/peerClient.ts, add PIN-paired /api/peers/pair, /api/peers/agents, and /api/peers/send endpoints to src/main/remote/index.ts with per-IP rate limiting and Bearer token auth (SHA-256 + timingSafeEqual), integrate remote peers into src/main/agents/agentMessaging.ts and src/main/pipeline/mcp/agentTools.ts with @<peerName>:<projectKey>:<tabId> addressing, and add unit tests."
+      },
+      "spec": "docs/linux-port-spec.md#5-remote-peers-backend--authentication-remote-peers-backend",
+      "acceptance": [
+        "peerStore.ts stores outbound peers (with token, 0o600 on POSIX) and inbound peers (with SHA-256 tokenHash only, never plaintext) and verifies bearer tokens with timingSafeEqual",
+        "RemoteServer aggregator exposes POST /api/peers/pair (PIN-validated + per-IP rate-limited), GET /api/peers/agents (bearer-authenticated, local agents only with no recursive fan-out), and POST /api/peers/send (bearer-authenticated, routed through local AgentMessagingService)",
+        "agent_list(scope: 'all') merges local and reachable remote peer agents with @<peerName>:<projectKey>:<tabId> ids and host field, reporting unreachable peers without failing",
+        "agent_send routes @<peerName>:<projectKey>:<tabId> targets to the paired remote peer over HTTP with bearer auth",
+        "Unit tests cover peerStore, token verification/revocation, pairing rate limit, parseAgentTarget, and AgentMessagingService remote routing; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "remote-peers-ui",
+      "title": "Remote Peers pairing & revocation Settings UI",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "after": [
+        "remote-peers-backend"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §6 (Remote Peers Settings UI) of docs/linux-port-spec.md: add IPC handlers in src/main/ipc/index.ts, expose them in src/preload/settings.ts (interface + object literal) and src/renderer/src/env.d.ts, and add the Remote Peers (Cross-PC Agents) section to the Remote Access tab in src/renderer/src/windows/SettingsApp.tsx."
+      },
+      "spec": "docs/linux-port-spec.md#6-remote-peers-settings-ui-remote-peers-ui",
+      "acceptance": [
+        "IPC handlers remote-peers:list, remote-peers:pair, remote-peers:remove-outbound, remote-peers:revoke-inbound, and remote-peers:ping are wired without exposing plaintext tokens to the renderer",
+        "src/preload/settings.ts (both interface and object literal) and src/renderer/src/env.d.ts are updated in sync",
+        "SettingsApp.tsx Remote Access tab includes Remote Peers section in English: list outbound peers with Test/Remove, inline Add Peer form (Name, Host:Port, 6-digit PIN), and list inbound paired clients with Revoke button",
+        "npm run typecheck, npm test, and npm run build pass"
+      ]
+    },
+    {
+      "id": "linux-docs-v1",
+      "title": "Update Linux docs and VM smoke-test checklist",
+      "status": "done",
+      "phase": "Phase 1: Minimal Bootable Port",
+      "after": [
+        "remote-peers-ui"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §7 (Update Linux Documentation & VM Smoke-Test Checklist) of docs/linux-port-spec.md: update BUILDING-linux.md and docs/linux-migration.md to reflect Phase 1 completion and provide a clear Linux VM smoke-test checklist including Remote Peers pairing."
+      },
+      "spec": "docs/linux-port-spec.md#7-update-linux-documentation--vm-smoke-test-checklist-linux-docs-v1--checkpoint",
+      "acceptance": [
+        "BUILDING-linux.md lists curl in prerequisites, accurately describes current updater & CLI session binding status, and includes a concise Linux VM smoke-test checklist",
+        "docs/linux-migration.md links to docs/linux-port-spec.md as the active specification",
+        "npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "linux-smoke-fixes",
+      "title": "Fix two Debian 12 smoke-test failures",
+      "status": "done",
+      "phase": "Phase 2: Full Linux Parity",
+      "after": [
+        "linux-docs-v1"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §7b (Linux Smoke-Test Fixes) of docs/linux-port-spec.md: fix the two Debian 12 test failures in src/main/viewer/previewFiles.ts (reject/normalize backslash traversal paths before containment check so /..%5Coutside%5Csecret.txt returns 403 on Linux) and src/main/pipeline/processRunner.test.ts (handle POSIX async SIGKILL / zombie state in killAllProcessTreesSync test)."
+      },
+      "spec": "docs/linux-port-spec.md#7b-linux-smoke-test-fixes-linux-smoke-fixes",
+      "acceptance": [
+        "resolvePreviewPath rejects backslash-encoded traversal paths (e.g. /..%5Coutside%5Csecret.txt) with status 403 on Linux as well as Windows",
+        "src/main/pipeline/processRunner.test.ts handles POSIX async SIGKILL / zombie state cleanly without flaking while still verifying immediate process-group termination",
+        "npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "linux-hooks-transport",
+      "title": "Make CLI hooks independent of curl",
+      "status": "done",
+      "phase": "Phase 2: Full Linux Parity",
+      "after": [
+        "linux-smoke-fixes"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §8 (curl-Independent CLI Hooks) of docs/linux-port-spec.md: create resources/hooks/post-hook.cjs and src/main/pty/cliTools/hookTransport.ts, wire claudeHooks.ts, antigravityHooks.ts, and devinHooks.ts to use it, add resources/hooks/** to electron-builder.yml asarUnpack, and add unit + local HTTP integration tests."
+      },
+      "spec": "docs/linux-port-spec.md#8-curl-independent-cli-hooks-linux-hooks-transport",
+      "acceptance": [
+        "Shared hookTransport.ts deduplicates resolveCurl and selects curl when an executable curl binary is found, otherwise falls back to resources/hooks/post-hook.cjs via Node/ELECTRON_RUN_AS_NODE",
+        "claudeHooks.ts, antigravityHooks.ts, and devinHooks.ts all use the shared buildHookPostCommand helper",
+        "electron-builder.yml asarUnpack includes resources/hooks/**",
+        "Unit/integration tests verify fallback selection and that post-hook.cjs POSTs stdin, writes response body to stdout, and exits cleanly on timeout/refusal; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "linux-associated-apps",
+      "title": "Linux XDG Open With associated apps",
+      "status": "done",
+      "phase": "Phase 2: Full Linux Parity",
+      "after": [
+        "linux-hooks-transport"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §9 (Linux Open With Associated Apps) of docs/linux-port-spec.md in src/main/shell/associatedApps.ts with pure testable parsers and unit tests in src/main/shell/associatedApps.test.ts."
+      },
+      "spec": "docs/linux-port-spec.md#9-linux-open-with-associated-apps-linux-associated-apps",
+      "acceptance": [
+        "getAssociatedApps returns deduplicated Linux desktop apps for a file's MIME type via xdg-mime / gio mime and XDG .desktop files, skipping NoDisplay/Hidden entries",
+        "openFileWithApp expands FreeDesktop Exec field codes (%f, %F, %u, %U, stripping %i/%c/%k) and launches detached on Linux",
+        "Windows behavior in associatedApps.ts is unchanged",
+        "Unit tests cover gio mime output parsing, .desktop parsing, and FreeDesktop Exec expansion; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "linux-self-update",
+      "title": "Linux AppImage self-update",
+      "status": "done",
+      "phase": "Phase 2: Full Linux Parity",
+      "after": [
+        "linux-associated-apps"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §10 (Linux AppImage Self-Update) of docs/linux-port-spec.md across src/main/updater/installer.ts, src/main/updater/selfUpdate.ts, resources/updater/apply-update.sh, and docs/self-update.md, keeping Windows behavior unchanged and adding unit tests."
+      },
+      "spec": "docs/linux-port-spec.md#10-linux-appimage-self-update-linux-self-update",
+      "acceptance": [
+        "selectInstallAssets selects AIDE-<version>-x86_64.AppImage + SHA256SUMS on linux and AIDE-<version>-portable.7z + SHA256SUMS on win32",
+        "canSelfUpdate returns true for packaged Linux AppImage (process.env.APPIMAGE set) and false for .deb/dev runs",
+        "Linux AppImage self-update downloads, verifies SHA-256, chmods +x, checks other AIDE instances via /proc, and runs detached resources/updater/apply-update.sh to atomically swap $APPIMAGE with rollback and result.json reporting",
+        "docs/self-update.md documents Linux AppImage self-update alongside Windows; unit tests, npm run typecheck, and npm test pass"
+      ]
+    },
+    {
+      "id": "linux-release-and-polish",
+      "title": "Linux release script and final polish",
+      "status": "done",
+      "phase": "Phase 2: Full Linux Parity",
+      "after": [
+        "linux-self-update"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §11 (Release Script, Icon & Final Linux Polish) of docs/linux-port-spec.md: extend scripts/release.mjs for Linux artifacts and SHA256SUMS, add best-effort Linux crash corroboration to scripts/analyze-crashes.mjs, verify electron-builder.yml asarUnpack, and finalize BUILDING-linux.md and docs/linux-migration.md."
+      },
+      "spec": "docs/linux-port-spec.md#11-release-script-icon--final-linux-polish-linux-release-and-polish",
+      "acceptance": [
+        "scripts/release.mjs supports Linux packaging (AIDE-<version>-x86_64.AppImage + AIDE-<version>-amd64.deb) and SHA256SUMS generation without Windows-only assumptions",
+        "scripts/analyze-crashes.mjs supports best-effort Linux crash corroboration and returns [] cleanly if unavailable",
+        "BUILDING-linux.md and docs/linux-migration.md reflect completed full Linux support including AppImage self-update, curl-free hooks, fuse + libfuse2 requirement on Debian 12, and NODE_OPTIONS=--max-old-space-size=3072 for 4GB RAM builds",
+        "npm run typecheck, npm test, and npm run build pass"
+      ]
+    }
+  ],
+  "followups": [
+    {
+      "id": "f1",
+      "text": "In src/main/filetree/linuxWatcher.ts (handleEvent), if a watched directory is replaced in-place by a regular file or symlink between events, `stat` is truthy so the `else if` prune branch is skipped; pruning whenever `!stat || stat.isSymbolicLink() || !stat.isDirectory()` would cover that rare race.",
+      "from": "linux-fs-watcher",
+      "at": "2026-12-01T15:56:41.818Z"
+    },
+    {
+      "id": "f2",
+      "text": "In src/main/filetree/watcher.ts, `watchers.set(projectPath, entry)` is duplicated inside the platform branches and again at line 265, and wrapping `entry.watcher?.close()` / `entry.gitIndexWatcher?.close()` in `stopProjectWatcher` with `try/catch` (as done in `gitIndexWatcher`'s error handler) would ensure one close error cannot skip closing the other watcher.",
+      "from": "linux-fs-watcher",
+      "at": "2026-12-01T15:56:41.818Z"
+    },
+    {
+      "id": "f3",
+      "text": "In src/main/toolbar/processManager.ts (Windows branch of killProcessTree), finish() removes taskkill's 'error' listener on timeout. While spawn errors normally fire long before KILL_TIMEOUT_MS, keeping a no-op 'error' listener attached (or not detaching it until exit) would guarantee a late spawn error can never become an uncaught EventEmitter error in the main process.",
+      "from": "toolbar-process-group",
+      "at": "2026-12-01T16:08:09.719Z"
+    },
+    {
+      "id": "f4",
+      "text": "Consider removing APP_ICON_FILENAME. Only its tests use it, and all 10 window constructors already use appIconPath.",
+      "from": "window-icons-and-ui",
+      "at": "2026-12-01T16:29:39.092Z"
+    },
+    {
+      "id": "f5",
+      "text": "src/renderer/src/components/history/markdown.test.ts:5 — Add a test for the final sanitized HTML to verify that raw `file:` hrefs are stripped and `data-task-file` survives task rendering.",
+      "from": "platform-exec-and-shell",
+      "at": "2026-12-01T17:10:47.670Z"
+    },
+    {
+      "id": "f6",
+      "text": "docs/self-update.md:87 should refer to the backup created by the current attempt. The helper can use a suffixed backup path and leave a pre-existing `.old` untouched.",
+      "from": "linux-self-update",
+      "at": "2026-12-02T09:56:04.869Z"
+    }
+  ]
+}
