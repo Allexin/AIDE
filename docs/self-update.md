@@ -20,7 +20,7 @@ button, which opens the releases page (updating a system `.deb` requires root/`a
 ## Flow
 
 1. **Find.** `updater.ts` keeps the release assets. `selectInstallAssets` requires both the
-   platform artifact (`AIDE-<version>-portable.7z` on Windows, `AIDE-<version>-x86_64.AppImage`
+   platform artifact (`AIDE-windows-x64-<version>-portable.7z` on Windows, `AIDE-linux-x64-<version>.AppImage`
    on Linux) and `SHA256SUMS`, both from the repository's release URL. Releases without them
    stay manual.
 2. **Download** (`selfUpdate.ts`). With progress and cancel: the checksum file first, then the

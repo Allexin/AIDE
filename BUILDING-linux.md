@@ -109,9 +109,8 @@ npm run pack:linux     # electron-builder --linux --publish=never
 > machine ≥8 GB RAM or raise the heap limit (with swap enabled):
 > `NODE_OPTIONS="--max-old-space-size=3072" npm run build`.
 
-Artifacts land in `release/` as `AIDE-<version>-x86_64.AppImage` and
-`AIDE-<version>-amd64.deb` (`electron-builder` expands `${arch}` in
-`electron-builder.yml` → `linux` to `x86_64` for AppImage and `amd64` for deb).
+Artifacts land in `release/` as `AIDE-linux-x64-<version>.AppImage` and
+`AIDE-linux-amd64-<version>.deb`, using separate artifact names for each target.
 Native modules (`node-pty`, `better-sqlite3`), `resources/mcp/**`, `resources/hooks/**`,
 and `resources/updater/**` are unpacked from the asar (`asarUnpack`) so they execute cleanly
 at runtime.
@@ -137,9 +136,9 @@ NODE_OPTIONS="--max-old-space-size=3072" GITHUB_TOKEN=... node scripts/release.m
 
 - When run on a new commit, it bumps the patch version, runs `npm run build` + `npm run pack:linux`,
   commits and tags `v<version>`, generates release notes, writes `release/SHA256SUMS`, and
-  publishes `AIDE-<version>-x86_64.AppImage`, `AIDE-<version>-amd64.deb`, and `SHA256SUMS`.
+  publishes `AIDE-linux-x64-<version>.AppImage`, `AIDE-linux-amd64-<version>.deb`, and `SHA256SUMS`.
 - When run on an existing release tag already published from Windows (e.g. `v<version>` has
-  `AIDE-<version>-portable.7z` and `SHA256SUMS`), it builds the Linux packages **without** bumping
+  `AIDE-windows-x64-<version>-portable.7z` and `SHA256SUMS`), it builds the Linux packages **without** bumping
   `package.json`, reuses the existing GitHub release notes, merges the Linux hashes into the
   existing `SHA256SUMS` (preserving Windows entries), and uploads the Linux artifacts and
   updated `SHA256SUMS`.
@@ -158,10 +157,10 @@ sudo apt install fuse libfuse2     # Debian 12 (minimal — provides both fuserm
 ```
 or run without FUSE by self-extracting:
 ```bash
-chmod +x release/AIDE-<version>-x86_64.AppImage
-./release/AIDE-<version>-x86_64.AppImage --appimage-extract-and-run
+chmod +x release/AIDE-linux-x64-<version>.AppImage
+./release/AIDE-linux-x64-<version>.AppImage --appimage-extract-and-run
 ```
-The `.deb` (`sudo apt install ./release/AIDE-<version>-amd64.deb`) has no FUSE
+The `.deb` (`sudo apt install ./release/AIDE-linux-amd64-<version>.deb`) has no FUSE
 dependency and is the simpler route on Mint.
 
 **Icon:** packaging uses `app_icon.png`. electron-builder expects at least a
@@ -266,9 +265,9 @@ Run through this checklist on a Linux VM (x64, e.g. Debian 12) to verify a relea
    - [ ] `npm run dev` opens the Project Picker and editor window cleanly with the PNG window/taskbar icon.
    - [ ] Context menu and binary viewer show OS-neutral labels ("Open in File Manager", "Show in Folder").
 3. **Packaging & artifact launch (`npm run pack:linux`)**
-   - [ ] `NODE_OPTIONS="--max-old-space-size=3072" npm run build && npm run pack:linux` produces `release/AIDE-<version>-x86_64.AppImage` and `release/AIDE-<version>-amd64.deb` (on 4 GB RAM machines, `NODE_OPTIONS` prevents V8 OOM while bundling Monaco).
-   - [ ] Launch `./release/AIDE-<version>-x86_64.AppImage` (with `fuse` + `libfuse2` on Debian 12, `libfuse2t64` on Ubuntu 24.04 / Mint 22, or `--appimage-extract-and-run`): app boots and opens a project with working terminal + SQLite.
-   - [ ] Install and launch the `.deb` (`sudo apt install ./release/AIDE-<version>-amd64.deb`): app boots and opens a project with working terminal + SQLite.
+   - [ ] `NODE_OPTIONS="--max-old-space-size=3072" npm run build && npm run pack:linux` produces `release/AIDE-linux-x64-<version>.AppImage` and `release/AIDE-linux-amd64-<version>.deb` (on 4 GB RAM machines, `NODE_OPTIONS` prevents V8 OOM while bundling Monaco).
+   - [ ] Launch `./release/AIDE-linux-x64-<version>.AppImage` (with `fuse` + `libfuse2` on Debian 12, `libfuse2t64` on Ubuntu 24.04 / Mint 22, or `--appimage-extract-and-run`): app boots and opens a project with working terminal + SQLite.
+   - [ ] Install and launch the `.deb` (`sudo apt install ./release/AIDE-linux-amd64-<version>.deb`): app boots and opens a project with working terminal + SQLite.
 4. **Terminal & CLI tools**
    - [ ] Integrated terminal spawns your login shell and resizes cleanly.
    - [ ] Installed CLI tools (on `PATH` or `~/.local/bin`) are detected and can be activated.
@@ -293,5 +292,5 @@ Run through this checklist on a Linux VM (x64, e.g. Debian 12) to verify a relea
    - [ ] (Optional) Click **Revoke** on the destination machine's Authorized Clients list and verify subsequent peer requests are rejected.
 9. **Desktop integration, self-update & diagnostics**
    - [ ] Right-click a file in the File Tree → **Open With...** lists installed XDG `.desktop` applications and opens the file cleanly.
-   - [ ] In the packaged AppImage, confirm the update dialog supports in-place self-update (when a newer release with `AIDE-<version>-x86_64.AppImage` + `SHA256SUMS` exists); in the `.deb` install, confirm the dialog stays notify-only with a releases link.
+   - [ ] In the packaged AppImage, confirm the update dialog supports in-place self-update (when a newer release with `AIDE-linux-x64-<version>.AppImage` + `SHA256SUMS` exists); in the `.deb` install, confirm the dialog stays notify-only with a releases link.
    - [ ] Run `npm run diagnose` and verify it reads `~/.config/aide/diagnostics` and reports Linux system crash logs cleanly (returning 0 without errors even if `coredumpctl` is not installed).

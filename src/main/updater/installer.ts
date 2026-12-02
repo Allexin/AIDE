@@ -20,8 +20,8 @@ const DOWNLOAD_URL_PREFIX = 'https://github.com/Allexin/AIDE/releases/download/'
 
 /** Expected release artifact filename for in-place self-update on `platform`, or null if unsupported. */
 export function installAssetName(version: string, platform: NodeJS.Platform = process.platform): string | null {
-  if (platform === 'win32') return `AIDE-${version}-portable.7z`
-  if (platform === 'linux') return `AIDE-${version}-x86_64.AppImage`
+  if (platform === 'win32') return `AIDE-windows-x64-${version}-portable.7z`
+  if (platform === 'linux') return `AIDE-linux-x64-${version}.AppImage`
   return null
 }
 
@@ -35,7 +35,8 @@ export function selectInstallAssets(
   if (!assetName) return null
   const find = (name: string): ReleaseAsset | undefined =>
     assets?.find((asset) => asset.name === name && asset.url.startsWith(DOWNLOAD_URL_PREFIX))
-  const archive = find(assetName)
+  const legacyName = platform === 'win32' ? `AIDE-${version}-portable.7z` : `AIDE-${version}-x86_64.AppImage`
+  const archive = find(assetName) ?? find(legacyName)
   const checksums = find(CHECKSUMS_ASSET)
   return archive && checksums ? { archive, checksums } : null
 }

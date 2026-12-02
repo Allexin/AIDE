@@ -246,6 +246,9 @@ export async function publishRelease(
     })
   } else {
     console.log(`   resuming existing release ${tag}`)
+    if (!release.body?.trim()) {
+      release = await request(token, 'PATCH', `${API}/releases/${release.id}`, { json: { body } })
+    }
   }
 
   const replaceSet = new Set(replaceAssets)

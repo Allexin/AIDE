@@ -37,6 +37,7 @@ function fetchPage(url, redirects = 5) {
 }
 
 async function main() {
+  const excludeVersion = process.argv[2]
   let releases
   try {
     const json = await fetchPage(RELEASES_API_URL)
@@ -53,6 +54,7 @@ async function main() {
     .filter((release) => !release.draft && !release.prerelease)
     .map((release) => /^v?(\d+(?:\.\d+)+)$/.exec(String(release.tag_name ?? '').trim())?.[1])
     .filter(Boolean)
+    .filter((version) => version !== excludeVersion)
     .sort((a, b) => {
       const pa = a.split('.').map(Number)
       const pb = b.split('.').map(Number)

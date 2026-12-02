@@ -26,7 +26,7 @@ interface ReleaseModule {
   getPlatformConfig: (
     targetPlatform: string,
     version: string
-  ) => { platform: string; packCommand: string; packLabel: string; assets: string[] }
+  ) => { platform: string; packCommand: string; packLabel: string; assets: string[]; aliases: [string, string][] }
   resolveAgyExecutable: (
     platform?: string,
     env?: Record<string, string>,
@@ -125,12 +125,20 @@ describe('scripts/release.mjs cross-platform support', () => {
     const winCfg = releaseMod.getPlatformConfig('win', '0.1.500')
     expect(winCfg.packCommand).toBe('npm run pack')
     expect(winCfg.assets).toEqual(['AIDE-0.1.500-portable.7z'])
-    expect(winCfg.assets).toContain(installAssetName('0.1.500', 'win32'))
 
     const linuxCfg = releaseMod.getPlatformConfig('linux', '0.1.500')
     expect(linuxCfg.packCommand).toBe('npm run pack:linux')
     expect(linuxCfg.assets).toEqual(['AIDE-0.1.500-x86_64.AppImage', 'AIDE-0.1.500-amd64.deb'])
-    expect(linuxCfg.assets).toContain(installAssetName('0.1.500', 'linux'))
+
+    const version = '0.1.503'
+    const win = releaseMod.getPlatformConfig('win', version)
+    const linux = releaseMod.getPlatformConfig('linux', version)
+    expect(win.assets).toEqual(['AIDE-windows-x64-0.1.503-portable.7z', 'AIDE-0.1.503-portable.7z'])
+    expect(linux.assets).toEqual([
+      'AIDE-linux-x64-0.1.503.AppImage', 'AIDE-linux-amd64-0.1.503.deb', 'AIDE-0.1.503-x86_64.AppImage'
+    ])
+    expect(win.aliases).toEqual([[installAssetName(version, 'win32'), 'AIDE-0.1.503-portable.7z']])
+    expect(linux.aliases).toEqual([[installAssetName(version, 'linux'), 'AIDE-0.1.503-x86_64.AppImage']])
   })
 
   it('uses platform-appropriate agy executable discovery and install hints', () => {
@@ -194,6 +202,28 @@ describe('scripts/release.mjs cross-platform support', () => {
     await expect(releaseMod.sha256File(file)).resolves.toBe(expected)
   })
 
+  it('keeps renamed packages and legacy aliases when merging both platforms', async () => {
+    const version = '0.1.503'
+    const windows = releaseMod.getPlatformConfig('win', version).assets
+    const linux = releaseMod.getPlatformConfig('linux', version).assets
+    const winHash = 'a'.repeat(64)
+    const linuxHash = 'b'.repeat(64)
+    const merged = await releaseMod.buildReleaseChecksums({
+      existingRelease: {
+        draft: false,
+        assets: windows.map((name) => ({ name, state: 'uploaded', digest: `sha256:${winHash}` }))
+      },
+      version,
+      existingTexts: [`${winHash}  AIDE-windows-x64-0.1.502-portable.7z\n`],
+      remoteChecksumsText: null,
+      newEntries: linux.map((name) => ({ name, sha256: linuxHash })),
+      hashRemoteAsset: async () => { throw new Error('GitHub digest should be reused') }
+    })
+    expect(merged).not.toContain('0.1.502')
+    for (const name of windows) expect(findChecksum(merged, name)).toBe(winHash)
+    for (const name of linux) expect(findChecksum(merged, name)).toBe(linuxHash)
+  })
+
   it('assigns appropriate MIME types for Windows and Linux release assets', () => {
     expect(githubMod.assetContentType('AIDE-0.1.500-portable.7z')).toBe('application/x-7z-compressed')
     expect(githubMod.assetContentType('AIDE-0.1.500-x86_64.AppImage')).toBe('application/octet-stream')
@@ -205,7 +235,10 @@ describe('scripts/release.mjs cross-platform support', () => {
     const raw = readFileSync(join(ROOT, 'electron-builder.yml'), 'utf8')
     const cfg = parseYaml(raw) as {
       asarUnpack?: string[]
-      linux?: { icon?: string; artifactName?: string; target?: Array<{ target: string }> }
+      win?: { artifactName?: string }
+      linux?: { icon?: string; target?: Array<{ target: string }> }
+      appImage?: { artifactName?: string }
+      deb?: { artifactName?: string }
     }
     expect(cfg.asarUnpack).toEqual(
       expect.arrayContaining([
@@ -218,7 +251,10 @@ describe('scripts/release.mjs cross-platform support', () => {
       ])
     )
     expect(cfg.linux?.icon).toBe('app_icon.png')
-    expect(cfg.linux?.artifactName).toBe('AIDE-${version}-${arch}.${ext}')
+    const version = '0.1.503'
+    expect(cfg.win?.artifactName?.replace('${version}', version)).toBe(installAssetName(version, 'win32'))
+    expect(cfg.appImage?.artifactName?.replace('${version}', version)).toBe(installAssetName(version, 'linux'))
+    expect(cfg.deb?.artifactName?.replace('${version}', version)).toBe('AIDE-linux-amd64-0.1.503.deb')
     expect(cfg.linux?.target?.map((t) => t.target)).toEqual(expect.arrayContaining(['AppImage', 'deb']))
   })
 

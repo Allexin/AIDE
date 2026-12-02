@@ -26,7 +26,7 @@ npm run build        # production build into out/ (bumps the patch version)
 Packaging:
 
 ```bash
-npm run pack         # Windows: release/AIDE-<version>-portable.7z
+npm run pack         # Windows: release/AIDE-windows-x64-<version>-portable.7z
 npm run pack:linux   # Linux: AppImage and deb in release/
 ```
 

@@ -19,7 +19,7 @@ asarUnpack:
 
 win:
   icon: app_icon.ico
-  artifactName: AIDE-${version}-portable.7z
+  artifactName: AIDE-windows-x64-${version}-portable.7z
   signAndEditExecutable: false
   # The self-updater unpacks the portable archive with this.
   extraResources:
@@ -34,7 +34,6 @@ linux:
   icon: app_icon.png
   category: Development
   maintainer: Alexander Basov <alexander@basov.link>
-  artifactName: AIDE-${version}-${arch}.${ext}
   target:
     - target: AppImage
       arch:
@@ -42,6 +41,12 @@ linux:
     - target: deb
       arch:
         - x64
+
+appImage:
+  artifactName: AIDE-linux-x64-${version}.AppImage
+
+deb:
+  artifactName: AIDE-linux-amd64-${version}.deb
 
 compression: maximum
 

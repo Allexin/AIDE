@@ -7,8 +7,9 @@
  * - Checks GitHub access (fail-fast internet check)
  * - Runs npm run build (bumps patch version + builds via electron-vite)
  * - Packages platform artifacts via electron-builder:
- *     - win:   AIDE-<version>-portable.7z
- *     - linux: AIDE-<version>-x86_64.AppImage + AIDE-<version>-amd64.deb
+ *     - win:   AIDE-windows-x64-<version>-portable.7z
+ *     - linux: AIDE-linux-x64-<version>.AppImage + AIDE-linux-amd64-<version>.deb
+ *     - also uploads the legacy self-update filenames for older clients
  * - Creates git commit + tag
  * - Generates release notes via Google Antigravity (`agy`)
  * - Pushes the commit and tag, generates/merges SHA256SUMS, publishes the GitHub release
@@ -25,7 +26,7 @@
  * priority over starting a new version.
  */
 
-import { createReadStream, existsSync, readFileSync, realpathSync, writeFileSync } from 'fs'
+import { copyFileSync, createReadStream, existsSync, readFileSync, realpathSync, writeFileSync } from 'fs'
 import { execFileSync, execSync, spawnSync } from 'child_process'
 import { basename, dirname, resolve } from 'path'
 import { createHash } from 'crypto'
@@ -74,20 +75,31 @@ export function resolveTargetPlatform(argv, hostPlatform = process.platform) {
 
 /** Platform-specific packaging command and expected release artifact names. */
 export function getPlatformConfig(targetPlatform, version) {
+  // Older release tags must still be recognized as complete by the full-release launcher.
+  const [major, minor, patch] = version.split('.').map(Number)
+  const legacy = major === 0 && (minor === 0 || (minor === 1 && patch < 503))
   if (targetPlatform === 'win') {
+    const portable = `AIDE-${version}-portable.7z`
+    const namedPortable = `AIDE-windows-x64-${version}-portable.7z`
     return {
       platform: 'win',
       packCommand: 'npm run pack',
       packLabel: 'Windows portable archive',
-      assets: [`AIDE-${version}-portable.7z`]
+      assets: legacy ? [portable] : [namedPortable, portable],
+      aliases: legacy ? [] : [[namedPortable, portable]]
     }
   }
   if (targetPlatform === 'linux') {
+    const appImage = `AIDE-${version}-x86_64.AppImage`
+    const namedAppImage = `AIDE-linux-x64-${version}.AppImage`
     return {
       platform: 'linux',
       packCommand: 'npm run pack:linux',
       packLabel: 'Linux AppImage and deb packages',
-      assets: [`AIDE-${version}-x86_64.AppImage`, `AIDE-${version}-amd64.deb`]
+      assets: legacy
+        ? [appImage, `AIDE-${version}-amd64.deb`]
+        : [namedAppImage, `AIDE-linux-amd64-${version}.deb`, appImage],
+      aliases: legacy ? [] : [[namedAppImage, appImage]]
     }
   }
   throw new Error(`Unsupported target platform: ${targetPlatform}`)
@@ -199,10 +211,10 @@ export function classifyHeadTag({ headSha, headSubject, tagName, tagCommitSha, i
  */
 export function mergeChecksums(existingTexts, newEntries, version) {
   const merged = new Map()
-  const prefix = version ? `AIDE-${version}-` : null
+  const matchesVersion = version ? matchReleaseAssetVersion(version) : null
   for (const text of existingTexts) {
     for (const [name, hash] of parseChecksums(text)) {
-      if (prefix && !name.startsWith(prefix)) continue
+      if (matchesVersion && !matchesVersion(name)) continue
       merged.set(name, hash)
     }
   }
@@ -213,6 +225,11 @@ export function mergeChecksums(existingTexts, newEntries, version) {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([name, hash]) => `${hash}  ${name}\n`)
     .join('')
+}
+
+function matchReleaseAssetVersion(version) {
+  const assets = new Set([...getPlatformConfig('win', version).assets, ...getPlatformConfig('linux', version).assets])
+  return (name) => typeof name === 'string' && (assets.has(name) || name.startsWith(`AIDE-${version}-`))
 }
 
 /**
@@ -289,7 +306,7 @@ export function isPlatformReleaseComplete(release, expectedAssets, remoteChecksu
 }
 
 /**
- * Return the set of `AIDE-<version>-*` asset names whose entry in `remoteChecksumsText`
+ * Return the set of asset names for this version whose entry in `remoteChecksumsText`
  * is unambiguous (no conflicting duplicates) AND agrees with GitHub's reported `asset.digest`
  * for the uploaded asset (when present). Any missing, conflicting, or digest-mismatched
  * asset is excluded so recovery replaces the stale entry before publishing `SHA256SUMS`.
@@ -297,7 +314,7 @@ export function isPlatformReleaseComplete(release, expectedAssets, remoteChecksu
 export function verifiedRemoteChecksumNames(release, version, remoteChecksumsText) {
   const verified = new Set()
   if (typeof remoteChecksumsText !== 'string') return verified
-  const prefix = `AIDE-${version}-`
+  const matchesVersion = matchReleaseAssetVersion(version)
   const conflicts = findConflictingChecksumNames(remoteChecksumsText)
   const manifest = parseChecksums(remoteChecksumsText)
   const uploadedByName = new Map(
@@ -306,7 +323,7 @@ export function verifiedRemoteChecksumNames(release, version, remoteChecksumsTex
       .map((a) => [a.name, a])
   )
   for (const [name, manifestHash] of manifest) {
-    if (!name.startsWith(prefix)) continue
+    if (!matchesVersion(name)) continue
     if (conflicts.has(name)) continue
     const asset = uploadedByName.get(name)
     if (asset) {
@@ -350,12 +367,12 @@ export async function buildReleaseChecksums({
  */
 export async function recoverMissingRemoteChecksums(release, version, coveredNames, hashRemoteAsset) {
   if (!release?.assets || !Array.isArray(release.assets)) return []
-  const prefix = `AIDE-${version}-`
+  const matchesVersion = matchReleaseAssetVersion(version)
   const covered = new Set(coveredNames)
   const recovered = []
   for (const asset of release.assets) {
     if (!asset || asset.state !== 'uploaded') continue
-    if (typeof asset.name !== 'string' || !asset.name.startsWith(prefix)) continue
+    if (!matchesVersion(asset.name)) continue
     if (covered.has(asset.name)) continue
     const digest = parseAssetSha256Digest(asset)
     const sha256 = digest ?? (await hashRemoteAsset(asset))
@@ -421,9 +438,12 @@ function fail(message) {
   process.exit(1)
 }
 
-function fetchPrevVersion() {
+function fetchPrevVersion(excludeVersion) {
   console.log('🌐 Fetching previous stable release from GitHub...')
-  const prevResult = spawnSync(process.execPath, ['scripts/get-prev-release.mjs'], {
+  const prevResult = spawnSync(process.execPath, [
+    'scripts/get-prev-release.mjs',
+    ...(excludeVersion ? [excludeVersion] : [])
+  ], {
     cwd: ROOT,
     encoding: 'utf8'
   })
@@ -492,7 +512,7 @@ async function main() {
         remoteChecksumsText = await downloadReleaseAssetText(token, existingRelease, 'SHA256SUMS')
       }
       isCompleteForPlatform = isPlatformReleaseComplete(existingRelease, headConfig.assets, remoteChecksumsText)
-      if (fullRelease) {
+      if (fullRelease && existingRelease) {
         const linuxAssets = getPlatformConfig('linux', headVersion).assets
         isLinuxComplete = isPlatformReleaseComplete(existingRelease, linuxAssets, remoteChecksumsText)
       }
@@ -526,19 +546,16 @@ async function main() {
     }
   }
 
-  // Step 1: fetch previous stable release from GitHub when we'll need to generate release notes
-  const headNotesPath = resolve(ROOT, `release/AIDE-${headVersion}-release-notes.txt`)
-  const hasReusableNotes =
-    resume && (Boolean(existingRelease?.body?.trim()) || (existsSync(headNotesPath) && Boolean(readFileSync(headNotesPath, 'utf8').trim())))
-  const prevVersion = hasReusableNotes ? null : fetchPrevVersion()
-
   let version
   let platformConfig
   if (resume) {
     version = headVersion
     platformConfig = headConfig
-    const missingLocal = platformConfig.assets.filter((name) => !existsSync(resolve(ROOT, 'release', name)))
-    if (missingLocal.length === 0) {
+    const aliases = new Set(platformConfig.aliases.map(([, alias]) => alias))
+    const missingLocal = platformConfig.assets.some(
+      (name) => !aliases.has(name) && !existsSync(resolve(ROOT, 'release', name))
+    )
+    if (!missingLocal) {
       console.log(`\n↻ v${version} (${targetPlatform}) is built and tagged — resuming the publish`)
     } else {
       const dirty = runGitCapture(['status', '--porcelain'])
@@ -573,6 +590,10 @@ async function main() {
     console.log(`✓ Tag v${version} created`)
   }
 
+  for (const [source, alias] of platformConfig.aliases) {
+    const sourcePath = resolve(ROOT, 'release', source)
+    if (existsSync(sourcePath)) copyFileSync(sourcePath, resolve(ROOT, 'release', alias))
+  }
   const assetPaths = platformConfig.assets.map((name) => resolve(ROOT, 'release', name))
   const missingAssets = assetPaths.filter((p) => !existsSync(p))
   if (missingAssets.length > 0) {
@@ -585,13 +606,14 @@ async function main() {
   if (resume && existingRelease?.body?.trim()) {
     notes = existingRelease.body.trim()
     console.log(`✓ Reusing release notes from existing GitHub release v${version}`)
-  } else if (resume && existsSync(notesPath)) {
+  } else if (existsSync(notesPath)) {
     notes = readFileSync(notesPath, 'utf8').trim()
     if (notes) console.log(`✓ Reusing release/AIDE-${version}-release-notes.txt`)
   }
 
   if (!notes) {
     // Step 5: collect commit log since previous stable release (exclude script-generated release commit)
+    const prevVersion = fetchPrevVersion(resume ? version : undefined)
     const logEnd = !resume || headSubject === `chore: release v${version}` ? 'HEAD~1' : 'HEAD'
     const commitLog = runGitCapture([
       'log',
@@ -600,7 +622,7 @@ async function main() {
       '--format=--- %h %s%n%b'
     ])
     if (!commitLog) {
-      console.warn('⚠  No commits found since previous release. Release notes will be empty.')
+      fail(`No commits found since v${prevVersion}. Write a description to release/AIDE-${version}-release-notes.txt and rerun to publish v${version}.`)
     }
 
     // Step 6: generate release notes via Google Antigravity

@@ -44,6 +44,16 @@ describe('selectInstallAssets', () => {
     expect(selectInstallAssets([winArchive, linuxAppImage, checksums], '1.2.3', 'darwin')).toBeNull()
   })
 
+  it('prefers platform-first names over compatibility copies', () => {
+    const winName = 'AIDE-windows-x64-1.2.3-portable.7z'
+    const linuxName = 'AIDE-linux-x64-1.2.3.AppImage'
+    const windows = { name: winName, url: `${BASE}${winName}` }
+    const linux = { name: linuxName, url: `${BASE}${linuxName}` }
+    const assets = [winArchive, linuxAppImage, checksums, windows, linux]
+    expect(selectInstallAssets(assets, '1.2.3', 'win32')).toEqual({ archive: windows, checksums })
+    expect(selectInstallAssets(assets, '1.2.3', 'linux')).toEqual({ archive: linux, checksums })
+  })
+
   it('refuses a download from anywhere but the release page of the repository', () => {
     expect(selectInstallAssets([{ ...winArchive, url: 'https://example.com/AIDE-1.2.3-portable.7z' }, checksums], '1.2.3', 'win32')).toBeNull()
     expect(selectInstallAssets([{ ...linuxAppImage, url: 'https://example.com/AIDE-1.2.3-x86_64.AppImage' }, checksums], '1.2.3', 'linux')).toBeNull()
