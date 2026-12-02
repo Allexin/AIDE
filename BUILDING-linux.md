@@ -7,21 +7,23 @@ via `npm run pack:linux`.
 Target: x64, glibc-based distros (Ubuntu 22.04+ / Debian 12+ / Linux Mint 21–22 / Fedora / Gentoo).
 Wayland and X11 both work.
 
-> **Current status (Phase 1 complete — VM checkpoint):** Core Linux support and cross-PC
-> **Remote Peers** pairing/messaging are implemented. Phase 2 items (`curl`-independent CLI hooks,
-> XDG "Open With..." associated apps, AppImage self-update, and Linux release script automation)
-> are tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
+> **Current status (Phase 2 in progress):** Core Linux support, cross-PC **Remote Peers**
+> pairing/messaging, and `curl`-independent CLI hooks are implemented. Remaining Phase 2
+> items (XDG "Open With..." associated apps, AppImage self-update, and Linux release script
+> automation) are tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
 
 ## System prerequisites
 
 AIDE ships two native modules — `node-pty` and `better-sqlite3` — that must be
-compiled against Electron's ABI. You need a working C/C++ toolchain, Python, `git`,
-and `curl` (currently required for CLI session/title hooks until Phase 2 adds a
-Node-based fallback):
+compiled against Electron's ABI. You need a working C/C++ toolchain, Python, and `git`
+(`curl` is optional — preferred for CLI hooks when present, with an automatic Node /
+`ELECTRON_RUN_AS_NODE` fallback via `resources/hooks/post-hook.cjs`):
 
 ### Debian / Ubuntu
 ```bash
-sudo apt install build-essential python3 git curl
+sudo apt install build-essential python3 git
+# Optional (lowest CLI hook overhead; AIDE falls back to post-hook.cjs without it):
+# sudo apt install curl
 ```
 
 ### Linux Mint
@@ -33,7 +35,7 @@ caveats:
 - **Mint 22.x** (based on Ubuntu 24.04): several runtime libraries were renamed
   with a `t64` suffix in the 64-bit `time_t` transition. Use the `t64` names:
   ```bash
-  sudo apt install build-essential python3 git curl
+  sudo apt install build-essential python3 git
   sudo apt install libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libgtk-3-0t64 \
        libgbm1 libasound2t64 libx11-xcb1
   ```
@@ -44,16 +46,16 @@ correct one when it can't find the requested package.
 
 ### Fedora
 ```bash
-sudo dnf install @development-tools python3 git curl
+sudo dnf install @development-tools python3 git
 ```
 
 ### Gentoo
 ```bash
 sudo emerge --ask sys-devel/gcc sys-devel/make dev-lang/python dev-vcs/git \
-     net-misc/curl net-libs/nodejs
+     net-libs/nodejs
 ```
 
-Ensure that `python3`, `node`, `npm`, and `curl` are on `PATH` before continuing.
+Ensure that `python3`, `node`, and `npm` are on `PATH` before continuing.
 On a minimal profile, install Electron's runtime libraries as well:
 ```bash
 sudo emerge --ask dev-libs/nss media-libs/alsa-lib media-libs/mesa \
@@ -170,9 +172,10 @@ command -v claude
     Agent, OpenCode, Qwen Code), if multiple unbound tabs of the same tool are
     waiting simultaneously, assignment is ambiguous and deferred — wait for one new
     tab to bind before starting another unbound tab for the same tool.
-- **`curl` requirement (Phase 1):** Claude Code, Antigravity, and Devin hooks invoke
-  `curl` to post session/title/quota events back to AIDE. Keep `curl` installed until
-  Phase 2 adds a zero-dependency Node hook fallback (`docs/linux-port-spec.md`).
+- **Hook transport (`curl` optional):** Claude Code, Antigravity, and Devin hooks
+  prefer `curl` when an executable `curl` binary is installed (lowest startup overhead)
+  and automatically fall back to `resources/hooks/post-hook.cjs` via `node` or
+  `ELECTRON_RUN_AS_NODE=1` when `curl` is absent.
 
 ## Platform behavior notes
 - **File watcher:** on Linux, AIDE uses a filtered per-directory watcher that skips
@@ -212,7 +215,7 @@ Run through this checklist on a Linux VM (x64) to verify Phase 1 before starting
 Phase 2:
 
 1. **Dependencies, native rebuild & unit tests**
-   - [ ] Install system prerequisites (including `curl`) and Node/npm.
+   - [ ] Install system prerequisites and Node/npm (`curl` is optional).
    - [ ] `npm ci` succeeds cleanly.
    - [ ] `npm run rebuild` compiles `node-pty` and `better-sqlite3` against Electron's ABI.
    - [ ] `npm run typecheck && npm test` passes on Linux.
@@ -227,6 +230,7 @@ Phase 2:
    - [ ] Integrated terminal spawns your login shell and resizes cleanly.
    - [ ] Installed CLI tools (on `PATH` or `~/.local/bin`) are detected and can be activated.
    - [ ] Launch an AI CLI session (e.g. Claude Code): session binds to its tab, title updates, and resume works.
+   - [ ] Verify CLI hooks work without `curl` (on a `curl`-less VM/container, or after removing `curl` from `/usr/bin`, `/bin`, `~/.local/bin`, and `PATH`): confirm the generated per-tab hook config invokes `resources/hooks/post-hook.cjs` (and `hook-transport-fallback` is recorded in diagnostics) and that session binding / title hooks succeed.
 5. **File tree & git**
    - [ ] Open a repository containing `node_modules/` and `.git/`: file tree loads without `inotify` `ENOSPC` errors.
    - [ ] Create, edit, and delete files externally: file tree and git status indicators (`●`, `?`) auto-update; diff view renders HEAD vs disk.

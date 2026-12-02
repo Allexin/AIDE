@@ -2,6 +2,7 @@ import { app } from 'electron'
 import { join } from 'path'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { cliLog } from './cliLogger'
+import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTransport'
 
 /**
  * Devin hook wiring for a single PTY tab.
@@ -33,18 +34,19 @@ function configPath(tabId: string): string {
   return join(hooksDir(), `devin-${safe}.json`)
 }
 
-/** Resolve a curl executable. Prefer the OS-bundled one; fall back to PATH. */
-function resolveCurl(): string {
-  if (process.platform === 'win32') {
-    const sysRoot = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-    const sys32 = join(sysRoot, 'System32', 'curl.exe')
-    if (existsSync(sys32)) return sys32
-    return 'curl'
+/** Build the per-tab Devin hook entries using the shared POST transport. */
+export function buildDevinHookEntries(
+  tabId: string,
+  port: number,
+  token: string,
+  transportOpts?: BuildHookPostCommandOptions
+): Record<string, unknown[]> {
+  const ourHooks: Record<string, unknown[]> = {}
+  for (const event of BINDING_EVENTS) {
+    const url = `http://127.0.0.1:${port}/hook?tab=${encodeURIComponent(tabId)}&event=${event}&token=${token}`
+    ourHooks[event] = [{ hooks: [{ type: 'command', command: buildHookPostCommand(url, transportOpts) }] }]
   }
-  for (const p of ['/usr/bin/curl', '/bin/curl']) {
-    if (existsSync(p)) return p
-  }
-  return 'curl'
+  return ourHooks
 }
 
 /** The user's own Devin config (%APPDATA%\devin\config.json on Windows). */
@@ -97,12 +99,7 @@ function stripJsonComments(src: string): string {
  * wiring than to silently drop their user-level settings via --config).
  */
 export function writeTabHookConfig(tabId: string, port: number, token: string): string | null {
-  const curl = resolveCurl()
-  const ourHooks: Record<string, unknown> = {}
-  for (const event of BINDING_EVENTS) {
-    const url = `http://127.0.0.1:${port}/hook?tab=${encodeURIComponent(tabId)}&event=${event}&token=${token}`
-    ourHooks[event] = [{ hooks: [{ type: 'command', command: `"${curl}" -s -m 2 -X POST "${url}" --data-binary @-` }] }]
-  }
+  const ourHooks = buildDevinHookEntries(tabId, port, token)
 
   let root: Record<string, unknown> = {}
   const userCfg = userConfigPath()

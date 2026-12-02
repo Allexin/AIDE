@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { getAntigravityDataDir } from './antigravityScanner'
+import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTransport'
 import { removeLaunchPath, tabLaunchPath, writeLaunchFile } from './launchFiles'
 
 /**
@@ -20,19 +21,6 @@ import { removeLaunchPath, tabLaunchPath, writeLaunchFile } from './launchFiles'
 
 function settingsFilePath(tabId: string): string {
   return tabLaunchPath('antigravity-settings', tabId, '.json')
-}
-
-function resolveCurl(): string {
-  if (process.platform === 'win32') {
-    const sysRoot = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-    const sys32 = join(sysRoot, 'System32', 'curl.exe')
-    if (existsSync(sys32)) return sys32
-    return 'curl'
-  }
-  for (const p of ['/usr/bin/curl', '/bin/curl']) {
-    if (existsSync(p)) return p
-  }
-  return 'curl'
 }
 
 function readUserSettings(): Record<string, unknown> | null {
@@ -65,25 +53,9 @@ export interface AntigravityTabSettingsInput {
   hook: { port: number; token: string } | null
   mcpServerNames: string[]
   userSettings: Record<string, unknown> | null
-  curlPath?: string
+  curlPath?: string | null
   platform?: NodeJS.Platform
-}
-
-/**
- * Format the shell command for Antigravity's `title.command` hook.
- *
- * On Windows, Antigravity invokes `title.command` via `cmd /c <command>` where
- * double quotes are escaped or stripped by cmd.exe — so any `"` in the command
- * breaks execution. Keep the Windows command completely quote-free and escape
- * `&` query separators with `^&`.
- */
-export function buildTitleHookCommand(curl: string, url: string, platform: NodeJS.Platform = process.platform): string {
-  if (platform === 'win32') {
-    const exe = /\s/.test(curl) ? 'curl.exe' : curl
-    const escapedUrl = url.replace(/&/g, '^&')
-    return `${exe} -s -m 2 -X POST ${escapedUrl} --data-binary @-`
-  }
-  return `"${curl}" -s -m 2 -X POST "${url}" --data-binary @-`
+  transportOpts?: Omit<BuildHookPostCommandOptions, 'platform' | 'quoteFreeWinCmd' | 'curlPath'>
 }
 
 /** Build the session-only `--settings` JSON object for one Antigravity tab, or null if nothing needs overriding. */
@@ -118,12 +90,16 @@ export function buildAntigravityTabSettings(input: AntigravityTabSettingsInput):
   }
 
   if (input.hook && (user === null || !hasUserTitleCommand(user))) {
-    const curl = input.curlPath ?? resolveCurl()
     const url = `http://127.0.0.1:${input.hook.port}/hook?tab=${encodeURIComponent(input.tabId)}&event=Title&token=${input.hook.token}`
     patch.title = {
       type: 'command',
       enabled: true,
-      command: buildTitleHookCommand(curl, url, input.platform)
+      command: buildHookPostCommand(url, {
+        ...input.transportOpts,
+        platform: input.platform,
+        quoteFreeWinCmd: true,
+        curlPath: input.curlPath
+      })
     }
   }
 

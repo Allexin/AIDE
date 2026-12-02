@@ -1,6 +1,7 @@
 import { app } from 'electron'
 import { join } from 'path'
 import { existsSync, mkdirSync, writeFileSync, rmSync } from 'fs'
+import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTransport'
 
 /**
  * Claude Code hook wiring for a single PTY tab.
@@ -9,9 +10,9 @@ import { existsSync, mkdirSync, writeFileSync, rmSync } from 'fs'
  * user's project `.claude/settings.json`, it does not replace it — so the repo is
  * never touched and the user's own hooks keep working). Each tab gets its own
  * settings file with the tabId, hook-server port and token baked directly into a
- * literal `curl` command, so there is zero dependency on shell env-var expansion,
- * PATH, node, or PowerShell. `curl` ships in Windows System32 and is the natural
- * transport on Linux too.
+ * self-contained POST command (preferring `curl`, falling back to
+ * `resources/hooks/post-hook.cjs` via Node / `ELECTRON_RUN_AS_NODE=1` when `curl`
+ * is absent), so there is zero dependency on shell env-var expansion or PowerShell.
  *
  * Minimal event set: SessionStart (initial bind + re-bind on clear/branch/compact,
  * every source carries the current transcript_path) and Stop (belt-and-suspenders
@@ -30,26 +31,16 @@ function settingsPath(tabId: string): string {
   return join(hooksDir(), `${safe}.json`)
 }
 
-/** Resolve a curl executable. Prefer the OS-bundled one; fall back to PATH. */
-function resolveCurl(): string {
-  if (process.platform === 'win32') {
-    const sysRoot = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'
-    const sys32 = join(sysRoot, 'System32', 'curl.exe')
-    if (existsSync(sys32)) return sys32
-    return 'curl'
-  }
-  for (const p of ['/usr/bin/curl', '/bin/curl']) {
-    if (existsSync(p)) return p
-  }
-  return 'curl'
-}
-
-function buildSettings(tabId: string, port: number, token: string): string {
-  const curl = resolveCurl()
+export function buildClaudeHookSettings(
+  tabId: string,
+  port: number,
+  token: string,
+  transportOpts?: BuildHookPostCommandOptions
+): string {
   const hooks: Record<string, unknown> = {}
   for (const event of BINDING_EVENTS) {
     const url = `http://127.0.0.1:${port}/hook?tab=${encodeURIComponent(tabId)}&event=${event}&token=${token}`
-    const command = `"${curl}" -s -m 2 -X POST "${url}" --data-binary @-`
+    const command = buildHookPostCommand(url, transportOpts)
     hooks[event] = [{ hooks: [{ type: 'command', command }] }]
   }
   // JSON.stringify escapes the inner double-quotes of the command strings.
@@ -64,7 +55,7 @@ export function writeTabHookSettings(tabId: string, port: number, token: string)
   const dir = hooksDir()
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   const path = settingsPath(tabId)
-  writeFileSync(path, buildSettings(tabId, port, token), 'utf-8')
+  writeFileSync(path, buildClaudeHookSettings(tabId, port, token), 'utf-8')
   return path
 }
 
