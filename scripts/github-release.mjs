@@ -7,6 +7,7 @@
  */
 
 import https from 'https'
+import { createHash } from 'crypto'
 import { createReadStream, existsSync, readFileSync, statSync } from 'fs'
 import { basename } from 'path'
 
@@ -36,37 +37,33 @@ export function resolveToken(argv) {
   return token
 }
 
-function request(token, method, url, { json, file, contentType } = {}) {
+function requestRaw(url, { method = 'GET', headers = {}, body, file, redirects = 5 } = {}) {
   return new Promise((resolve, reject) => {
-    const headers = {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'User-Agent': 'AIDE-ReleaseScript/1.0',
-      'X-GitHub-Api-Version': '2022-11-28'
-    }
-    let body
-    if (json !== undefined) {
-      body = Buffer.from(JSON.stringify(json), 'utf8')
-      headers['Content-Type'] = 'application/json'
-      headers['Content-Length'] = body.length
-    } else if (file) {
-      headers['Content-Type'] = contentType
-      headers['Content-Length'] = statSync(file).size
-    }
-
-    // A fresh connection per request: the build blocks the event loop for minutes
-    // (execSync), so a pooled keep-alive socket is dead by the time it is reused
-    // and the next write fails with ECONNABORTED.
     const req = https.request(url, { method, headers, agent: false }, (res) => {
+      if (
+        redirects > 0 &&
+        res.statusCode &&
+        [301, 302, 303, 307, 308].includes(res.statusCode) &&
+        res.headers.location &&
+        method === 'GET'
+      ) {
+        res.resume()
+        const nextUrl = new URL(res.headers.location, url).toString()
+        const nextHeaders = { ...headers }
+        delete nextHeaders.Authorization
+        nextHeaders.Accept = '*/*'
+        requestRaw(nextUrl, { method: 'GET', headers: nextHeaders, redirects: redirects - 1 }).then(resolve, reject)
+        return
+      }
       const chunks = []
       res.on('data', (chunk) => chunks.push(chunk))
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8')
-        if (res.statusCode < 200 || res.statusCode >= 300) {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
           reject(new Error(`${method} ${url} → HTTP ${res.statusCode}: ${text.slice(0, 500)}`))
           return
         }
-        resolve(text ? JSON.parse(text) : null)
+        resolve(text)
       })
       res.on('error', reject)
     })
@@ -91,6 +88,120 @@ function request(token, method, url, { json, file, contentType } = {}) {
       req.end(body)
     }
   })
+}
+
+function request(token, method, url, { json, file, contentType } = {}) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'User-Agent': 'AIDE-ReleaseScript/1.0',
+    'X-GitHub-Api-Version': '2022-11-28'
+  }
+  let body
+  if (json !== undefined) {
+    body = Buffer.from(JSON.stringify(json), 'utf8')
+    headers['Content-Type'] = 'application/json'
+    headers['Content-Length'] = body.length
+  } else if (file) {
+    headers['Content-Type'] = contentType
+    headers['Content-Length'] = statSync(file).size
+  }
+
+  // A fresh connection per request: the build blocks the event loop for minutes
+  // (execSync), so a pooled keep-alive socket is dead by the time it is reused
+  // and the next write fails with ECONNABORTED.
+  return requestRaw(url, { method, headers, body, file }).then((text) => (text ? JSON.parse(text) : null))
+}
+
+/** Content-Type header for an uploaded GitHub release asset. */
+export function assetContentType(assetName) {
+  if (assetName.endsWith('.7z')) return 'application/x-7z-compressed'
+  if (assetName.endsWith('.deb')) return 'application/vnd.debian.binary-package'
+  if (assetName.endsWith('.AppImage')) return 'application/octet-stream'
+  if (assetName === 'SHA256SUMS' || assetName.endsWith('.txt')) return 'text/plain'
+  return 'application/octet-stream'
+}
+
+/** Extract a lowercase SHA-256 hex digest from a GitHub release asset's `digest` field, or null. */
+export function parseAssetSha256Digest(asset) {
+  if (typeof asset?.digest !== 'string') return null
+  const match = /^sha256:([0-9a-fA-F]{64})$/i.exec(asset.digest.trim())
+  return match ? match[1].toLowerCase() : null
+}
+
+/**
+ * True only when an already-uploaded release asset is cryptographically proven to
+ * match the local bytes being published. Never reuses an asset on byte length alone,
+ * so a same-size rebuild cannot leave GitHub holding stale bytes that disagree with SHA256SUMS.
+ */
+export function canReuseUploadedAsset(asset, { size, sha256, forceReplace = false } = {}) {
+  if (!asset || forceReplace) return false
+  if (asset.state !== 'uploaded' || asset.size !== size) return false
+  if (!sha256) return false
+  const remoteDigest = parseAssetSha256Digest(asset)
+  return remoteDigest !== null && remoteDigest === sha256.toLowerCase()
+}
+
+function streamUrlSha256(url, headers, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, { method: 'GET', headers, agent: false }, (res) => {
+      if (
+        redirects > 0 &&
+        res.statusCode &&
+        [301, 302, 303, 307, 308].includes(res.statusCode) &&
+        res.headers.location
+      ) {
+        res.resume()
+        const nextUrl = new URL(res.headers.location, url).toString()
+        const nextHeaders = { ...headers }
+        delete nextHeaders.Authorization
+        nextHeaders.Accept = '*/*'
+        streamUrlSha256(nextUrl, nextHeaders, redirects - 1).then(resolve, reject)
+        return
+      }
+      if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+        const chunks = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          reject(new Error(`GET ${url} → HTTP ${res.statusCode}: ${text.slice(0, 500)}`))
+        })
+        res.on('error', reject)
+        return
+      }
+      const hash = createHash('sha256')
+      res.on('data', (chunk) => hash.update(chunk))
+      res.on('end', () => resolve(hash.digest('hex')))
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+/** Stream a release asset from GitHub and return its lowercase SHA-256 hex digest. */
+export async function downloadReleaseAssetSha256(token, asset) {
+  if (!asset || !asset.id) throw new Error('Invalid GitHub release asset')
+  const headers = {
+    Accept: 'application/octet-stream',
+    Authorization: `Bearer ${token}`,
+    'User-Agent': 'AIDE-ReleaseScript/1.0',
+    'X-GitHub-Api-Version': '2022-11-28'
+  }
+  return streamUrlSha256(`${API}/releases/assets/${asset.id}`, headers)
+}
+
+/** Download a text asset from an existing release (draft or published), or null if absent. */
+export async function downloadReleaseAssetText(token, release, assetName) {
+  const asset = release?.assets?.find((a) => a.name === assetName && a.state === 'uploaded')
+  if (!asset) return null
+  const headers = {
+    Accept: 'application/octet-stream',
+    Authorization: `Bearer ${token}`,
+    'User-Agent': 'AIDE-ReleaseScript/1.0',
+    'X-GitHub-Api-Version': '2022-11-28'
+  }
+  return requestRaw(`${API}/releases/assets/${asset.id}`, { method: 'GET', headers })
 }
 
 /** Fail fast on a bad token before any heavy work. */
@@ -122,7 +233,10 @@ export function isComplete(release, assetNames) {
  * are uploaded into it, and only then is it published, so a half-uploaded release
  * is never visible as the latest stable one.
  */
-export async function publishRelease(token, { tag, name, body, assetPaths }) {
+export async function publishRelease(
+  token,
+  { tag, name, body, assetPaths, replaceAssets = [], assetDigests = {} }
+) {
   let release = await findRelease(token, tag)
   if (!release) {
     console.log(`   creating draft release ${tag}`)
@@ -133,19 +247,27 @@ export async function publishRelease(token, { tag, name, body, assetPaths }) {
     console.log(`   resuming existing release ${tag}`)
   }
 
+  const replaceSet = new Set(replaceAssets)
   for (const assetPath of assetPaths) {
     const assetName = basename(assetPath)
     const asset = release.assets.find((a) => a.name === assetName)
     const size = statSync(assetPath).size
-    if (asset && (asset.state !== 'uploaded' || asset.size !== size)) {
-      console.log(`   removing incomplete asset ${assetName}`)
+    const reuse = canReuseUploadedAsset(asset, {
+      size,
+      sha256: assetDigests[assetName] ?? null,
+      forceReplace: replaceSet.has(assetName)
+    })
+    if (asset && !reuse) {
+      console.log(`   removing existing asset ${assetName}`)
       await request(token, 'DELETE', `${API}/releases/assets/${asset.id}`)
     }
-    if (!asset || asset.state !== 'uploaded' || asset.size !== size) {
+    if (!reuse) {
       console.log(`   uploading ${assetName} (${(size / 1024 / 1024).toFixed(1)} MB)`)
       await request(token, 'POST',
         `${UPLOADS}/releases/${release.id}/assets?name=${encodeURIComponent(assetName)}`,
-        { file: assetPath, contentType: assetName.endsWith('.7z') ? 'application/x-7z-compressed' : 'text/plain' })
+        { file: assetPath, contentType: assetContentType(assetName) })
+    } else {
+      console.log(`   reusing verified asset ${assetName}`)
     }
   }
 

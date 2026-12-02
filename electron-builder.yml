@@ -14,6 +14,8 @@ asarUnpack:
   - "resources/mcp/**"
   # The CLI hook POST fallback script is executed by Node / ELECTRON_RUN_AS_NODE when curl is absent.
   - "resources/hooks/**"
+  # Self-update helper scripts (apply-update.ps1 / apply-update.sh) copied out before restarting.
+  - "resources/updater/**"
 
 win:
   icon: app_icon.ico

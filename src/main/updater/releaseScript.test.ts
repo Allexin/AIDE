@@ -1,0 +1,578 @@
+import { spawnSync } from 'child_process'
+import { createHash } from 'crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join, resolve } from 'path'
+import { pathToFileURL } from 'url'
+import { parse as parseYaml } from 'yaml'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { findChecksum, installAssetName } from './installer'
+
+interface ReleaseAssetStub {
+  id?: number
+  name: string
+  state: string
+  size?: number
+  digest?: string | null
+}
+
+interface ReleaseStub {
+  draft: boolean
+  assets: ReleaseAssetStub[]
+}
+
+interface ReleaseModule {
+  resolveTargetPlatform: (argv: string[], hostPlatform?: string) => 'win' | 'linux'
+  getPlatformConfig: (
+    targetPlatform: string,
+    version: string
+  ) => { platform: string; packCommand: string; packLabel: string; assets: string[] }
+  resolveAgyExecutable: (
+    platform?: string,
+    env?: Record<string, string>,
+    exists?: (p: string) => boolean
+  ) => string
+  formatAgyInstallHint: (platform?: string) => string
+  parseChecksums: (text: string) => Map<string, string>
+  findConflictingChecksumNames: (text: string | null) => Set<string>
+  classifyHeadTag: (opts: {
+    headSha: string | null
+    headSubject: string
+    tagName: string
+    tagCommitSha: string | null
+    isTagAncestorOfHead: boolean
+  }) => { status: 'none' | 'match' | 'ancestor' | 'conflict'; message?: string }
+  resolveReleaseAction: (opts: {
+    tagState: { status: 'none' | 'match' | 'ancestor' | 'conflict'; message?: string }
+    isCompleteForPlatform: boolean
+    onBranch: boolean
+    headTag: string
+    targetPlatform: string
+  }) => { action: 'error' | 'resume' | 'noop' | 'new'; message?: string }
+  verifiedRemoteChecksumNames: (
+    release: ReleaseStub | null,
+    version: string,
+    remoteChecksumsText: string | null
+  ) => Set<string>
+  buildReleaseChecksums: (opts: {
+    existingRelease: ReleaseStub | null
+    version: string
+    existingTexts: string[]
+    remoteChecksumsText: string | null
+    newEntries: Array<{ name: string; sha256: string }>
+    hashRemoteAsset: (asset: ReleaseAssetStub) => Promise<string>
+  }) => Promise<string>
+  mergeChecksums: (
+    existingTexts: string[],
+    newEntries: Array<{ name: string; sha256: string }>,
+    version?: string
+  ) => string
+  isPlatformReleaseComplete: (
+    release: ReleaseStub | null,
+    expectedAssets: string[],
+    remoteChecksumsText: string | null
+  ) => boolean
+  recoverMissingRemoteChecksums: (
+    release: ReleaseStub | null,
+    version: string,
+    coveredNames: Iterable<string>,
+    hashRemoteAsset: (asset: ReleaseAssetStub) => Promise<string>
+  ) => Promise<Array<{ name: string; sha256: string }>>
+  sha256File: (filePath: string) => Promise<string>
+}
+
+interface GithubReleaseModule {
+  assetContentType: (assetName: string) => string
+  parseAssetSha256Digest: (asset: ReleaseAssetStub | null | undefined) => string | null
+  canReuseUploadedAsset: (
+    asset: ReleaseAssetStub | null | undefined,
+    opts: { size: number; sha256: string | null; forceReplace?: boolean }
+  ) => boolean
+}
+
+const ROOT = resolve(__dirname, '..', '..', '..')
+const RELEASE_URL = pathToFileURL(join(ROOT, 'scripts', 'release.mjs')).href
+const GITHUB_RELEASE_URL = pathToFileURL(join(ROOT, 'scripts', 'github-release.mjs')).href
+
+let releaseMod: ReleaseModule
+let githubMod: GithubReleaseModule
+
+const tempDirs: string[] = []
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+beforeAll(async () => {
+  releaseMod = (await import(/* @vite-ignore */ RELEASE_URL)) as ReleaseModule
+  githubMod = (await import(/* @vite-ignore */ GITHUB_RELEASE_URL)) as GithubReleaseModule
+})
+
+describe('scripts/release.mjs cross-platform support', () => {
+  it('resolves --platform win|linux|auto with host OS default', () => {
+    expect(releaseMod.resolveTargetPlatform([], 'win32')).toBe('win')
+    expect(releaseMod.resolveTargetPlatform([], 'linux')).toBe('linux')
+    expect(releaseMod.resolveTargetPlatform(['--platform', 'auto'], 'linux')).toBe('linux')
+    expect(releaseMod.resolveTargetPlatform(['--platform=linux'], 'win32')).toBe('linux')
+    expect(releaseMod.resolveTargetPlatform(['--platform', 'win'], 'linux')).toBe('win')
+    expect(() => releaseMod.resolveTargetPlatform([], 'darwin')).toThrow(/Unsupported host platform/)
+    expect(() => releaseMod.resolveTargetPlatform(['--platform', 'macos'], 'linux')).toThrow(/Invalid --platform/)
+    expect(() => releaseMod.resolveTargetPlatform(['--platform'], 'linux')).toThrow(/Missing value/)
+    expect(() => releaseMod.resolveTargetPlatform(['--platform', '--token-file'], 'linux')).toThrow(/Missing value/)
+  })
+
+  it('produces platform packaging configs matching updater asset names', () => {
+    const winCfg = releaseMod.getPlatformConfig('win', '0.1.500')
+    expect(winCfg.packCommand).toBe('npm run pack')
+    expect(winCfg.assets).toEqual(['AIDE-0.1.500-portable.7z'])
+    expect(winCfg.assets).toContain(installAssetName('0.1.500', 'win32'))
+
+    const linuxCfg = releaseMod.getPlatformConfig('linux', '0.1.500')
+    expect(linuxCfg.packCommand).toBe('npm run pack:linux')
+    expect(linuxCfg.assets).toEqual(['AIDE-0.1.500-x86_64.AppImage', 'AIDE-0.1.500-amd64.deb'])
+    expect(linuxCfg.assets).toContain(installAssetName('0.1.500', 'linux'))
+  })
+
+  it('uses platform-appropriate agy executable discovery and install hints', () => {
+    const winAgy = resolve('C:\\Users\\u\\AppData\\Local', 'agy', 'bin', 'agy.exe')
+    expect(
+      releaseMod.resolveAgyExecutable('win32', { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, (p) => p === winAgy)
+    ).toBe(winAgy)
+    expect(releaseMod.resolveAgyExecutable('win32', { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, () => false)).toBe(
+      'agy'
+    )
+
+    const linuxAgy = resolve('/home/u', '.local', 'bin', 'agy')
+    expect(releaseMod.resolveAgyExecutable('linux', { HOME: '/home/u' }, (p) => p === linuxAgy)).toBe(linuxAgy)
+    expect(releaseMod.resolveAgyExecutable('linux', { HOME: '/home/u' }, () => false)).toBe('agy')
+
+    expect(releaseMod.formatAgyInstallHint('win32')).toContain('agy.exe')
+    const linuxHint = releaseMod.formatAgyInstallHint('linux')
+    expect(linuxHint).not.toContain('agy.exe')
+    expect(linuxHint).not.toContain('LOCALAPPDATA')
+    expect(linuxHint).toContain('~/.local/bin/agy')
+  })
+
+  it('merges SHA256SUMS across platforms while dropping stale versions', () => {
+    const winHash = 'a'.repeat(64)
+    const oldWinHash = 'b'.repeat(64)
+    const appImageHash = 'c'.repeat(64)
+    const debHash = 'D'.repeat(64)
+    const staleLocalHash = 'e'.repeat(64)
+
+    const localText = [
+      `${oldWinHash}  AIDE-0.1.499-portable.7z`,
+      `${staleLocalHash}  AIDE-0.1.500-portable.7z`
+    ].join('\n')
+    const remoteText = `${winHash}  AIDE-0.1.500-portable.7z\n`
+
+    const merged = releaseMod.mergeChecksums(
+      [localText, remoteText],
+      [
+        { name: 'AIDE-0.1.500-x86_64.AppImage', sha256: appImageHash },
+        { name: 'AIDE-0.1.500-amd64.deb', sha256: debHash }
+      ],
+      '0.1.500'
+    )
+
+    expect(merged).not.toContain('0.1.499')
+    // Remote published Windows hash wins over stale local hash
+    expect(findChecksum(merged, 'AIDE-0.1.500-portable.7z')).toBe(winHash)
+    expect(findChecksum(merged, 'AIDE-0.1.500-x86_64.AppImage')).toBe(appImageHash)
+    expect(findChecksum(merged, 'AIDE-0.1.500-amd64.deb')).toBe(debHash.toLowerCase())
+    expect(merged.trim().split('\n')).toHaveLength(3)
+  })
+
+  it('computes streaming SHA-256 digests with sha256File', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aide-release-hash-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'sample.bin')
+    const data = Buffer.from('AIDE Linux AppImage checksum test payload\n')
+    writeFileSync(file, data)
+
+    const expected = createHash('sha256').update(data).digest('hex')
+    await expect(releaseMod.sha256File(file)).resolves.toBe(expected)
+  })
+
+  it('assigns appropriate MIME types for Windows and Linux release assets', () => {
+    expect(githubMod.assetContentType('AIDE-0.1.500-portable.7z')).toBe('application/x-7z-compressed')
+    expect(githubMod.assetContentType('AIDE-0.1.500-x86_64.AppImage')).toBe('application/octet-stream')
+    expect(githubMod.assetContentType('AIDE-0.1.500-amd64.deb')).toBe('application/vnd.debian.binary-package')
+    expect(githubMod.assetContentType('SHA256SUMS')).toBe('text/plain')
+  })
+
+  it('verifies electron-builder.yml unpacks native modules, mcp, hooks, and updater scripts', () => {
+    const raw = readFileSync(join(ROOT, 'electron-builder.yml'), 'utf8')
+    const cfg = parseYaml(raw) as {
+      asarUnpack?: string[]
+      linux?: { icon?: string; artifactName?: string; target?: Array<{ target: string }> }
+    }
+    expect(cfg.asarUnpack).toEqual(
+      expect.arrayContaining([
+        '**/*.node',
+        'node_modules/node-pty/**',
+        'node_modules/better-sqlite3/**',
+        'resources/mcp/**',
+        'resources/hooks/**',
+        'resources/updater/**'
+      ])
+    )
+    expect(cfg.linux?.icon).toBe('app_icon.png')
+    expect(cfg.linux?.artifactName).toBe('AIDE-${version}-${arch}.${ext}')
+    expect(cfg.linux?.target?.map((t) => t.target)).toEqual(expect.arrayContaining(['AppImage', 'deb']))
+  })
+
+  it('rejects invalid --platform values cleanly when invoked as a CLI', () => {
+    const res = spawnSync(process.execPath, [join(ROOT, 'scripts', 'release.mjs'), '--platform', 'bogus'], {
+      encoding: 'utf8'
+    })
+    expect(res.status).toBe(1)
+    expect(res.stderr).toContain('Invalid --platform "bogus"')
+  })
+
+  it('treats an interrupted Linux upload with Windows-only SHA256SUMS as incomplete so retry repairs it', () => {
+    const winHash = '1'.repeat(64)
+    const appImageHash = '2'.repeat(64)
+    const debHash = '3'.repeat(64)
+    const linuxAssets = ['AIDE-0.1.500-x86_64.AppImage', 'AIDE-0.1.500-amd64.deb']
+
+    const release: ReleaseStub = {
+      draft: false,
+      assets: [
+        { name: 'AIDE-0.1.500-portable.7z', state: 'uploaded', digest: `sha256:${winHash}` },
+        { name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', digest: `sha256:${appImageHash}` },
+        { name: 'AIDE-0.1.500-amd64.deb', state: 'uploaded', digest: `sha256:${debHash}` },
+        { name: 'SHA256SUMS', state: 'uploaded' }
+      ]
+    }
+
+    // Both Linux binaries uploaded, but process stopped before replacing Windows-only SHA256SUMS.
+    const winOnlyManifest = `${winHash}  AIDE-0.1.500-portable.7z\n`
+    expect(releaseMod.isPlatformReleaseComplete(release, linuxAssets, winOnlyManifest)).toBe(false)
+
+    // Missing SHA256SUMS content is also incomplete.
+    expect(releaseMod.isPlatformReleaseComplete(release, linuxAssets, null)).toBe(false)
+
+    // Manifest with mismatched digest against remote asset.digest is incomplete.
+    const mismatchedManifest = [
+      `${winHash}  AIDE-0.1.500-portable.7z`,
+      `${'f'.repeat(64)}  AIDE-0.1.500-x86_64.AppImage`,
+      `${debHash}  AIDE-0.1.500-amd64.deb`
+    ].join('\n')
+    expect(releaseMod.isPlatformReleaseComplete(release, linuxAssets, mismatchedManifest)).toBe(false)
+
+    // Complete once remote SHA256SUMS covers both Linux artifacts with matching digests.
+    const fullManifest = [
+      `${winHash}  AIDE-0.1.500-portable.7z`,
+      `${appImageHash}  AIDE-0.1.500-x86_64.AppImage`,
+      `${debHash}  AIDE-0.1.500-amd64.deb`
+    ].join('\n')
+    expect(releaseMod.isPlatformReleaseComplete(release, linuxAssets, fullManifest)).toBe(true)
+  })
+
+  it('treats conflicting duplicate checksums (stale first, valid last) as incomplete', () => {
+    const winHash = '1'.repeat(64)
+    const staleAppImageHash = '9'.repeat(64)
+    const validAppImageHash = '2'.repeat(64)
+    const debHash = '3'.repeat(64)
+    const linuxAssets = ['AIDE-0.1.500-x86_64.AppImage', 'AIDE-0.1.500-amd64.deb']
+
+    const releaseWithoutDigests: ReleaseStub = {
+      draft: false,
+      assets: [
+        { name: 'AIDE-0.1.500-portable.7z', state: 'uploaded' },
+        { name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded' },
+        { name: 'AIDE-0.1.500-amd64.deb', state: 'uploaded' },
+        { name: 'SHA256SUMS', state: 'uploaded' }
+      ]
+    }
+    const releaseWithDigests: ReleaseStub = {
+      draft: false,
+      assets: [
+        { name: 'AIDE-0.1.500-portable.7z', state: 'uploaded', digest: `sha256:${winHash}` },
+        { name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', digest: `sha256:${validAppImageHash}` },
+        { name: 'AIDE-0.1.500-amd64.deb', state: 'uploaded', digest: `sha256:${debHash}` },
+        { name: 'SHA256SUMS', state: 'uploaded' }
+      ]
+    }
+
+    // Stale AppImage hash first (which installer.ts findChecksum picks), valid hash last.
+    const conflictingManifest = [
+      `${winHash}  AIDE-0.1.500-portable.7z`,
+      `${staleAppImageHash}  AIDE-0.1.500-x86_64.AppImage`,
+      `${validAppImageHash}  AIDE-0.1.500-x86_64.AppImage`,
+      `${debHash}  AIDE-0.1.500-amd64.deb`
+    ].join('\n')
+
+    expect(findChecksum(conflictingManifest, 'AIDE-0.1.500-x86_64.AppImage')).toBe(staleAppImageHash)
+    expect(releaseMod.parseChecksums(conflictingManifest).get('AIDE-0.1.500-x86_64.AppImage')).toBe(staleAppImageHash)
+    expect(releaseMod.findConflictingChecksumNames(conflictingManifest)).toEqual(
+      new Set(['AIDE-0.1.500-x86_64.AppImage'])
+    )
+    expect(releaseMod.isPlatformReleaseComplete(releaseWithoutDigests, linuxAssets, conflictingManifest)).toBe(false)
+    expect(releaseMod.isPlatformReleaseComplete(releaseWithDigests, linuxAssets, conflictingManifest)).toBe(false)
+
+    // Conflicting duplicate on another platform's asset also marks the manifest incomplete.
+    const winConflictManifest = [
+      `${'8'.repeat(64)}  AIDE-0.1.500-portable.7z`,
+      `${winHash}  AIDE-0.1.500-portable.7z`,
+      `${validAppImageHash}  AIDE-0.1.500-x86_64.AppImage`,
+      `${debHash}  AIDE-0.1.500-amd64.deb`
+    ].join('\n')
+    expect(releaseMod.isPlatformReleaseComplete(releaseWithDigests, linuxAssets, winConflictManifest)).toBe(false)
+  })
+
+  it('verifies tag commit SHA against HEAD, supports manual tags, and rejects conflicting tags', () => {
+    // No existing tag → start new release.
+    expect(
+      releaseMod.classifyHeadTag({
+        headSha: 'aaaa1111aaaa1111',
+        headSubject: 'feat: something new',
+        tagName: 'v0.1.500',
+        tagCommitSha: null,
+        isTagAncestorOfHead: false
+      })
+    ).toEqual({ status: 'none' })
+
+    // Script-created release commit at matching tag SHA → match.
+    expect(
+      releaseMod.classifyHeadTag({
+        headSha: 'aaaa1111aaaa1111',
+        headSubject: 'chore: release v0.1.500',
+        tagName: 'v0.1.500',
+        tagCommitSha: 'aaaa1111aaaa1111',
+        isTagAncestorOfHead: false
+      })
+    ).toEqual({ status: 'match' })
+
+    // Manual release checklist tag with arbitrary commit subject at matching SHA → match (no version bump).
+    expect(
+      releaseMod.classifyHeadTag({
+        headSha: 'aaaa1111aaaa1111',
+        headSubject: 'Bump version to 0.1.500',
+        tagName: 'v0.1.500',
+        tagCommitSha: 'aaaa1111aaaa1111',
+        isTagAncestorOfHead: false
+      })
+    ).toEqual({ status: 'match' })
+
+    // Cherry-picked release commit whose SHA differs from the tag → conflict (even if tag is an ancestor).
+    const cherryPicked = releaseMod.classifyHeadTag({
+      headSha: 'bbbb2222bbbb2222',
+      headSubject: 'chore: release v0.1.500',
+      tagName: 'v0.1.500',
+      tagCommitSha: 'aaaa1111aaaa1111',
+      isTagAncestorOfHead: true
+    })
+    expect(cherryPicked.status).toBe('conflict')
+    expect(cherryPicked.message).toContain('v0.1.500')
+
+    // Diverged/amended commit where existing tag is not an ancestor of HEAD → conflict.
+    const diverged = releaseMod.classifyHeadTag({
+      headSha: 'cccc3333cccc3333',
+      headSubject: 'Bump version to 0.1.500',
+      tagName: 'v0.1.500',
+      tagCommitSha: 'aaaa1111aaaa1111',
+      isTagAncestorOfHead: false
+    })
+    expect(diverged.status).toBe('conflict')
+    expect(diverged.message).toContain('v0.1.500')
+
+    // Normal new commits on top of the previous release tag → ancestor (allows next release).
+    expect(
+      releaseMod.classifyHeadTag({
+        headSha: 'dddd4444dddd4444',
+        headSubject: 'feat: post-release work',
+        tagName: 'v0.1.500',
+        tagCommitSha: 'aaaa1111aaaa1111',
+        isTagAncestorOfHead: true
+      })
+    ).toEqual({ status: 'ancestor' })
+  })
+
+  it('never reuses an uploaded asset on byte size alone without a matching SHA-256 digest', () => {
+    const oldHash = 'a'.repeat(64)
+    const rebuiltHash = 'b'.repeat(64)
+
+    // Same-size rebuild with different bytes: must NOT reuse.
+    expect(
+      githubMod.canReuseUploadedAsset(
+        { name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', size: 12345, digest: `sha256:${oldHash}` },
+        { size: 12345, sha256: rebuiltHash }
+      )
+    ).toBe(false)
+
+    // Same-size remote asset without digest metadata: must NOT reuse on size alone.
+    expect(
+      githubMod.canReuseUploadedAsset(
+        { name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', size: 12345 },
+        { size: 12345, sha256: rebuiltHash }
+      )
+    ).toBe(false)
+
+    // Verified digest match with same size and uploaded state: safe to reuse.
+    expect(
+      githubMod.canReuseUploadedAsset(
+        { name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', size: 12345, digest: `SHA256:${rebuiltHash.toUpperCase()}` },
+        { size: 12345, sha256: rebuiltHash }
+      )
+    ).toBe(true)
+
+    // Explicit forceReplace always replaces even when digest matches.
+    expect(
+      githubMod.canReuseUploadedAsset(
+        { name: 'SHA256SUMS', state: 'uploaded', size: 200, digest: `sha256:${rebuiltHash}` },
+        { size: 200, sha256: rebuiltHash, forceReplace: true }
+      )
+    ).toBe(false)
+  })
+
+  it('recovers other platforms checksums on a clean checkout after SHA256SUMS deletion failed', async () => {
+    const winHash = 'a'.repeat(64)
+    const extraHash = 'b'.repeat(64)
+    const appImageHash = 'c'.repeat(64)
+    const debHash = 'd'.repeat(64)
+
+    const releaseWithoutChecksums: ReleaseStub = {
+      draft: false,
+      assets: [
+        { id: 1, name: 'AIDE-0.1.500-portable.7z', state: 'uploaded', digest: `sha256:${winHash}` },
+        { id: 2, name: 'AIDE-0.1.500-extra.tar.gz', state: 'uploaded' },
+        { id: 3, name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', digest: `sha256:${appImageHash}` },
+        { id: 4, name: 'AIDE-0.1.500-amd64.deb', state: 'uploaded', digest: `sha256:${debHash}` }
+      ]
+    }
+
+    const streamedAssets: string[] = []
+    const recovered = await releaseMod.recoverMissingRemoteChecksums(
+      releaseWithoutChecksums,
+      '0.1.500',
+      ['AIDE-0.1.500-x86_64.AppImage', 'AIDE-0.1.500-amd64.deb'],
+      async (asset) => {
+        streamedAssets.push(asset.name)
+        return extraHash
+      }
+    )
+
+    // Windows .7z used asset.digest directly; only the asset lacking digest required streaming.
+    expect(streamedAssets).toEqual(['AIDE-0.1.500-extra.tar.gz'])
+    expect(recovered).toEqual([
+      { name: 'AIDE-0.1.500-portable.7z', sha256: winHash },
+      { name: 'AIDE-0.1.500-extra.tar.gz', sha256: extraHash }
+    ])
+
+    // Clean checkout (no local/remote SHA256SUMS text): merged manifest still includes all platforms.
+    const merged = releaseMod.mergeChecksums(
+      [],
+      [
+        ...recovered,
+        { name: 'AIDE-0.1.500-x86_64.AppImage', sha256: appImageHash },
+        { name: 'AIDE-0.1.500-amd64.deb', sha256: debHash }
+      ],
+      '0.1.500'
+    )
+    expect(findChecksum(merged, 'AIDE-0.1.500-portable.7z')).toBe(winHash)
+    expect(findChecksum(merged, 'AIDE-0.1.500-extra.tar.gz')).toBe(extraHash)
+    expect(findChecksum(merged, 'AIDE-0.1.500-x86_64.AppImage')).toBe(appImageHash)
+    expect(findChecksum(merged, 'AIDE-0.1.500-amd64.deb')).toBe(debHash)
+  })
+
+  it('replaces a single stale checksum for another platform instead of republishing it', async () => {
+    const staleWinHash = '0'.repeat(64)
+    const realWinHash = '1'.repeat(64)
+    const appImageHash = '2'.repeat(64)
+    const debHash = '3'.repeat(64)
+    const linuxAssets = ['AIDE-0.1.500-x86_64.AppImage', 'AIDE-0.1.500-amd64.deb']
+
+    const existingRelease: ReleaseStub = {
+      draft: false,
+      assets: [
+        { id: 1, name: 'AIDE-0.1.500-portable.7z', state: 'uploaded', digest: `sha256:${realWinHash}` },
+        { id: 2, name: 'AIDE-0.1.500-x86_64.AppImage', state: 'uploaded', digest: `sha256:${appImageHash}` },
+        { id: 3, name: 'AIDE-0.1.500-amd64.deb', state: 'uploaded', digest: `sha256:${debHash}` },
+        { id: 4, name: 'SHA256SUMS', state: 'uploaded' }
+      ]
+    }
+
+    // Single (non-duplicate) stale Windows entry in remote SHA256SUMS.
+    const staleRemoteManifest = `${staleWinHash}  AIDE-0.1.500-portable.7z\n`
+    expect(releaseMod.verifiedRemoteChecksumNames(existingRelease, '0.1.500', staleRemoteManifest)).toEqual(new Set())
+
+    // Even if both Linux hashes were present, a stale Windows hash marks the release incomplete.
+    const manifestWithStaleWin = [
+      `${staleWinHash}  AIDE-0.1.500-portable.7z`,
+      `${appImageHash}  AIDE-0.1.500-x86_64.AppImage`,
+      `${debHash}  AIDE-0.1.500-amd64.deb`
+    ].join('\n')
+    expect(releaseMod.isPlatformReleaseComplete(existingRelease, linuxAssets, manifestWithStaleWin)).toBe(false)
+
+    // buildReleaseChecksums recovers realWinHash from GitHub's asset.digest and replaces staleWinHash.
+    const streamed: string[] = []
+    const repaired = await releaseMod.buildReleaseChecksums({
+      existingRelease,
+      version: '0.1.500',
+      existingTexts: [staleRemoteManifest],
+      remoteChecksumsText: staleRemoteManifest,
+      newEntries: [
+        { name: 'AIDE-0.1.500-x86_64.AppImage', sha256: appImageHash },
+        { name: 'AIDE-0.1.500-amd64.deb', sha256: debHash }
+      ],
+      hashRemoteAsset: async (asset) => {
+        streamed.push(asset.name)
+        return realWinHash
+      }
+    })
+
+    expect(streamed).toEqual([])
+    expect(findChecksum(repaired, 'AIDE-0.1.500-portable.7z')).toBe(realWinHash)
+    expect(findChecksum(repaired, 'AIDE-0.1.500-x86_64.AppImage')).toBe(appImageHash)
+    expect(findChecksum(repaired, 'AIDE-0.1.500-amd64.deb')).toBe(debHash)
+    expect(releaseMod.isPlatformReleaseComplete(existingRelease, linuxAssets, repaired)).toBe(true)
+  })
+
+  it('exits cleanly without changes when re-running on a completed detached release tag', () => {
+    // Re-running Linux attachment from a detached checkout after upload already succeeded → noop.
+    const noop = releaseMod.resolveReleaseAction({
+      tagState: { status: 'match' },
+      isCompleteForPlatform: true,
+      onBranch: false,
+      headTag: 'v0.1.500',
+      targetPlatform: 'linux'
+    })
+    expect(noop.action).toBe('noop')
+    expect(noop.message).toContain('v0.1.500')
+    expect(noop.message).toContain('linux')
+
+    // Detached checkout at an incomplete release tag → resume/attach without bumping version.
+    expect(
+      releaseMod.resolveReleaseAction({
+        tagState: { status: 'match' },
+        isCompleteForPlatform: false,
+        onBranch: false,
+        headTag: 'v0.1.500',
+        targetPlatform: 'linux'
+      })
+    ).toEqual({ action: 'resume' })
+
+    // On a branch at a completed release tag → allowed to cut the next release version.
+    expect(
+      releaseMod.resolveReleaseAction({
+        tagState: { status: 'match' },
+        isCompleteForPlatform: true,
+        onBranch: true,
+        headTag: 'v0.1.500',
+        targetPlatform: 'linux'
+      })
+    ).toEqual({ action: 'new' })
+
+    // Conflicting tag state → error.
+    expect(
+      releaseMod.resolveReleaseAction({
+        tagState: { status: 'conflict', message: 'conflict!' },
+        isCompleteForPlatform: false,
+        onBranch: false,
+        headTag: 'v0.1.500',
+        targetPlatform: 'linux'
+      })
+    ).toEqual({ action: 'error', message: 'conflict!' })
+  })
+})

@@ -1,5 +1,7 @@
 # AIDE Linux Port Specification
 
+Status: **Complete** — Phases 1 and 2 implemented.
+
 ## Goal
 
 Bring AIDE to full Linux (x64) parity with Windows, delivered in two phases:

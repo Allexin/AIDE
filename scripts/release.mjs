@@ -2,59 +2,115 @@
 /**
  * AIDE Release Tool
  *
- * Usage: node scripts/release.mjs
+ * Usage: node scripts/release.mjs [--platform win|linux|auto] [--token-file <path>]
  *
- * - Fetches previous stable release from GitHub (fail-fast internet check)
+ * - Checks GitHub access (fail-fast internet check)
  * - Runs npm run build (bumps patch version + builds via electron-vite)
- * - Packages portable zip via electron-builder
+ * - Packages platform artifacts via electron-builder:
+ *     - win:   AIDE-<version>-portable.7z
+ *     - linux: AIDE-<version>-x86_64.AppImage + AIDE-<version>-amd64.deb
  * - Creates git commit + tag
  * - Generates release notes via Google Antigravity (`agy`)
- * - Pushes the commit and tag, publishes the GitHub release with the zip attached
+ * - Pushes the commit and tag, generates/merges SHA256SUMS, publishes the GitHub release
  *
  * Token: GITHUB_TOKEN, or `--token-file <path>` (the toolbar passes
  * `${aideUserDir}/github-token`).
  *
- * Re-running after a failed publish (HEAD is the release commit, its tag exists,
- * the GitHub release is missing or incomplete) skips the build and only publishes.
+ * Re-running on a release commit whose tag exists and whose target-platform assets
+ * are not yet published on GitHub resumes the release: reuses already-built local
+ * artifacts (or builds the tagged version without bumping `package.json`), merges
+ * SHA256SUMS with any existing release checksums (so Windows and Linux artifacts
+ * can be published sequentially into the same GitHub release), and uploads.
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'fs'
-import { execSync, spawnSync } from 'child_process'
-import { resolve, dirname } from 'path'
+import { createReadStream, existsSync, readFileSync, realpathSync, writeFileSync } from 'fs'
+import { execFileSync, execSync, spawnSync } from 'child_process'
+import { basename, dirname, resolve } from 'path'
 import { createHash } from 'crypto'
 import { fileURLToPath } from 'url'
-import { checkAccess, findRelease, isComplete, publishRelease, resolveToken } from './github-release.mjs'
+import {
+  checkAccess,
+  downloadReleaseAssetSha256,
+  downloadReleaseAssetText,
+  findRelease,
+  isComplete,
+  parseAssetSha256Digest,
+  publishRelease,
+  resolveToken
+} from './github-release.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 const PKG_PATH = resolve(ROOT, 'package.json')
 
-function run(cmd, opts = {}) {
-  execSync(cmd, { stdio: 'inherit', cwd: ROOT, ...opts })
+const VALID_PLATFORMS = new Set(['win', 'linux', 'auto'])
+
+/** Resolve target release platform from CLI args (`--platform win|linux|auto`), defaulting to host OS. */
+export function resolveTargetPlatform(argv, hostPlatform = process.platform) {
+  let raw = 'auto'
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--platform') {
+      const next = argv[i + 1]
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --platform (expected win, linux, or auto).')
+      }
+      raw = next
+      i++
+    } else if (arg.startsWith('--platform=')) {
+      raw = arg.slice('--platform='.length)
+    }
+  }
+  if (!VALID_PLATFORMS.has(raw)) {
+    throw new Error(`Invalid --platform "${raw}" (expected win, linux, or auto).`)
+  }
+  if (raw !== 'auto') return raw
+  if (hostPlatform === 'win32') return 'win'
+  if (hostPlatform === 'linux') return 'linux'
+  throw new Error(`Unsupported host platform "${hostPlatform}"; pass --platform win or --platform linux.`)
 }
 
-function runCapture(cmd) {
-  return execSync(cmd, { cwd: ROOT, encoding: 'utf8' }).trim()
+/** Platform-specific packaging command and expected release artifact names. */
+export function getPlatformConfig(targetPlatform, version) {
+  if (targetPlatform === 'win') {
+    return {
+      platform: 'win',
+      packCommand: 'npm run pack',
+      packLabel: 'Windows portable archive',
+      assets: [`AIDE-${version}-portable.7z`]
+    }
+  }
+  if (targetPlatform === 'linux') {
+    return {
+      platform: 'linux',
+      packCommand: 'npm run pack:linux',
+      packLabel: 'Linux AppImage and deb packages',
+      assets: [`AIDE-${version}-x86_64.AppImage`, `AIDE-${version}-amd64.deb`]
+    }
+  }
+  throw new Error(`Unsupported target platform: ${targetPlatform}`)
 }
 
-function readVersion() {
-  return JSON.parse(readFileSync(PKG_PATH, 'utf8')).version
-}
-
-function fail(message) {
-  console.error(`\n❌ ${message}`)
-  process.exit(1)
-}
-
-function resolveAgyExecutable() {
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    const candidate = resolve(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')
-    if (existsSync(candidate)) return candidate
+export function resolveAgyExecutable(platform = process.platform, env = process.env, exists = existsSync) {
+  if (platform === 'win32' && env.LOCALAPPDATA) {
+    const candidate = resolve(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')
+    if (exists(candidate)) return candidate
+  }
+  if (platform !== 'win32' && env.HOME) {
+    const candidate = resolve(env.HOME, '.local', 'bin', 'agy')
+    if (exists(candidate)) return candidate
   }
   return 'agy'
 }
 
-function parseAgyResult(stdout) {
+export function formatAgyInstallHint(platform = process.platform) {
+  if (platform === 'win32') {
+    return 'Ensure agy.exe is at %LOCALAPPDATA%\\agy\\bin\\agy.exe (or on PATH)'
+  }
+  return 'Ensure agy is on PATH (or at ~/.local/bin/agy)'
+}
+
+export function parseAgyResult(stdout) {
   let resultEvent = null
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -71,101 +127,462 @@ function parseAgyResult(stdout) {
   return resultEvent
 }
 
-console.log('\n📦 AIDE Release Tool\n')
-
-// Step 0: GitHub access (fail fast before any heavy work)
-console.log('🔑 Checking GitHub access...')
-let token
-try {
-  token = resolveToken(process.argv.slice(2))
-  await checkAccess(token)
-} catch (err) {
-  fail(err.message)
-}
-console.log('✓ GitHub token accepted')
-
-// A previous run that built and tagged but did not finish publishing is resumed.
-const headVersion = readVersion()
-const headTag = `v${headVersion}`
-const headIsRelease = runCapture('git log -1 --format=%s') === `chore: release ${headTag}` &&
-  runCapture(`git tag --list ${headTag}`) === headTag
-let resume = false
-if (headIsRelease) {
-  try {
-    resume = !isComplete(await findRelease(token, headTag), [`AIDE-${headVersion}-portable.7z`, 'SHA256SUMS'])
-  } catch (err) {
-    fail(`Cannot read GitHub releases: ${err.message}`)
+/**
+ * Parse sha256sum-format text into a Map<filename, lowercaseHex>.
+ * Keeps the first occurrence per filename to match the in-app updater (`findChecksum` in installer.ts).
+ */
+export function parseChecksums(text) {
+  const entries = new Map()
+  if (typeof text !== 'string') return entries
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(line)
+    if (match && !entries.has(match[2])) entries.set(match[2], match[1].toLowerCase())
   }
+  return entries
 }
 
-if (!resume) {
-  const dirty = runCapture('git status --porcelain')
-  if (dirty) {
-    fail('Working tree has uncommitted changes. Commit or stash them before releasing.')
+/** Return the set of filenames that appear with more than one distinct SHA-256 hash in `text`. */
+export function findConflictingChecksumNames(text) {
+  const hashesByName = new Map()
+  if (typeof text !== 'string') return new Set()
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(line)
+    if (!match) continue
+    const hash = match[1].toLowerCase()
+    const name = match[2]
+    let hashes = hashesByName.get(name)
+    if (!hashes) {
+      hashes = new Set()
+      hashesByName.set(name, hashes)
+    }
+    hashes.add(hash)
   }
+  const conflicts = new Set()
+  for (const [name, hashes] of hashesByName) {
+    if (hashes.size > 1) conflicts.add(name)
+  }
+  return conflicts
 }
 
-// Step 1: fetch previous stable release from GitHub (fail fast before any heavy work)
-console.log('🌐 Fetching previous stable release from GitHub...')
-const prevResult = spawnSync('node', ['scripts/get-prev-release.mjs'], {
-  cwd: ROOT,
-  encoding: 'utf8'
-})
-if (prevResult.status !== 0) {
-  process.stderr.write(prevResult.stderr || '')
-  console.error('\n❌ Cannot generate release notes without the previous release version.')
-  console.error('   Fix the issue above and re-run, or create release notes manually.')
+/**
+ * Classify how the current git `HEAD` relates to tag `v<version>`:
+ * - `none`: tag does not exist yet → start a new release.
+ * - `match`: tag dereferences to `HEAD` (regardless of commit subject, supporting both
+ *   script-created `chore: release v<version>` commits and manually tagged releases).
+ * - `ancestor`: tag is a strict ancestor of `HEAD` and `HEAD` does not claim to be that
+ *   release commit → normal new commits on top of the previous release; start a new release.
+ * - `conflict`: tag points to a different commit than `HEAD` and either `HEAD` claims to be
+ *   that release commit (e.g. cherry-picked) or the tag is not an ancestor of `HEAD`
+ *   (diverged/amended history) → refuse to release until resolved.
+ */
+export function classifyHeadTag({ headSha, headSubject, tagName, tagCommitSha, isTagAncestorOfHead }) {
+  if (!tagCommitSha) return { status: 'none' }
+  if (headSha && tagCommitSha === headSha) return { status: 'match' }
+  const releaseSubject = `chore: release ${tagName}`
+  if (headSubject === releaseSubject || !isTagAncestorOfHead) {
+    return {
+      status: 'conflict',
+      message:
+        `Tag ${tagName} points to commit ${tagCommitSha.slice(0, 12)}, which differs from HEAD (${(headSha || 'unknown').slice(0, 12)}). ` +
+        `Check out ${tagName} to attach artifacts to that release, or resolve the conflicting tag before releasing.`
+    }
+  }
+  return { status: 'ancestor' }
+}
+
+/**
+ * Merge existing SHA256SUMS contents with freshly computed entries for `version`.
+ * Preserves entries for other platforms of the same `version` (e.g. Windows .7z
+ * when publishing Linux AppImage/deb) while discarding stale entries from older versions.
+ */
+export function mergeChecksums(existingTexts, newEntries, version) {
+  const merged = new Map()
+  const prefix = version ? `AIDE-${version}-` : null
+  for (const text of existingTexts) {
+    for (const [name, hash] of parseChecksums(text)) {
+      if (prefix && !name.startsWith(prefix)) continue
+      merged.set(name, hash)
+    }
+  }
+  for (const { name, sha256 } of newEntries) {
+    merged.set(name, sha256.toLowerCase())
+  }
+  return [...merged.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, hash]) => `${hash}  ${name}\n`)
+    .join('')
+}
+
+/**
+ * Decide what `release.mjs` should do given the git tag state, whether the GitHub
+ * release is already complete for `targetPlatform`, and whether `HEAD` is on a branch.
+ * - `error`: conflicting tag state — refuse to proceed.
+ * - `resume`: HEAD matches `headTag` and this platform's release is incomplete — attach/repair without bumping version.
+ * - `noop`: detached checkout at an already-complete release tag — exit cleanly without bumping, committing, or pushing.
+ * - `new`: start a new release (bump patch version, build, commit, tag, publish).
+ */
+export function resolveReleaseAction({
+  tagState,
+  isCompleteForPlatform,
+  onBranch,
+  headTag,
+  targetPlatform
+}) {
+  if (tagState.status === 'conflict') {
+    return { action: 'error', message: tagState.message }
+  }
+  if (tagState.status === 'match') {
+    if (!isCompleteForPlatform) return { action: 'resume' }
+    if (!onBranch) {
+      return {
+        action: 'noop',
+        message: `Release ${headTag} is already complete for ${targetPlatform} (detached HEAD at ${headTag}) — nothing to do.`
+      }
+    }
+  }
+  return { action: 'new' }
+}
+
+/**
+ * True only when `release` is published, carries every expected package + SHA256SUMS
+ * in `uploaded` state, AND the remote `SHA256SUMS` manifest has no conflicting duplicate
+ * hashes, lists every expected package with a matching digest (when available), and has
+ * no stale/mismatched entry for any other uploaded asset whose digest GitHub reports.
+ */
+export function isPlatformReleaseComplete(release, expectedAssets, remoteChecksumsText) {
+  if (!isComplete(release, [...expectedAssets, 'SHA256SUMS'])) return false
+  if (typeof remoteChecksumsText !== 'string') return false
+  if (findConflictingChecksumNames(remoteChecksumsText).size > 0) return false
+  const manifest = parseChecksums(remoteChecksumsText)
+  const expectedOk = expectedAssets.every((name) => {
+    const manifestHash = manifest.get(name)
+    if (!manifestHash) return false
+    const asset = release.assets.find((a) => a.name === name && a.state === 'uploaded')
+    const remoteDigest = parseAssetSha256Digest(asset)
+    return remoteDigest === null || remoteDigest === manifestHash
+  })
+  if (!expectedOk) return false
+  for (const asset of release.assets) {
+    if (!asset || asset.state !== 'uploaded' || asset.name === 'SHA256SUMS') continue
+    const manifestHash = manifest.get(asset.name)
+    if (!manifestHash) continue
+    const remoteDigest = parseAssetSha256Digest(asset)
+    if (remoteDigest !== null && remoteDigest !== manifestHash) return false
+  }
+  return true
+}
+
+/**
+ * Return the set of `AIDE-<version>-*` asset names whose entry in `remoteChecksumsText`
+ * is unambiguous (no conflicting duplicates) AND agrees with GitHub's reported `asset.digest`
+ * for the uploaded asset (when present). Any missing, conflicting, or digest-mismatched
+ * asset is excluded so recovery replaces the stale entry before publishing `SHA256SUMS`.
+ */
+export function verifiedRemoteChecksumNames(release, version, remoteChecksumsText) {
+  const verified = new Set()
+  if (typeof remoteChecksumsText !== 'string') return verified
+  const prefix = `AIDE-${version}-`
+  const conflicts = findConflictingChecksumNames(remoteChecksumsText)
+  const manifest = parseChecksums(remoteChecksumsText)
+  const uploadedByName = new Map(
+    (release?.assets ?? [])
+      .filter((a) => a && a.state === 'uploaded' && typeof a.name === 'string')
+      .map((a) => [a.name, a])
+  )
+  for (const [name, manifestHash] of manifest) {
+    if (!name.startsWith(prefix)) continue
+    if (conflicts.has(name)) continue
+    const asset = uploadedByName.get(name)
+    if (asset) {
+      const remoteDigest = parseAssetSha256Digest(asset)
+      if (remoteDigest !== null && remoteDigest !== manifestHash) continue
+    }
+    verified.add(name)
+  }
+  return verified
+}
+
+/**
+ * Build the final merged `SHA256SUMS` text for `version`, verifying any existing remote
+ * entries against their uploaded GitHub asset digests and recovering missing/conflicting/stale
+ * entries for other platforms' uploaded assets before overlaying `newEntries`.
+ */
+export async function buildReleaseChecksums({
+  existingRelease,
+  version,
+  existingTexts,
+  remoteChecksumsText,
+  newEntries,
+  hashRemoteAsset
+}) {
+  const recoveredEntries = []
+  if (existingRelease) {
+    const verifiedRemote = verifiedRemoteChecksumNames(existingRelease, version, remoteChecksumsText)
+    const coveredNames = new Set([...newEntries.map((e) => e.name), ...verifiedRemote])
+    recoveredEntries.push(
+      ...(await recoverMissingRemoteChecksums(existingRelease, version, coveredNames, hashRemoteAsset))
+    )
+  }
+  return mergeChecksums(existingTexts, [...recoveredEntries, ...newEntries], version)
+}
+
+/**
+ * Recover SHA-256 entries for other platforms' already-uploaded assets of `version`
+ * that are not yet present in `coveredNames` (e.g. clean-checkout retry after a
+ * `SHA256SUMS` delete succeeded and its replacement upload failed).
+ * Uses GitHub's `asset.digest` when present, falling back to `hashRemoteAsset(asset)`.
+ */
+export async function recoverMissingRemoteChecksums(release, version, coveredNames, hashRemoteAsset) {
+  if (!release?.assets || !Array.isArray(release.assets)) return []
+  const prefix = `AIDE-${version}-`
+  const covered = new Set(coveredNames)
+  const recovered = []
+  for (const asset of release.assets) {
+    if (!asset || asset.state !== 'uploaded') continue
+    if (typeof asset.name !== 'string' || !asset.name.startsWith(prefix)) continue
+    if (covered.has(asset.name)) continue
+    const digest = parseAssetSha256Digest(asset)
+    const sha256 = digest ?? (await hashRemoteAsset(asset))
+    if (!sha256) {
+      throw new Error(`Unable to determine SHA-256 checksum for existing release asset ${asset.name}.`)
+    }
+    recovered.push({ name: asset.name, sha256 })
+    covered.add(asset.name)
+  }
+  return recovered
+}
+
+/** Compute the lowercase SHA-256 hex digest of a file without buffering the entire file in memory. */
+export function sha256File(filePath) {
+  return new Promise((resolveHash, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolveHash(hash.digest('hex')))
+    stream.on('error', reject)
+  })
+}
+
+function run(cmd, opts = {}) {
+  execSync(cmd, { stdio: 'inherit', cwd: ROOT, ...opts })
+}
+
+function runGit(args) {
+  execFileSync('git', args, { stdio: 'inherit', cwd: ROOT })
+}
+
+function runGitCapture(args) {
+  return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
+}
+
+function isOnBranch() {
+  const res = spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: ROOT, encoding: 'utf8' })
+  return res.status === 0
+}
+
+function resolveCommitSha(ref) {
+  const res = spawnSync('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], {
+    cwd: ROOT,
+    encoding: 'utf8'
+  })
+  return res.status === 0 ? res.stdout.trim() : null
+}
+
+function isAncestorCommit(ancestorSha, descendantSha) {
+  const res = spawnSync('git', ['merge-base', '--is-ancestor', ancestorSha, descendantSha], {
+    cwd: ROOT,
+    encoding: 'utf8'
+  })
+  return res.status === 0
+}
+
+function readVersion() {
+  return JSON.parse(readFileSync(PKG_PATH, 'utf8')).version
+}
+
+function fail(message) {
+  console.error(`\n❌ ${message}`)
   process.exit(1)
 }
-const prevVersion = prevResult.stdout.trim()
-console.log(`✓ Previous stable release: v${prevVersion}`)
 
-let version
-if (resume) {
-  version = headVersion
-  console.log(`\n↻ v${version} is built and tagged but not published — resuming the publish`)
-} else {
-  // Step 2: build (prebuild bumps patch version automatically)
-  console.log('\n🔨 Building...')
-  run('npm run build')
-  version = readVersion()
-  console.log(`\n✓ Built v${version}`)
-
-  // Step 3: package portable zip
-  console.log('\n📦 Packaging portable zip...')
-  run('npm run pack')
-  console.log(`✓ Portable zip ready`)
-
-  // Step 4: git commit + tag
-  console.log('\n🔖 Committing and tagging...')
-  run(`git add package.json package-lock.json`)
-  run(`git commit -m "chore: release v${version}"`)
-  run(`git tag v${version}`)
-  console.log(`✓ Tag v${version} created`)
+function fetchPrevVersion() {
+  console.log('🌐 Fetching previous stable release from GitHub...')
+  const prevResult = spawnSync(process.execPath, ['scripts/get-prev-release.mjs'], {
+    cwd: ROOT,
+    encoding: 'utf8'
+  })
+  if (prevResult.status !== 0) {
+    process.stderr.write(prevResult.stderr || '')
+    console.error('\n❌ Cannot generate release notes without the previous release version.')
+    console.error('   Fix the issue above and re-run, or create release notes manually.')
+    process.exit(1)
+  }
+  const prevVersion = prevResult.stdout.trim()
+  console.log(`✓ Previous stable release: v${prevVersion}`)
+  return prevVersion
 }
 
-const assetPath = resolve(ROOT, `release/AIDE-${version}-portable.7z`)
-if (!existsSync(assetPath)) {
-  fail(`Portable zip not found: release/AIDE-${version}-portable.7z\n   Run "npm run pack" (no version bump) and retry.`)
-}
-const notesPath = resolve(ROOT, `release/AIDE-${version}-release-notes.txt`)
-let notes = resume && existsSync(notesPath) ? readFileSync(notesPath, 'utf8').trim() : ''
-
-if (notes) {
-  console.log(`✓ Reusing release/AIDE-${version}-release-notes.txt`)
-} else {
-  // Step 5: collect commit log since previous stable release (exclude the release commit itself)
-  const commitLog = runCapture(
-    `git log v${prevVersion}..HEAD~1 --no-merges --format="--- %h %s%n%b"`
-  )
-  if (!commitLog) {
-    console.warn('⚠  No commits found since previous release. Release notes will be empty.')
+async function main() {
+  const argv = process.argv.slice(2)
+  let targetPlatform
+  try {
+    targetPlatform = resolveTargetPlatform(argv)
+  } catch (err) {
+    fail(err.message)
   }
 
-  // Step 6: generate release notes via Google Antigravity
-  console.log('\n🤖 Generating release notes via Google Antigravity...')
-  const today = new Date().toISOString().slice(0, 10)
-  const prompt = `You are generating release notes for AIDE (a desktop code editor).
+  console.log(`\n📦 AIDE Release Tool (${targetPlatform})\n`)
+
+  // Step 0: GitHub access (fail fast before any heavy work)
+  console.log('🔑 Checking GitHub access...')
+  let token
+  try {
+    token = resolveToken(argv)
+    await checkAccess(token)
+  } catch (err) {
+    fail(err.message)
+  }
+  console.log('✓ GitHub token accepted')
+
+  // Compare the tag's resolved commit against HEAD (handles both script-created
+  // release commits and manually tagged releases, while rejecting conflicting tags).
+  const headVersion = readVersion()
+  const headTag = `v${headVersion}`
+  const headConfig = getPlatformConfig(targetPlatform, headVersion)
+  const headSha = resolveCommitSha('HEAD')
+  const headSubject = runGitCapture(['log', '-1', '--format=%s'])
+  const tagCommitSha = resolveCommitSha(`refs/tags/${headTag}`)
+  const isTagAncestorOfHead = Boolean(
+    tagCommitSha && headSha && tagCommitSha !== headSha && isAncestorCommit(tagCommitSha, headSha)
+  )
+  const tagState = classifyHeadTag({
+    headSha,
+    headSubject,
+    tagName: headTag,
+    tagCommitSha,
+    isTagAncestorOfHead
+  })
+  const onBranch = isOnBranch()
+  let existingRelease = null
+  let remoteChecksumsText = null
+  let isCompleteForPlatform = false
+  if (tagState.status === 'match') {
+    try {
+      existingRelease = await findRelease(token, headTag)
+      if (existingRelease) {
+        remoteChecksumsText = await downloadReleaseAssetText(token, existingRelease, 'SHA256SUMS')
+      }
+      isCompleteForPlatform = isPlatformReleaseComplete(existingRelease, headConfig.assets, remoteChecksumsText)
+    } catch (err) {
+      fail(`Cannot read GitHub releases: ${err.message}`)
+    }
+  }
+
+  const releaseAction = resolveReleaseAction({
+    tagState,
+    isCompleteForPlatform,
+    onBranch,
+    headTag,
+    targetPlatform
+  })
+  if (releaseAction.action === 'error') {
+    fail(releaseAction.message)
+  }
+  if (releaseAction.action === 'noop') {
+    console.log(`\n✓ ${releaseAction.message}`)
+    if (existingRelease?.html_url) console.log(`🔗 ${existingRelease.html_url}`)
+    return
+  }
+  const resume = releaseAction.action === 'resume'
+
+  if (!resume) {
+    const dirty = runGitCapture(['status', '--porcelain'])
+    if (dirty) {
+      fail('Working tree has uncommitted changes. Commit or stash them before releasing.')
+    }
+  }
+
+  // Step 1: fetch previous stable release from GitHub when we'll need to generate release notes
+  const headNotesPath = resolve(ROOT, `release/AIDE-${headVersion}-release-notes.txt`)
+  const hasReusableNotes =
+    resume && (Boolean(existingRelease?.body?.trim()) || (existsSync(headNotesPath) && Boolean(readFileSync(headNotesPath, 'utf8').trim())))
+  const prevVersion = hasReusableNotes ? null : fetchPrevVersion()
+
+  let version
+  let platformConfig
+  if (resume) {
+    version = headVersion
+    platformConfig = headConfig
+    const missingLocal = platformConfig.assets.filter((name) => !existsSync(resolve(ROOT, 'release', name)))
+    if (missingLocal.length === 0) {
+      console.log(`\n↻ v${version} (${targetPlatform}) is built and tagged — resuming the publish`)
+    } else {
+      const dirty = runGitCapture(['status', '--porcelain'])
+      if (dirty) {
+        fail('Working tree has uncommitted changes. Commit or stash them before building artifacts for an existing release tag.')
+      }
+      console.log(`\n↻ v${version} is already tagged — building ${platformConfig.packLabel} without bumping version...`)
+      // Run electron-vite build directly so npm's prebuild script does not bump package.json.
+      run('npx --no-install electron-vite build')
+      console.log(`\n📦 Packaging ${platformConfig.packLabel}...`)
+      run(platformConfig.packCommand)
+      console.log(`✓ ${platformConfig.packLabel} ready`)
+    }
+  } else {
+    // Step 2: build (prebuild bumps patch version automatically)
+    console.log('\n🔨 Building...')
+    run('npm run build')
+    version = readVersion()
+    platformConfig = getPlatformConfig(targetPlatform, version)
+    console.log(`\n✓ Built v${version}`)
+
+    // Step 3: package artifacts for target platform
+    console.log(`\n📦 Packaging ${platformConfig.packLabel}...`)
+    run(platformConfig.packCommand)
+    console.log(`✓ ${platformConfig.packLabel} ready`)
+
+    // Step 4: git commit + tag
+    console.log('\n🔖 Committing and tagging...')
+    runGit(['add', 'package.json', 'package-lock.json'])
+    runGit(['commit', '-m', `chore: release v${version}`])
+    runGit(['tag', `v${version}`])
+    console.log(`✓ Tag v${version} created`)
+  }
+
+  const assetPaths = platformConfig.assets.map((name) => resolve(ROOT, 'release', name))
+  const missingAssets = assetPaths.filter((p) => !existsSync(p))
+  if (missingAssets.length > 0) {
+    const list = missingAssets.map((p) => `release/${basename(p)}`).join(', ')
+    fail(`Release artifact(s) not found: ${list}\n   Run "${platformConfig.packCommand}" (no version bump) and retry.`)
+  }
+
+  const notesPath = resolve(ROOT, `release/AIDE-${version}-release-notes.txt`)
+  let notes = ''
+  if (resume && existingRelease?.body?.trim()) {
+    notes = existingRelease.body.trim()
+    console.log(`✓ Reusing release notes from existing GitHub release v${version}`)
+  } else if (resume && existsSync(notesPath)) {
+    notes = readFileSync(notesPath, 'utf8').trim()
+    if (notes) console.log(`✓ Reusing release/AIDE-${version}-release-notes.txt`)
+  }
+
+  if (!notes) {
+    // Step 5: collect commit log since previous stable release (exclude script-generated release commit)
+    const logEnd = !resume || headSubject === `chore: release v${version}` ? 'HEAD~1' : 'HEAD'
+    const commitLog = runGitCapture([
+      'log',
+      `v${prevVersion}..${logEnd}`,
+      '--no-merges',
+      '--format=--- %h %s%n%b'
+    ])
+    if (!commitLog) {
+      console.warn('⚠  No commits found since previous release. Release notes will be empty.')
+    }
+
+    // Step 6: generate release notes via Google Antigravity
+    console.log('\n🤖 Generating release notes via Google Antigravity...')
+    const today = new Date().toISOString().slice(0, 10)
+    const prompt = `You are generating release notes for AIDE (a desktop code editor).
 
 Version: ${version}
 Date: ${today}
@@ -197,88 +614,152 @@ Rules:
 - Use the commit messages as source material; rephrase for clarity
 - Do NOT call any tools; use only the commit list provided above`
 
-  const agyExe = resolveAgyExecutable()
-  // Proxy is required for Antigravity to reach Google APIs in restricted networks.
-  // Set HTTPS_PROXY in your environment to override the default.
-  const proxyEnv = (process.env.HTTPS_PROXY || process.env.https_proxy) ? {} : {
-    HTTPS_PROXY: 'http://192.168.1.99:7897',
-    HTTP_PROXY:  'http://192.168.1.99:7897',
-    NO_PROXY:    'localhost,127.0.0.1,::1'
-  }
-  const agySettings = JSON.stringify({
-    agentMode: '',
-    toolPermission: 'request-review',
-    enableTerminalSandbox: false,
-    permissions: {
-      deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)']
+    const agyExe = resolveAgyExecutable()
+    // Proxy is required for Antigravity to reach Google APIs in restricted networks.
+    // Set HTTPS_PROXY in your environment to override the default.
+    const proxyEnv = (process.env.HTTPS_PROXY || process.env.https_proxy) ? {} : {
+      HTTPS_PROXY: 'http://192.168.1.99:7897',
+      HTTP_PROXY:  'http://192.168.1.99:7897',
+      NO_PROXY:    'localhost,127.0.0.1,::1'
     }
-  })
-  const agyInput = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n'
-  const agyResult = spawnSync(
-    agyExe,
-    [
-      '--input-format', 'stream-json',
-      '--output-format', 'stream-json',
-      '--disable-slash-commands',
-      '--settings', agySettings
-    ],
-    {
-      cwd: ROOT,
-      encoding: 'utf8',
-      input: agyInput,
-      maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, ...proxyEnv, PWD: ROOT }
+    const agySettings = JSON.stringify({
+      agentMode: '',
+      toolPermission: 'request-review',
+      enableTerminalSandbox: false,
+      permissions: {
+        deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)']
+      }
+    })
+    const agyInput = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n'
+    const agyResult = spawnSync(
+      agyExe,
+      [
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--disable-slash-commands',
+        '--settings', agySettings
+      ],
+      {
+        cwd: ROOT,
+        encoding: 'utf8',
+        input: agyInput,
+        maxBuffer: 10 * 1024 * 1024,
+        env: { ...process.env, ...proxyEnv, PWD: ROOT }
+      }
+    )
+    const parsedResult = parseAgyResult(agyResult.stdout || '')
+    const responseText = typeof parsedResult?.response === 'string' ? parsedResult.response.trim() : ''
+    const isOk = agyResult.status === 0 && parsedResult?.status === 'SUCCESS' && Boolean(responseText)
+    if (!isOk) {
+      const err =
+        (typeof parsedResult?.error === 'string' && parsedResult.error.trim()) ||
+        agyResult.stderr?.trim() ||
+        agyResult.error?.message ||
+        (parsedResult?.status && parsedResult.status !== 'SUCCESS' ? `status=${parsedResult.status}` : '') ||
+        'unknown error'
+      console.error(`\n❌ Google Antigravity failed: ${err}`)
+      console.error(`   ${formatAgyInstallHint()}`)
+      console.error('   You can create release notes manually using docs/release-format.md')
+      process.exit(1)
     }
-  )
-  const parsedResult = parseAgyResult(agyResult.stdout || '')
-  const responseText = typeof parsedResult?.response === 'string' ? parsedResult.response.trim() : ''
-  const isOk = agyResult.status === 0 && parsedResult?.status === 'SUCCESS' && Boolean(responseText)
-  if (!isOk) {
-    const err =
-      (typeof parsedResult?.error === 'string' && parsedResult.error.trim()) ||
-      agyResult.stderr?.trim() ||
-      agyResult.error?.message ||
-      (parsedResult?.status && parsedResult.status !== 'SUCCESS' ? `status=${parsedResult.status}` : '') ||
-      'unknown error'
-    console.error(`\n❌ Google Antigravity failed: ${err}`)
-    console.error('   Ensure agy.exe is at %LOCALAPPDATA%\\agy\\bin\\agy.exe (or on PATH)')
-    console.error('   You can create release notes manually using docs/release-format.md')
-    process.exit(1)
+
+    notes = responseText
+    writeFileSync(notesPath, notes, 'utf8')
+    console.log(`✓ Release notes written to release/AIDE-${version}-release-notes.txt`)
   }
 
-  notes = responseText
-  writeFileSync(notesPath, notes, 'utf8')
-  console.log(`✓ Release notes written to release/AIDE-${version}-release-notes.txt`)
-}
+  // Step 7: push commit + tag (skip when attaching artifacts to an already-published release)
+  if (!(resume && existingRelease && !existingRelease.draft)) {
+    console.log('\n🏷️  Pushing to origin...')
+    if (isOnBranch()) runGit(['push', 'origin', 'HEAD'])
+    runGit(['push', 'origin', `v${version}`])
+    console.log('✓ Pushed')
+  }
 
-// Step 7: push commit + tag, publish the GitHub release
-console.log('\n🏷️  Pushing to origin...')
-run('git push origin HEAD')
-run(`git push origin v${version}`)
-console.log('✓ Pushed')
+  // Step 8: generate/merge SHA256SUMS (the in-app updater requires this file — docs/self-update.md)
+  const checksumsPath = resolve(ROOT, 'release/SHA256SUMS')
+  const existingTexts = []
+  if (existsSync(checksumsPath)) {
+    existingTexts.push(readFileSync(checksumsPath, 'utf8'))
+  }
+  if (resume && existingRelease) {
+    if (remoteChecksumsText === null) {
+      try {
+        remoteChecksumsText = await downloadReleaseAssetText(token, existingRelease, 'SHA256SUMS')
+      } catch (err) {
+        fail(`Cannot download existing SHA256SUMS from release v${version}: ${err.message}`)
+      }
+    }
+    if (remoteChecksumsText) existingTexts.push(remoteChecksumsText)
+  }
 
-// The in-app updater only installs releases that have this file (docs/self-update.md).
-const assetHash = createHash('sha256').update(readFileSync(assetPath)).digest('hex')
-const checksumsPath = resolve(ROOT, 'release/SHA256SUMS')
-writeFileSync(checksumsPath, `${assetHash}  AIDE-${version}-portable.7z\n`, 'utf8')
+  const newEntries = []
+  const assetDigests = {}
+  for (const assetPath of assetPaths) {
+    const name = basename(assetPath)
+    const sha256 = await sha256File(assetPath)
+    newEntries.push({ name, sha256 })
+    assetDigests[name] = sha256
+  }
 
-console.log('\n🚀 Publishing GitHub release...')
-let releaseUrl
-try {
-  releaseUrl = await publishRelease(token, {
-    tag: `v${version}`,
-    name: `AIDE Stable ${version}`,
-    body: notes,
-    assetPaths: [assetPath, checksumsPath]
-  })
-} catch (err) {
-  fail(`GitHub publish failed: ${err.message}\n   Press Release again to resume — it will not rebuild.`)
-}
+  // Verify existing entries for other platforms' already-uploaded assets against GitHub's
+  // reported digests and recover any missing, conflicting, or stale entries before publishing.
+  let mergedChecksums
+  try {
+    mergedChecksums = await buildReleaseChecksums({
+      existingRelease: resume ? existingRelease : null,
+      version,
+      existingTexts,
+      remoteChecksumsText,
+      newEntries,
+      hashRemoteAsset: (asset) => downloadReleaseAssetSha256(token, asset)
+    })
+  } catch (err) {
+    fail(`Cannot recover checksums for existing assets on release v${version}: ${err.message}`)
+  }
 
-console.log(`
+  writeFileSync(checksumsPath, mergedChecksums, 'utf8')
+  assetDigests['SHA256SUMS'] = createHash('sha256').update(mergedChecksums, 'utf8').digest('hex')
+  console.log(`✓ Updated release/SHA256SUMS (${newEntries.map((e) => e.name).join(', ')})`)
+
+  console.log('\n🚀 Publishing GitHub release...')
+  let releaseUrl
+  try {
+    releaseUrl = await publishRelease(token, {
+      tag: `v${version}`,
+      name: `AIDE Stable ${version}`,
+      body: notes,
+      assetPaths: [...assetPaths, checksumsPath],
+      assetDigests
+    })
+  } catch (err) {
+    fail(`GitHub publish failed: ${err.message}\n   Re-run the release script to resume — it will not rebuild.`)
+  }
+
+  console.log(`
 ╔══════════════════════════════════════════╗
 ║         Released v${version.padEnd(23)}║
 ╚══════════════════════════════════════════╝
 
 🔗 ${releaseUrl}
 `)
+}
+
+function canonicalPath(p) {
+  try {
+    return realpathSync(p)
+  } catch {
+    return resolve(p)
+  }
+}
+
+export function isDirectCliEntry(argv1 = process.argv[1], moduleUrl = import.meta.url, platform = process.platform) {
+  if (!argv1) return false
+  const entry = canonicalPath(argv1)
+  const self = canonicalPath(fileURLToPath(moduleUrl))
+  return platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self
+}
+
+if (isDirectCliEntry()) {
+  main().catch((err) => fail(err instanceof Error ? err.message : String(err)))
+}

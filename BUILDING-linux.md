@@ -1,16 +1,21 @@
 # Building & running AIDE on Linux
 
-The Linux port (Stages 1–3 plus Phase 1 of [`docs/linux-port-spec.md`](docs/linux-port-spec.md))
-supports both **running from source** via `npm run dev` and building a **packaged AppImage / deb**
-via `npm run pack:linux`.
+Full Linux (x64) support (Stages 1–3 plus Phases 1 and 2 of
+[`docs/linux-port-spec.md`](docs/linux-port-spec.md)) is complete for both
+**running from source** via `npm run dev` and building **packaged AppImage / deb**
+artifacts via `npm run pack:linux` or `scripts/release.mjs`.
 
 Target: x64, glibc-based distros (Ubuntu 22.04+ / Debian 12+ / Linux Mint 21–22 / Fedora / Gentoo).
 Wayland and X11 both work.
 
-> **Current status (Phase 2 in progress):** Core Linux support, cross-PC **Remote Peers**
-> pairing/messaging, `curl`-independent CLI hooks, XDG "Open With..." associated apps,
-> and AppImage self-update are implemented. The remaining Phase 2 item (Linux release
-> script automation and final polish) is tracked in [`docs/linux-port-spec.md`](docs/linux-port-spec.md).
+> **Status: Full Linux support complete.** Includes the `inotify`-safe filtered FS watcher,
+> POSIX process-group toolbar termination, PNG window icons and OS-neutral UI, `PATH` +
+> `~/.local/bin` executable discovery and non-POSIX shell quoting, case-sensitive and XDG
+> paths, cross-PC **Remote Peers** pairing/messaging, `curl`-free CLI hooks (Node /
+> `ELECTRON_RUN_AS_NODE` fallback), XDG "Open With..." associated apps, **AppImage
+> self-update** (`.deb` stays notify-only), Linux release packaging and `SHA256SUMS`
+> merging in `scripts/release.mjs`, and best-effort Linux crash corroboration
+> (`coredumpctl` / `journalctl`) in `npm run diagnose`.
 
 ## System prerequisites
 
@@ -107,18 +112,43 @@ npm run pack:linux     # electron-builder --linux --publish=never
 Artifacts land in `release/` as `AIDE-<version>-x86_64.AppImage` and
 `AIDE-<version>-amd64.deb` (`electron-builder` expands `${arch}` in
 `electron-builder.yml` → `linux` to `x86_64` for AppImage and `amd64` for deb).
-The native modules are unpacked from the asar (`asarUnpack`) so their `.node`
-binaries load at runtime.
+Native modules (`node-pty`, `better-sqlite3`), `resources/mcp/**`, `resources/hooks/**`,
+and `resources/updater/**` are unpacked from the asar (`asarUnpack`) so they execute cleanly
+at runtime.
+
+### Releasing Linux artifacts (`scripts/release.mjs`)
+
+`scripts/release.mjs` supports both Windows and Linux releases via `--platform win|linux|auto`
+(defaulting to the current OS):
+
+```bash
+# On Linux — builds, packages AppImage + deb, generates/merges SHA256SUMS, and publishes:
+GITHUB_TOKEN=... node scripts/release.mjs --platform linux
+
+# On 4 GB RAM machines/VMs:
+NODE_OPTIONS="--max-old-space-size=3072" GITHUB_TOKEN=... node scripts/release.mjs
+```
+
+- When run on a new commit, it bumps the patch version, runs `npm run build` + `npm run pack:linux`,
+  commits and tags `v<version>`, generates release notes, writes `release/SHA256SUMS`, and
+  publishes `AIDE-<version>-x86_64.AppImage`, `AIDE-<version>-amd64.deb`, and `SHA256SUMS`.
+- When run on an existing release tag already published from Windows (e.g. `v<version>` has
+  `AIDE-<version>-portable.7z` and `SHA256SUMS`), it builds the Linux packages **without** bumping
+  `package.json`, reuses the existing GitHub release notes, merges the Linux hashes into the
+  existing `SHA256SUMS` (preserving Windows entries), and uploads the Linux artifacts and
+  updated `SHA256SUMS`.
 
 ### Running the AppImage on Debian / Mint / Ubuntu 24.04
 
 AppImages need FUSE 2, which Mint 22, Ubuntu 24.04, and minimal Debian 12 cloud images
 do not install by default (you'll see `dlopen(): error loading libfuse.so.2` or
-`fuse: failed to exec fusermount: No such file or directory`). Either install it:
+`fuse: failed to exec fusermount: No such file or directory`). On minimal Debian 12,
+**both** `fuse` (for `fusermount`) and `libfuse2` (for `libfuse.so.2`) are required.
+Either install FUSE 2:
 ```bash
 sudo apt install libfuse2t64       # Mint 22 / Ubuntu 24.04
 sudo apt install libfuse2          # Mint 21 / Ubuntu 22.04 (do not install `fuse` on Ubuntu 22.04)
-sudo apt install fuse libfuse2     # Debian 12 (minimal)
+sudo apt install fuse libfuse2     # Debian 12 (minimal — provides both fusermount and libfuse.so.2)
 ```
 or run without FUSE by self-extracting:
 ```bash
@@ -209,14 +239,17 @@ command -v claude
   [`docs/self-update.md`](docs/self-update.md)). Packaged `.deb` installs and dev runs
   remain **notify-only** — they check GitHub Releases for newer versions and link to
   the release page.
+- **Crash diagnostics (`npm run diagnose`):** reads `$XDG_CONFIG_HOME/aide/diagnostics`
+  (default `~/.config/aide/diagnostics`) and adds best-effort Linux OS crash corroboration
+  from `coredumpctl` and `journalctl -k` (each source degrades cleanly if unavailable or
+  restricted, returning zero OS events if neither is usable).
 - **Unreal/Unity integration:** Windows-only — their preset groups are hidden and
   project auto-detection is skipped off Windows (registry-based engine discovery has
   no Linux equivalent).
 
 ## Linux VM smoke-test checklist
 
-Run through this checklist on a Linux VM (x64) to verify Phase 1 before starting
-Phase 2:
+Run through this checklist on a Linux VM (x64, e.g. Debian 12) to verify a release build:
 
 1. **Dependencies, native rebuild & unit tests**
    - [ ] Install system prerequisites and Node/npm (`curl` is optional).
@@ -227,8 +260,8 @@ Phase 2:
    - [ ] `npm run dev` opens the Project Picker and editor window cleanly with the PNG window/taskbar icon.
    - [ ] Context menu and binary viewer show OS-neutral labels ("Open in File Manager", "Show in Folder").
 3. **Packaging & artifact launch (`npm run pack:linux`)**
-   - [ ] `npm run build && npm run pack:linux` produces `release/AIDE-<version>-x86_64.AppImage` and `release/AIDE-<version>-amd64.deb`.
-   - [ ] Launch `./release/AIDE-<version>-x86_64.AppImage` (with `libfuse2`/`libfuse2t64` or `--appimage-extract-and-run`): app boots and opens a project with working terminal + SQLite.
+   - [ ] `NODE_OPTIONS="--max-old-space-size=3072" npm run build && npm run pack:linux` produces `release/AIDE-<version>-x86_64.AppImage` and `release/AIDE-<version>-amd64.deb` (on 4 GB RAM machines, `NODE_OPTIONS` prevents V8 OOM while bundling Monaco).
+   - [ ] Launch `./release/AIDE-<version>-x86_64.AppImage` (with `fuse` + `libfuse2` on Debian 12, `libfuse2t64` on Ubuntu 24.04 / Mint 22, or `--appimage-extract-and-run`): app boots and opens a project with working terminal + SQLite.
    - [ ] Install and launch the `.deb` (`sudo apt install ./release/AIDE-<version>-amd64.deb`): app boots and opens a project with working terminal + SQLite.
 4. **Terminal & CLI tools**
    - [ ] Integrated terminal spawns your login shell and resizes cleanly.
@@ -252,3 +285,7 @@ Phase 2:
    - [ ] From an agent tab on the source machine, call `agent_list` (`scope: "all"`) and verify the destination tab appears as `@<peerName>:<projectKey>:<tabId>`.
    - [ ] Call `agent_send` targeting `@<peerName>:<projectKey>:<tabId>` and confirm delivery to the interactive agent tab on the destination machine.
    - [ ] (Optional) Click **Revoke** on the destination machine's Authorized Clients list and verify subsequent peer requests are rejected.
+9. **Desktop integration, self-update & diagnostics**
+   - [ ] Right-click a file in the File Tree → **Open With...** lists installed XDG `.desktop` applications and opens the file cleanly.
+   - [ ] In the packaged AppImage, confirm the update dialog supports in-place self-update (when a newer release with `AIDE-<version>-x86_64.AppImage` + `SHA256SUMS` exists); in the `.deb` install, confirm the dialog stays notify-only with a releases link.
+   - [ ] Run `npm run diagnose` and verify it reads `~/.config/aide/diagnostics` and reports Linux system crash logs cleanly (returning 0 without errors even if `coredumpctl` is not installed).

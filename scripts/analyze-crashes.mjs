@@ -374,6 +374,230 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001,1026; StartT
   return []
 }
 
+const LINUX_SIGNAL_NAMES = {
+  4: 'SIGILL',
+  5: 'SIGTRAP',
+  6: 'SIGABRT',
+  7: 'SIGBUS',
+  8: 'SIGFPE',
+  9: 'SIGKILL',
+  11: 'SIGSEGV',
+  15: 'SIGTERM'
+}
+
+const AIDE_BASENAME_RE = /^(?:aide|electron)(?:\.bin|\.appimage)?$/i
+const AIDE_APPIMAGE_RE = /^AIDE-.*\.AppImage$/i
+const LINUX_CRASH_MSG_RE =
+  /segfault|oom[- ]?kill|out of memory|killed process|traps?:|general protection|sigsegv|sigabrt|sigbus|sigill|sigfpe|core dumped|dumped core|abort/i
+
+/** True when an executable path or process comm name refers to AIDE or Electron (matches basename, not parent dirs). */
+export function isAideProcessName(value) {
+  if (!value) return false
+  const trimmed = String(value).trim()
+  if (!trimmed) return false
+  const firstToken = trimmed.split(/\s+/)[0]
+  const base = firstToken.split(/[\\/]/).pop() ?? ''
+  return AIDE_BASENAME_RE.test(base) || AIDE_APPIMAGE_RE.test(base)
+}
+
+function extractJournalProcessNames(item, msg) {
+  const names = []
+  for (const field of [item._COMM, item.SYSLOG_IDENTIFIER]) {
+    if (typeof field === 'string' && field.trim() && field.trim().toLowerCase() !== 'kernel') {
+      names.push(field.trim())
+    }
+  }
+  const patterns = [
+    /^traps:\s+([^\s\[:]+)\[\d+\]/i,
+    /^([^\s\[:]+)\[\d+\]:/,
+    /\b(?:Killed process|Process)\s+\d+\s+\(([^)]+)\)/i,
+    /\btask=([^,\s]+)/i
+  ]
+  for (const re of patterns) {
+    const match = re.exec(msg)
+    if (match?.[1]) names.push(match[1])
+  }
+  return names
+}
+
+/** Format an ISO timestamp for systemd `--since` (`YYYY-MM-DD HH:MM:SS UTC`), or null if invalid. */
+export function formatSystemdSince(sinceIso) {
+  if (!sinceIso) return null
+  const d = new Date(sinceIso)
+  if (Number.isNaN(d.getTime())) return null
+  const pad = (n) => String(n).padStart(2, '0')
+  return (
+    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ` +
+    `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} UTC`
+  )
+}
+
+export function formatLinuxSignal(sig) {
+  if (sig === null || sig === undefined || sig === '') return null
+  const num = Number(sig)
+  if (Number.isInteger(num) && num > 0) {
+    return LINUX_SIGNAL_NAMES[num] ?? `SIG${num}`
+  }
+  const str = String(sig).trim()
+  return str || null
+}
+
+function toIsoFromEpoch(raw) {
+  if (raw === null || raw === undefined || raw === '') return null
+  if (typeof raw === 'string' && /[-T:]/.test(raw)) {
+    const parsed = new Date(raw)
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString()
+  }
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return null
+  // systemd uses microseconds (~1.7e15), JS uses milliseconds (~1.7e12), Unix uses seconds (~1.7e9).
+  const ms = n > 1e14 ? Math.floor(n / 1000) : n > 1e11 ? Math.floor(n) : Math.floor(n * 1000)
+  const d = new Date(ms)
+  return Number.isNaN(d.getTime()) ? null : d.toISOString()
+}
+
+function decodeJournalMessage(raw) {
+  if (typeof raw === 'string') return raw
+  if (Array.isArray(raw)) {
+    try {
+      return Buffer.from(raw).toString('utf8')
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+/** Parse `coredumpctl list --json=short` output into normalized AIDE/Electron crash entries. */
+export function parseCoredumpctlJson(stdout) {
+  if (!stdout || !stdout.trim()) return []
+  let items = []
+  const trimmed = stdout.trim()
+  try {
+    const parsed = JSON.parse(trimmed)
+    items = Array.isArray(parsed) ? parsed : [parsed]
+  } catch {
+    for (const line of trimmed.split(/\r?\n/)) {
+      const s = line.trim()
+      if (!s) continue
+      try {
+        items.push(JSON.parse(s))
+      } catch {
+        // Ignore non-JSON lines
+      }
+    }
+  }
+
+  const results = []
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    const matchesAide =
+      isAideProcessName(item.exe) || isAideProcessName(item.comm) || isAideProcessName(item.cmdline)
+    if (!matchesAide) continue
+    const exe = String(item.exe ?? item.comm ?? item.cmdline ?? '').trim()
+    const ts = toIsoFromEpoch(item.time) ?? new Date(0).toISOString()
+    const pid = Number.isInteger(Number(item.pid)) && Number(item.pid) > 0 ? Number(item.pid) : null
+    const signal = formatLinuxSignal(item.sig ?? item.signal)
+    const core = item.corefile ? `, core=${item.corefile}` : ''
+    const pidPart = pid ? `pid=${pid}` : 'pid=?'
+    results.push({
+      ts,
+      source: 'coredumpctl',
+      pid,
+      signal,
+      msg: `${exe} (${pidPart}${core})`
+    })
+  }
+  return results
+}
+
+/** Parse `journalctl -k --output=json` NDJSON output into normalized AIDE/Electron crash entries. */
+export function parseJournalctlJson(stdout) {
+  if (!stdout || !stdout.trim()) return []
+  const results = []
+  for (const line of stdout.split(/\r?\n/)) {
+    const s = line.trim()
+    if (!s) continue
+    let item
+    try {
+      item = JSON.parse(s)
+    } catch {
+      continue
+    }
+    if (!item || typeof item !== 'object') continue
+    const msg = decodeJournalMessage(item.MESSAGE).replace(/\s+/g, ' ').trim()
+    if (!msg) continue
+    if (!LINUX_CRASH_MSG_RE.test(msg)) continue
+    const procNames = extractJournalProcessNames(item, msg)
+    if (!procNames.some((name) => isAideProcessName(name))) continue
+    const ts = toIsoFromEpoch(item.__REALTIME_TIMESTAMP) ?? new Date(0).toISOString()
+    const pid = Number.isInteger(Number(item._PID)) && Number(item._PID) > 0 ? Number(item._PID) : null
+    const sigMatch = /\b(SIG(?:SEGV|ABRT|BUS|ILL|FPE|TRAP|KILL|TERM))\b/i.exec(msg)
+    const signal = sigMatch ? sigMatch[1].toUpperCase() : /segfault/i.test(msg) ? 'SIGSEGV' : /oom[- ]?kill|out of memory|killed process/i.test(msg) ? 'OOM' : null
+    results.push({
+      ts,
+      source: 'journalctl',
+      pid,
+      signal,
+      msg
+    })
+  }
+  return results
+}
+
+function defaultRunCommand(file, args) {
+  return execFileSync(file, args, {
+    encoding: 'utf8',
+    timeout: 10000,
+    stdio: ['ignore', 'pipe', 'ignore']
+  })
+}
+
+/**
+ * Best-effort Linux crash corroboration via `coredumpctl` and `journalctl -k`.
+ * Never throws; returns `[]` cleanly when unavailable, unprivileged, or empty.
+ */
+export function readLinuxCrashes(sinceIso, opts = {}) {
+  const { platform = process.platform, run = defaultRunCommand } = opts
+  if (platform !== 'linux') return []
+
+  const sinceArg = formatSystemdSince(sinceIso)
+  const combined = []
+
+  try {
+    const args = ['list', '--json=short', '--no-pager']
+    if (sinceArg) args.push('--since', sinceArg)
+    combined.push(...parseCoredumpctlJson(run('coredumpctl', args)))
+  } catch {
+    // coredumpctl is optional (often absent on minimal distros or returns exit 1 when empty).
+  }
+
+  try {
+    const args = ['-k', '--no-pager', '--output=json', '-n', '500']
+    if (sinceArg) args.push('--since', sinceArg)
+    combined.push(...parseJournalctlJson(run('journalctl', args)))
+  } catch {
+    // journalctl may be absent (non-systemd) or restricted by journal permissions.
+  }
+
+  const seen = new Set()
+  const unique = []
+  for (const entry of combined) {
+    const key = `${entry.source}|${entry.ts}|${entry.msg}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(entry)
+  }
+  unique.sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+  return unique.slice(0, 25)
+}
+
+function readOsCrashes(sinceIso, platform = process.platform) {
+  if (platform === 'win32') return readWindowsCrashes(sinceIso)
+  if (platform === 'linux') return readLinuxCrashes(sinceIso, { platform })
+  return []
+}
+
 // ── report ──────────────────────────────────────────────────────────────────
 
 function main() {
@@ -393,7 +617,7 @@ function main() {
   const sigs = signatures(sessions)
   const dumps = readCrashpadDumps()
   const earliest = sessions.length ? sessions[0].startedAt : new Date().toISOString()
-  const osCrashes = skipOs ? [] : readWindowsCrashes(earliest)
+  const osCrashes = skipOs ? [] : readOsCrashes(earliest)
 
   if (asJson) {
     console.log(
@@ -405,7 +629,9 @@ function main() {
           sessions: sessions.map((s) => ({ ...s, events: undefined, tail: tailOf(s).map(describeEvent) })),
           signatures: sigs,
           crashpadDumps: dumps,
-          windowsEvents: osCrashes
+          windowsEvents: process.platform === 'win32' ? osCrashes : [],
+          linuxEvents: process.platform === 'linux' ? osCrashes : [],
+          osEvents: osCrashes
         },
         null,
         2
@@ -483,9 +709,18 @@ function main() {
   for (const dump of dumps.slice(0, 5)) {
     console.log(c(DIM, `    ${formatLocal(dump.mtime)}  ${formatBytes(dump.size)}  ${dump.name}`))
   }
-  console.log(`  Windows Application-log faults: ${osCrashes.length ? c(YELLOW, osCrashes.length) : c(DIM, '0')}`)
+  const osLabel =
+    process.platform === 'win32'
+      ? 'Windows Application-log faults'
+      : process.platform === 'linux'
+        ? 'Linux system crash logs (coredumpctl/journalctl)'
+        : 'OS crash logs'
+  console.log(`  ${osLabel}: ${osCrashes.length ? c(YELLOW, osCrashes.length) : c(DIM, '0')}`)
   for (const entry of osCrashes.slice(0, 5)) {
-    console.log(c(DIM, `    ${formatLocal(entry.ts)}  id=${entry.Id}  ${String(entry.msg).slice(0, 110)}`))
+    const tag = entry.source
+      ? `${entry.source}${entry.signal ? `/${entry.signal}` : ''}`
+      : `id=${entry.Id}`
+    console.log(c(DIM, `    ${formatLocal(entry.ts)}  ${tag}  ${String(entry.msg).slice(0, 110)}`))
   }
 
   if (crashes.length && dumps.length === 0 && osCrashes.length === 0) {

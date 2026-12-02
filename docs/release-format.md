@@ -72,29 +72,34 @@ determined by numeric comparison of the Git tag.
 
 ## Upload assets
 
-Each release should include a portable archive built by the release script:
+Each release includes platform artifacts built by `scripts/release.mjs` (`--platform win|linux|auto`):
 
 ```
-AIDE-<version>-portable.7z
+AIDE-<version>-portable.7z          # Windows portable archive
+AIDE-<version>-x86_64.AppImage      # Linux AppImage (supports in-place self-update)
+AIDE-<version>-amd64.deb            # Linux Debian/Ubuntu package (notify-only updates)
 ```
 
-and a checksum file, in `sha256sum` format, with this exact name:
+and a combined checksum file, in `sha256sum` format, with this exact name:
 
 ```
 SHA256SUMS
 ```
 
-The update dialog installs a release in place only when it has both
-([`self-update.md`](self-update.md)). Otherwise its "Download Update" button opens the
-GitHub releases page: `https://github.com/Allexin/AIDE/releases`
+When Windows and Linux builds are published sequentially for the same tag, `scripts/release.mjs`
+merges entries into `SHA256SUMS` so checksums for all platforms are preserved. The update dialog
+installs a release in place only when it has both the current platform's self-update artifact
+(`AIDE-<version>-portable.7z` on Windows, `AIDE-<version>-x86_64.AppImage` on Linux AppImage)
+and `SHA256SUMS` ([`self-update.md`](self-update.md)). Otherwise its "Download Update" button
+opens the GitHub releases page: `https://github.com/Allexin/AIDE/releases`
 
 ## Release checklist
 
 1. Bump `version` in `package.json`
 2. Run `npm run build`
-3. Create the release archive (`AIDE-<version>-portable.7z`)
+3. Package the release artifacts (`npm run pack` on Windows → `AIDE-<version>-portable.7z`; `npm run pack:linux` on Linux → `AIDE-<version>-x86_64.AppImage` and `AIDE-<version>-amd64.deb`)
 4. On GitHub: create a new release with tag `v<version>`
 5. Set the release title to `v<version>`
 6. Paste the description following the format above
-7. Upload the archive and `SHA256SUMS` as release assets
+7. Upload the artifacts and combined `SHA256SUMS` as release assets
 8. Publish the release

@@ -94,7 +94,9 @@ node scripts/analyze-crashes.mjs --dir <path>   # a trail copied from elsewhere
 
 The report has four parts: a session tally, the events preceding each hard
 death, fatal signatures grouped by shape with stack frames, and corroboration
-from Crashpad and the Windows Application log.
+from Crashpad and the OS crash logs (Windows Application Event Log on Windows;
+best-effort `coredumpctl` and `journalctl -k` on Linux, returning cleanly with
+zero events when unavailable).
 
 ## Event reference
 
