@@ -70,7 +70,7 @@ const FEATURE_NOTE: Record<FeatureName, string> = {
   pipelines: 'The Pipeline tab and the pipeline_* tools of agents.',
   plans: 'The plan views, the plan sensor in the status bar and the plan_* tools. Plans run through pipelines: with pipelines off, the plan autopilot cannot run.',
   tracker: 'The Tasks tab, the current task on terminal tabs and the task_* tools.',
-  agents: 'Inter-agent messaging (agent_list, agent_send) within a project and across open AIDE windows.'
+  agents: 'Inter-agent messaging across AIDE windows and headless subagents (agent_spawn) in this project.'
 }
 
 const fieldsetStyle: React.CSSProperties = {

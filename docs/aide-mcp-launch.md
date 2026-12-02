@@ -50,6 +50,34 @@ the server in its own config.
 A tab started before AIDE's server came up has no server; AIDE starts the
 server before it opens any project.
 
+## Headless subagents
+
+With **Agent messaging** enabled, an AIDE CLI tab can delegate a task to an
+installed headless CLI without opening another tab or running a pipeline.
+`agent_spawn` with no arguments lists eligible CLI ids; with `cli` and `task`
+it starts a subagent. Give it a self-contained task, file references,
+and the expected answer. AIDE does not forward the parent conversation or
+install its MCP server in the child.
+
+The default `permissions: "read-only"` is for inspection and review. Use
+`permissions: "write"` for implementation, builds, or other work that needs
+to change files or run commands beyond the read-only profile. This uses the
+same permissions as [headless pipeline runs](headless-cli-matrix.md): some CLIs
+disable their sandbox in write mode. The working directory is the project root,
+not a filesystem boundary; write agents share the project's working tree with
+the parent and each other.
+
+| Tool | What it does |
+|---|---|
+| `agent_status` | Gets state and final result by id, or lists the calling tab's subagents without results. |
+| `agent_wait` | Waits for any of the given ids to finish and returns the ready results. A timeout, cancelled MCP call, or user input does not stop the work. |
+| `agent_message` | Sends input to an active turn only if the adapter implements `HeadlessRun.sendMessage`. Current headless adapters report `canMessage: false`; AIDE never interrupts or restarts a turn to deliver a message. |
+| `agent_stop` | Requests cancellation. Wait for the terminal state before resuming. |
+| `agent_resume` | Starts a follow-up turn in the same CLI session with the original permissions once the subagent is inactive and reports `canResume: true`. |
+
+Subagent ids and results belong to the calling tab; closing it cancels running
+subagents. Results are not sent unsolicited or restored after an AIDE restart.
+
 ## Docs for agents
 
 Agent-facing docs stay inside AIDE (`resources/docs/`) and reach agents only

@@ -63,7 +63,7 @@ describe('feature switches in the MCP server', () => {
     // Compact leading index must fit within Codex CLI's ~250-char deferred namespace preview
     // while keeping every enabled domain visible before truncation.
     const preview = instructions.slice(0, 240)
-    for (const token of ['task_snapshot', 'task_*', 'plan_*', 'pipeline_*', 'view_show', 'agent_list']) {
+    for (const token of ['task_snapshot', 'task_*', 'plan_*', 'pipeline_*', 'view_show', 'agent_list', 'agent_spawn']) {
       expect(preview).toContain(token)
     }
   })
@@ -136,6 +136,7 @@ describe('feature switches in the MCP server', () => {
     expect(instructions).not.toContain('agent_list')
     expect(instructions).not.toContain('Agent messaging')
     expect(await call(mcp, 'agent_list')).toEqual({ text: 'Agent messaging is turned off in Settings.', isError: true })
+    expect(await call(mcp, 'agent_spawn')).toEqual({ text: 'Agent messaging is turned off in Settings.', isError: true })
   })
 
   it('two projects on one server resolve independently', async () => {

@@ -29,7 +29,9 @@ import { smokeTestMachine } from './smoke'
 import { TaskService } from '../tasks/taskService'
 import { isTrackerPath } from '../tasks/taskStore'
 import { ptyRegistry } from '../pty/registry'
+import { tabActivity } from '../pty/tabActivity'
 import { AgentMessagingService } from '../agents/agentMessaging'
+import { SubagentService } from '../agents/subagents'
 import { PeerStore, REMOTE_PEERS_FILENAME } from '../remote/peerStore'
 import { addFsChangeObserver } from '../filetree/watcher'
 import { projectFeatures } from '../config/features'
@@ -114,6 +116,18 @@ export const agentMessaging = new AgentMessagingService({
   localPort: () => pipelineServer.getPort(),
   peerStore
 })
+
+const subagents = new SubagentService(
+  (projectPath) => getProjectUserPath(projectPath, 'subagents'),
+  (cli, options) => {
+    const tool = getToolById(cli)
+    if (!tool?.headless) return failedRun('not_installed', `CLI "${cli}" does not support headless runs`)
+    return startHeadless(tool, { ...options, env: { AIDE_TAB_ID: undefined } })
+  },
+  (error, id) => logEvent('subagent-error', { id, message: error instanceof Error ? error.message : String(error) }, 'warn')
+)
+
+const forgetSubagents = (tabId: string): void => subagents.forgetTab(tabId)
 
 /** Whether a tab id names a terminal tab open in this AIDE. */
 function liveTab(tabId: string): boolean {
@@ -208,10 +222,22 @@ export async function startPipelineServer(): Promise<void> {
           agents: {
             list: (projectPath, tabId, scope) => agentMessaging.listAgentsWithPeers(projectPath, tabId, scope),
             send: (projectPath, tabId, to, message) => agentMessaging.sendMessage(projectPath, tabId, to, message)
+          },
+          subagents: {
+            service: subagents,
+            liveTab: (projectPath, tabId) => [...ptyRegistry.values()].some((mgr) =>
+              mgr.getProjectPath() === projectPath && mgr.getTabs().some((tab) => tab.tabId === tabId)
+            ),
+            installedClis: async () => {
+              const candidates = getRegisteredTools().filter((tool) => tool.headless)
+              const installed = await Promise.allSettled(candidates.map(async (tool) => await tool.isInstalled() ? [tool.id] : []))
+              return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
+            }
           }
         }))
       }
     })
+    tabActivity.on('forget', forgetSubagents)
     logEvent('pipeline-server-started', { port: pipelineServer.getPort() })
     // CLI tabs get AIDE's MCP server at launch, with the paths of this AIDE.
     const launch = shimLaunch(process.execPath, shimPath(), runtimeDir())
@@ -236,6 +262,7 @@ export async function startPipelineServer(): Promise<void> {
  * are recovered as paused when the project opens next time.
  */
 export async function stopPipelineServer(): Promise<void> {
+  tabActivity.off('forget', forgetSubagents)
   planService.prepareShutdown()
   pipelineManager.prepareShutdown()
   killAllProcessTreesSync()

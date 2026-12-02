@@ -88,6 +88,9 @@ export interface HeadlessResult {
 export interface HeadlessRun {
   readonly result: Promise<HeadlessResult>
   cancel(): Promise<void>
+  /** Deliver input to the active turn via the CLI's native protocol, without restarting it.
+   *  Resolve only on acceptance; reject if the turn is no longer accepting input. */
+  sendMessage?(message: string): Promise<void>
 }
 
 export interface HeadlessCapability {
