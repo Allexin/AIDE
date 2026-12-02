@@ -118,6 +118,12 @@ at runtime.
 
 ### Releasing Linux artifacts (`scripts/release.mjs`)
 
+For the combined Windows + Linux release from Windows, use
+`node scripts/release-all.mjs --token-file <path>`. It sends a Git bundle of the
+release tag to the Debian VM and builds from a fresh detached checkout. If Windows
+is already published but Linux is missing or incomplete, running it again
+finishes Linux for the same tag without bumping the version.
+
 `scripts/release.mjs` supports both Windows and Linux releases via `--platform win|linux|auto`
 (defaulting to the current OS):
 

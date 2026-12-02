@@ -2,7 +2,7 @@
 /**
  * AIDE Release Tool
  *
- * Usage: node scripts/release.mjs [--platform win|linux|auto] [--token-file <path>]
+ * Usage: node scripts/release.mjs [--platform win|linux|auto] [--full-release] [--token-file <path>]
  *
  * - Checks GitHub access (fail-fast internet check)
  * - Runs npm run build (bumps patch version + builds via electron-vite)
@@ -21,6 +21,8 @@
  * artifacts (or builds the tagged version without bumping `package.json`), merges
  * SHA256SUMS with any existing release checksums (so Windows and Linux artifacts
  * can be published sequentially into the same GitHub release), and uploads.
+ * The Windows launcher passes --full-release so a pending Linux upload takes
+ * priority over starting a new version.
  */
 
 import { createReadStream, existsSync, readFileSync, realpathSync, writeFileSync } from 'fs'
@@ -218,18 +220,32 @@ export function mergeChecksums(existingTexts, newEntries, version) {
  * release is already complete for `targetPlatform`, and whether `HEAD` is on a branch.
  * - `error`: conflicting tag state — refuse to proceed.
  * - `resume`: HEAD matches `headTag` and this platform's release is incomplete — attach/repair without bumping version.
- * - `noop`: detached checkout at an already-complete release tag — exit cleanly without bumping, committing, or pushing.
+ * - `noop`: this platform is complete, and either the checkout is detached at the tag
+ *   or the full-release launcher still has Linux artifacts to publish.
  * - `new`: start a new release (bump patch version, build, commit, tag, publish).
  */
 export function resolveReleaseAction({
   tagState,
   isCompleteForPlatform,
+  isLinuxComplete,
   onBranch,
   headTag,
   targetPlatform
 }) {
   if (tagState.status === 'conflict') {
     return { action: 'error', message: tagState.message }
+  }
+  if (isLinuxComplete !== undefined && tagState.status === 'ancestor' && !isCompleteForPlatform) {
+    return {
+      action: 'error',
+      message: `Windows release ${headTag} is incomplete and HEAD has moved past it. Finish Windows from a checkout of ${headTag} before running a full release.`
+    }
+  }
+  if (isLinuxComplete === false && isCompleteForPlatform) {
+    return {
+      action: 'noop',
+      message: `Windows release ${headTag} is already published; continuing with Linux only.`
+    }
   }
   if (tagState.status === 'match') {
     if (!isCompleteForPlatform) return { action: 'resume' }
@@ -424,12 +440,14 @@ function fetchPrevVersion() {
 
 async function main() {
   const argv = process.argv.slice(2)
+  const fullRelease = argv.includes('--full-release')
   let targetPlatform
   try {
     targetPlatform = resolveTargetPlatform(argv)
   } catch (err) {
     fail(err.message)
   }
+  if (fullRelease && targetPlatform !== 'win') fail('--full-release requires --platform win.')
 
   console.log(`\n📦 AIDE Release Tool (${targetPlatform})\n`)
 
@@ -466,13 +484,18 @@ async function main() {
   let existingRelease = null
   let remoteChecksumsText = null
   let isCompleteForPlatform = false
-  if (tagState.status === 'match') {
+  let isLinuxComplete
+  if (tagState.status === 'match' || (fullRelease && tagState.status === 'ancestor')) {
     try {
       existingRelease = await findRelease(token, headTag)
       if (existingRelease) {
         remoteChecksumsText = await downloadReleaseAssetText(token, existingRelease, 'SHA256SUMS')
       }
       isCompleteForPlatform = isPlatformReleaseComplete(existingRelease, headConfig.assets, remoteChecksumsText)
+      if (fullRelease) {
+        const linuxAssets = getPlatformConfig('linux', headVersion).assets
+        isLinuxComplete = isPlatformReleaseComplete(existingRelease, linuxAssets, remoteChecksumsText)
+      }
     } catch (err) {
       fail(`Cannot read GitHub releases: ${err.message}`)
     }
@@ -481,6 +504,7 @@ async function main() {
   const releaseAction = resolveReleaseAction({
     tagState,
     isCompleteForPlatform,
+    isLinuxComplete,
     onBranch,
     headTag,
     targetPlatform

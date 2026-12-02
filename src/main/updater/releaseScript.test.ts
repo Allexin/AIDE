@@ -45,6 +45,7 @@ interface ReleaseModule {
   resolveReleaseAction: (opts: {
     tagState: { status: 'none' | 'match' | 'ancestor' | 'conflict'; message?: string }
     isCompleteForPlatform: boolean
+    isLinuxComplete?: boolean
     onBranch: boolean
     headTag: string
     targetPlatform: string
@@ -527,6 +528,37 @@ describe('scripts/release.mjs cross-platform support', () => {
     expect(findChecksum(repaired, 'AIDE-0.1.500-x86_64.AppImage')).toBe(appImageHash)
     expect(findChecksum(repaired, 'AIDE-0.1.500-amd64.deb')).toBe(debHash)
     expect(releaseMod.isPlatformReleaseComplete(existingRelease, linuxAssets, repaired)).toBe(true)
+  })
+
+  it('continues a full release with Linux only when Windows has already shipped', () => {
+    const options = {
+      onBranch: true,
+      headTag: 'v0.1.502',
+      targetPlatform: 'win',
+      isCompleteForPlatform: true,
+      isLinuxComplete: false
+    }
+
+    for (const status of ['match', 'ancestor'] as const) {
+      const result = releaseMod.resolveReleaseAction({ ...options, tagState: { status } })
+      expect(result.action).toBe('noop')
+      expect(result.message).toContain('v0.1.502')
+    }
+    expect(
+      releaseMod.resolveReleaseAction({
+        ...options, tagState: { status: 'match' }, isCompleteForPlatform: false
+      })
+    ).toEqual({ action: 'resume' })
+    expect(
+      releaseMod.resolveReleaseAction({
+        ...options, tagState: { status: 'ancestor' }, isCompleteForPlatform: false
+      }).action
+    ).toBe('error')
+    expect(
+      releaseMod.resolveReleaseAction({
+        ...options, tagState: { status: 'match' }, isLinuxComplete: true
+      })
+    ).toEqual({ action: 'new' })
   })
 
   it('exits cleanly without changes when re-running on a completed detached release tag', () => {

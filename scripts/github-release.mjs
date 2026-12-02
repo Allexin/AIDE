@@ -13,6 +13,7 @@ import { basename } from 'path'
 
 const OWNER = 'Allexin'
 const REPO = 'AIDE'
+export const GITHUB_REPOSITORY_URL = `https://github.com/${OWNER}/${REPO}.git`
 const API = `https://api.github.com/repos/${OWNER}/${REPO}`
 const UPLOADS = `https://uploads.github.com/repos/${OWNER}/${REPO}`
 
