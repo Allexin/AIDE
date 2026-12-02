@@ -4,8 +4,10 @@ import { strippedDevEnv } from './devEnv'
 import { app, BrowserWindow } from 'electron'
 import { initDiagnostics, logEvent } from './diagnostics'
 import { initAppConfig } from './config/appConfig'
-import { initAppState } from './config/appState'
+import { initAppState, isOnboardingCompleted, setActivatedTools, setOnboardingCompleted } from './config/appState'
 import { initAccountStorage } from './config/accountStorage'
+import { runFirstRunOnboarding } from './onboarding'
+import { getRegisteredTools } from './pty/cliTools/registry'
 import { initUpdater } from './updater/updater'
 import { releaseLock } from './lock'
 import { createPickerWindow } from './windows/picker'
@@ -52,6 +54,26 @@ if (hasCommandLineHelpArg(userArgs)) {
 } else app.whenReady().then(async () => {
   initAppConfig()
   initAppState()
+
+  const startupArgs = resolveStartupArgs(userArgs, process.cwd())
+
+  if (!startupArgs.noGlobalState) {
+    const onboarding = await runFirstRunOnboarding({
+      isCompleted: isOnboardingCompleted,
+      tools: getRegisteredTools(),
+      activateTools: setActivatedTools,
+      markCompleted: () => setOnboardingCompleted(true)
+    })
+    if (onboarding.action === 'quit') {
+      logEvent('onboarding-no-cli-quit')
+      app.quit()
+      return
+    }
+    if (onboarding.action === 'continue') {
+      logEvent('onboarding-completed', { activatedTools: onboarding.activatedIds })
+    }
+  }
+
   initAccountStorage()
 
   // Start the hook server before any tab spawns so port/token are available when
@@ -78,8 +100,6 @@ if (hasCommandLineHelpArg(userArgs)) {
   viewerService.install()
   initUpdater()
   setupMenu(openProjects, (path) => openProjectAndTrack(path, openProjects, () => remoteServer.refreshProjects()))
-
-  const startupArgs = resolveStartupArgs(userArgs, process.cwd())
 
   if (startupArgs.projectPath) {
     const result = openProjectAndTrack(startupArgs.projectPath, openProjects, () => remoteServer.refreshProjects(), {

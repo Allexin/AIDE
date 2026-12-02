@@ -22,13 +22,15 @@ export interface AppState {
   openSessions: Record<string, ProjectOpenSessions>
   activatedTools: string[]
   defaultToolId: string | null
+  onboardingCompleted: boolean
 }
 
 const DEFAULTS: AppState = {
   recentProjects: [],
   openSessions: {},
   activatedTools: [],
-  defaultToolId: null
+  defaultToolId: null,
+  onboardingCompleted: false
 }
 
 let state: AppState = structuredClone(DEFAULTS)
@@ -41,7 +43,12 @@ export function initAppState(): void {
     try {
       const raw = readFileSync(statePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<AppState>
-      state = { ...DEFAULTS, ...parsed }
+      // Existing installs created before onboardingCompleted was added already have tools or recent projects.
+      const inferredCompleted =
+        typeof parsed.onboardingCompleted === 'boolean'
+          ? parsed.onboardingCompleted
+          : (parsed.activatedTools?.length ?? 0) > 0 || (parsed.recentProjects?.length ?? 0) > 0
+      state = { ...DEFAULTS, ...parsed, onboardingCompleted: inferredCompleted }
     } catch {
       state = structuredClone(DEFAULTS)
     }
@@ -104,5 +111,14 @@ export function getDefaultToolId(): string | null {
 
 export function setDefaultToolId(id: string | null): void {
   state.defaultToolId = id && state.activatedTools.includes(id) ? id : null
+  saveAppState()
+}
+
+export function isOnboardingCompleted(): boolean {
+  return state.onboardingCompleted
+}
+
+export function setOnboardingCompleted(completed: boolean): void {
+  state.onboardingCompleted = completed
   saveAppState()
 }
