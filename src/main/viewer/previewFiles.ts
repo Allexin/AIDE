@@ -84,9 +84,15 @@ export function resolvePreviewPath(projectPath: string, urlPath: string): Resolv
     return { ok: false, status: 404, reason: 'bad escape' }
   }
   if (decoded.includes('\0')) return { ok: false, status: 404, reason: 'NUL in path' }
-  const rel = decoded.replace(/^\/+/, '')
+  // Normalize backslashes before traversal/containment checks so `%5C` payloads behave identically on POSIX and Windows.
+  const normalized = decoded.replace(/\\/g, '/')
+  // Strip only the single leading URL slash so `//...` (UNC or POSIX absolute paths) stays absolute and is rejected as 403.
+  const rel = normalized.startsWith('/') ? normalized.slice(1) : normalized
   if (!rel) return { ok: false, status: 404, reason: 'no path' }
   // Lexically first: a UNC or absolute path must not reach the disk (or the network) at all.
+  if (rel.startsWith('/') || isAbsolute(rel)) {
+    return { ok: false, status: 403, reason: 'outside the project' }
+  }
   const fold = (x: string): string => (process.platform === 'win32' ? x.toLowerCase() : x)
   const lexical = relative(fold(resolve(projectPath)), fold(resolve(projectPath, rel)))
   if (lexical === '' || isAbsolute(lexical) || lexical === '..' || lexical.startsWith(`..${sep}`)) {

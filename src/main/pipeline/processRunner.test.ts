@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'fs'
 import { join } from 'path'
 import { killAllProcessTreesSync, runProcess } from './processRunner'
 
@@ -17,8 +18,38 @@ function fake(steps: unknown[], extra: { stdin?: string; timeoutMs?: number; onL
   })
 }
 
+function parseLinuxProcState(stat: string): string | null {
+  const closeParen = stat.lastIndexOf(')')
+  if (closeParen < 0) return null
+  return stat.slice(closeParen + 1).trimStart()[0] ?? null
+}
+
 function isAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch { return false }
+  try {
+    process.kill(pid, 0)
+  } catch {
+    return false
+  }
+  // On Linux, `kill(pid, 0)` still succeeds for zombie (`Z`) / dead (`X`) processes until reaped.
+  if (process.platform === 'linux') {
+    try {
+      const state = parseLinuxProcState(readFileSync(`/proc/${pid}/stat`, 'utf8'))
+      if (state === 'Z' || state === 'X' || state === 'x') return false
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ESRCH') return false
+      throw err
+    }
+  }
+  return true
+}
+
+async function waitForExit(pid: number, timeoutMs = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  while (isAlive(pid) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  return !isAlive(pid)
 }
 
 describe('runProcess', () => {
@@ -55,8 +86,7 @@ describe('runProcess', () => {
     await handle.cancel()
     const result = await handle.done
     expect(result.cancelled).toBe(true)
-    for (let i = 0; i < 40 && isAlive(grandchild); i++) await new Promise((r) => setTimeout(r, 50))
-    expect(isAlive(grandchild)).toBe(false)
+    expect(await waitForExit(grandchild)).toBe(true)
   })
 
   it('killAllProcessTreesSync kills live trees immediately', async () => {
@@ -65,13 +95,38 @@ describe('runProcess', () => {
       onLine: (line) => { grandchild = (JSON.parse(line) as { grandchild: number }).grandchild }
     })
     for (let i = 0; i < 100 && !grandchild; i++) await new Promise((r) => setTimeout(r, 50))
-    expect(killAllProcessTreesSync()).toBe(1)
-    expect(isAlive(grandchild)).toBe(false)
-    await handle.done
+    expect(grandchild).toBeGreaterThan(0)
+    expect(isAlive(grandchild)).toBe(true)
+    expect(handle.pid).toBeGreaterThan(0)
+    const started = Date.now()
+    const killSpy = process.platform !== 'win32' ? vi.spyOn(process, 'kill') : null
+    try {
+      expect(killAllProcessTreesSync()).toBe(1)
+      if (killSpy) {
+        expect(killSpy).toHaveBeenCalledWith(-handle.pid!, 'SIGKILL')
+      } else {
+        expect(isAlive(grandchild)).toBe(false)
+      }
+    } finally {
+      killSpy?.mockRestore()
+    }
+    const result = await handle.done
+    if (process.platform !== 'win32') expect(result.signal).toBe('SIGKILL')
+    expect(await waitForExit(grandchild)).toBe(true)
+    expect(Date.now() - started).toBeLessThan(5_000)
   })
 
   it('reports a spawn error for a missing executable', async () => {
     const result = await runProcess({ command: 'definitely-not-a-real-binary-xyz', args: [], cwd: __dirname, label: 'test' }).done
     expect(result.spawnError).toBeTruthy()
+  })
+})
+
+describe('parseLinuxProcState', () => {
+  it('reads process state even when comm contains spaces and parentheses', () => {
+    expect(parseLinuxProcState('1234 (node) S 1 1234 1234 0 -1')).toBe('S')
+    expect(parseLinuxProcState('1234 (node) Z 1 1234 1234 0 -1')).toBe('Z')
+    expect(parseLinuxProcState('1234 (my (weird) proc) X 1 1234 1234')).toBe('X')
+    expect(parseLinuxProcState('malformed')).toBeNull()
   })
 })

@@ -97,19 +97,26 @@ npm run build          # electron-vite production build
 npm run pack:linux     # electron-builder --linux --publish=never
 ```
 
+> **Memory note:** On 4 GB RAM machines/VMs, bundling Monaco in the renderer can hit
+> Node's default ~2 GB V8 heap cap (`JavaScript heap out of memory`). Either give the
+> machine ≥8 GB RAM or raise the heap limit (with swap enabled):
+> `NODE_OPTIONS="--max-old-space-size=3072" npm run build`.
+
 Artifacts land in `release/` as `AIDE-<version>-x86_64.AppImage` and
 `AIDE-<version>-amd64.deb` (`electron-builder` expands `${arch}` in
 `electron-builder.yml` → `linux` to `x86_64` for AppImage and `amd64` for deb).
 The native modules are unpacked from the asar (`asarUnpack`) so their `.node`
 binaries load at runtime.
 
-### Running the AppImage on Mint / Ubuntu 24.04
+### Running the AppImage on Debian / Mint / Ubuntu 24.04
 
-AppImages need FUSE 2, which Mint 22 and Ubuntu 24.04 no longer install by
-default (you'll see `dlopen(): error loading libfuse.so.2`). Either install it:
+AppImages need FUSE 2, which Mint 22, Ubuntu 24.04, and minimal Debian 12 cloud images
+do not install by default (you'll see `dlopen(): error loading libfuse.so.2` or
+`fuse: failed to exec fusermount: No such file or directory`). Either install it:
 ```bash
-sudo apt install libfuse2t64   # Mint 22 / Ubuntu 24.04
-sudo apt install libfuse2      # Mint 21 / Ubuntu 22.04
+sudo apt install libfuse2t64       # Mint 22 / Ubuntu 24.04
+sudo apt install libfuse2          # Mint 21 / Ubuntu 22.04 (do not install `fuse` on Ubuntu 22.04)
+sudo apt install fuse libfuse2     # Debian 12 (minimal)
 ```
 or run without FUSE by self-extracting:
 ```bash

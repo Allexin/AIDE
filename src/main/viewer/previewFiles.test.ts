@@ -35,12 +35,15 @@ describe('resolvePreviewPath', () => {
     expect(resolvePreviewPath(project, '/../outside/secret.txt')).toMatchObject({ ok: false, status: 403 })
     expect(resolvePreviewPath(project, '/%2e%2e/outside/secret.txt')).toMatchObject({ ok: false, status: 403 })
     expect(resolvePreviewPath(project, '/..%5Coutside%5Csecret.txt')).toMatchObject({ ok: false, status: 403 })
+    expect(resolvePreviewPath(project, '/%2e%2e%5Coutside%5Csecret.txt')).toMatchObject({ ok: false, status: 403 })
+    expect(resolvePreviewPath(project, '/site/..%5C..%5Coutside%5Csecret.txt')).toMatchObject({ ok: false, status: 403 })
+    expect(resolvePreviewPath(project, '/%5Coutside%5Csecret.txt')).toMatchObject({ ok: false, status: 403 })
     expect(resolvePreviewPath(project, '/' + join(outside, 'secret.txt').replace(/\\/g, '/'))).toMatchObject({ ok: false, status: 403 })
   })
 
   it('refuses UNC paths', () => {
-    expect(resolvePreviewPath(project, '//server/share/x.txt').ok).toBe(false)
-    expect(resolvePreviewPath(project, '/%5C%5Cserver%5Cshare%5Cx.txt').ok).toBe(false)
+    expect(resolvePreviewPath(project, '//server/share/x.txt')).toMatchObject({ ok: false, status: 403 })
+    expect(resolvePreviewPath(project, '/%5C%5Cserver%5Cshare%5Cx.txt')).toMatchObject({ ok: false, status: 403 })
   })
 
   it.skipIf(!linked)('refuses links that point out of the project', () => {
