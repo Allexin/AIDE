@@ -9,7 +9,7 @@
  * - Packages platform artifacts via electron-builder:
  *     - win:   AIDE-windows-x64-<version>-portable.7z
  *     - linux: AIDE-linux-x64-<version>.AppImage + AIDE-linux-amd64-<version>.deb
- *     - also uploads the legacy self-update filenames for older clients
+ *     - also uploads the legacy Windows filename for older clients
  * - Creates git commit + tag
  * - Generates release notes via Google Antigravity (`agy`)
  * - Pushes the commit and tag, generates/merges SHA256SUMS, publishes the GitHub release
@@ -98,8 +98,8 @@ export function getPlatformConfig(targetPlatform, version) {
       packLabel: 'Linux AppImage and deb packages',
       assets: legacy
         ? [appImage, `AIDE-${version}-amd64.deb`]
-        : [namedAppImage, `AIDE-linux-amd64-${version}.deb`, appImage],
-      aliases: legacy ? [] : [[namedAppImage, appImage]]
+        : [namedAppImage, `AIDE-linux-amd64-${version}.deb`],
+      aliases: []
     }
   }
   throw new Error(`Unsupported target platform: ${targetPlatform}`)
@@ -238,7 +238,10 @@ export function mergeChecksums(existingTexts, newEntries, version) {
 
 function matchReleaseAssetVersion(version) {
   const assets = new Set([...getPlatformConfig('win', version).assets, ...getPlatformConfig('linux', version).assets])
-  return (name) => typeof name === 'string' && (assets.has(name) || name.startsWith(`AIDE-${version}-`))
+  const legacyAppImage = `AIDE-${version}-x86_64.AppImage`
+  return (name) => typeof name === 'string' && (
+    assets.has(name) || (name !== legacyAppImage && name.startsWith(`AIDE-${version}-`))
+  )
 }
 
 /**

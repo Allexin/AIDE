@@ -86,9 +86,9 @@ and a combined checksum file, in `sha256sum` format, with this exact name:
 SHA256SUMS
 ```
 
-The release script also publishes identical compatibility copies named
-`AIDE-<version>-portable.7z` and `AIDE-<version>-x86_64.AppImage`, with their own
-checksum entries, so pre-0.1.503 clients can still self-update.
+The release script also publishes an identical Windows compatibility copy named
+`AIDE-<version>-portable.7z`, with its own checksum entry, so older Windows
+clients can still self-update. Linux publishes only the platform-first names.
 
 When Windows and Linux builds are published sequentially for the same tag, `scripts/release.mjs`
 merges entries into `SHA256SUMS` so checksums for all platforms are preserved. The update dialog

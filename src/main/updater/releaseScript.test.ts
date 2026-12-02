@@ -145,10 +145,11 @@ describe('scripts/release.mjs cross-platform support', () => {
     const linux = releaseMod.getPlatformConfig('linux', version)
     expect(win.assets).toEqual(['AIDE-windows-x64-0.1.503-portable.7z', 'AIDE-0.1.503-portable.7z'])
     expect(linux.assets).toEqual([
-      'AIDE-linux-x64-0.1.503.AppImage', 'AIDE-linux-amd64-0.1.503.deb', 'AIDE-0.1.503-x86_64.AppImage'
+      'AIDE-linux-x64-0.1.503.AppImage', 'AIDE-linux-amd64-0.1.503.deb'
     ])
     expect(win.aliases).toEqual([[installAssetName(version, 'win32'), 'AIDE-0.1.503-portable.7z']])
-    expect(linux.aliases).toEqual([[installAssetName(version, 'linux'), 'AIDE-0.1.503-x86_64.AppImage']])
+    expect(linux.assets).toContain(installAssetName(version, 'linux'))
+    expect(linux.aliases).toEqual([])
   })
 
   it('uses platform-appropriate agy executable discovery and install hints', () => {
@@ -212,7 +213,7 @@ describe('scripts/release.mjs cross-platform support', () => {
     await expect(releaseMod.sha256File(file)).resolves.toBe(expected)
   })
 
-  it('keeps renamed packages and legacy aliases when merging both platforms', async () => {
+  it('keeps renamed packages and the Windows alias but drops a stale Linux alias', async () => {
     const version = '0.1.503'
     const windows = releaseMod.getPlatformConfig('win', version).assets
     const linux = releaseMod.getPlatformConfig('linux', version).assets
@@ -224,12 +225,16 @@ describe('scripts/release.mjs cross-platform support', () => {
         assets: windows.map((name) => ({ name, state: 'uploaded', digest: `sha256:${winHash}` }))
       },
       version,
-      existingTexts: [`${winHash}  AIDE-windows-x64-0.1.502-portable.7z\n`],
+      existingTexts: [
+        `${winHash}  AIDE-windows-x64-0.1.502-portable.7z\n`,
+        `${linuxHash}  AIDE-0.1.503-x86_64.AppImage\n`
+      ],
       remoteChecksumsText: null,
       newEntries: linux.map((name) => ({ name, sha256: linuxHash })),
       hashRemoteAsset: async () => { throw new Error('GitHub digest should be reused') }
     })
     expect(merged).not.toContain('0.1.502')
+    expect(findChecksum(merged, 'AIDE-0.1.503-x86_64.AppImage')).toBeNull()
     for (const name of windows) expect(findChecksum(merged, name)).toBe(winHash)
     for (const name of linux) expect(findChecksum(merged, name)).toBe(linuxHash)
   })
