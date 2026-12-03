@@ -169,24 +169,33 @@ describe('AgentMessagingService (local)', () => {
     detach()
   })
 
-  it('queues messages while busy, holds if user starts typing, and flushes combined batch once idle with empty input', async () => {
+  it('delivers immediately while busy when input is empty, and queues only while starting until ready with empty input', async () => {
     activity.setBusy('tab-2')
+    const busyRes = await service.sendMessage(projA, 'tab-1', 'tab-2', 'Immediate while busy')
+    expect(busyRes.status).toBe('delivered')
+    expect(mgrA.submitted).toHaveLength(1)
+    expect(mgrA.submitted[0].text).toContain('Immediate while busy')
+    mgrA.submitted.length = 0
+
+    // Starting tab queues messages
+    const tab2 = mgrA.tabs.find((t) => t.tabId === 'tab-2')!
+    tab2.ready = false
     const r1 = await service.sendMessage(projA, 'tab-1', 'tab-2', 'First update')
     const r2 = await service.sendMessage(projA, 'tab-1', 'tab-2', 'Second update')
     expect(r1.status).toBe('queued')
     expect(r2.status).toBe('queued')
     expect(mgrA.submitted).toHaveLength(0)
 
-    // User started typing while tab was busy — becoming idle must NOT clobber their draft
+    // User started typing while tab was starting — becoming ready must NOT clobber their draft
     activity.drafts.add('tab-2')
+    tab2.ready = true
     activity.setIdle('tab-2')
     await Promise.resolve()
     expect(mgrA.submitted).toHaveLength(0)
 
-    // User finishes and submits -> next idle flushes both queued messages together
+    // User finishes and clears draft -> flushes both queued messages together
     activity.drafts.delete('tab-2')
-    activity.setBusy('tab-2')
-    activity.setIdle('tab-2')
+    activity.emit('draft-cleared', 'tab-2')
     await new Promise((r) => setTimeout(r, 10))
     expect(mgrA.submitted).toHaveLength(1)
     expect(mgrA.submitted[0].text).toContain('First update')

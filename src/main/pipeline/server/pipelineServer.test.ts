@@ -16,18 +16,25 @@ interface Shim {
   child: ChildProcessWithoutNullStreams
   request(message: Record<string, unknown>): Promise<Record<string, unknown>>
   notify(message: Record<string, unknown>): void
+  notifications: Record<string, unknown>[]
 }
 
 function startShim(cwd: string, runtimeDir: string, args: string[] = ['mcp'], extraEnv: Record<string, string> = {}): Shim {
   const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: { ...process.env, AIDE_RUNTIME_DIR: runtimeDir, ...extraEnv } })
   const waiting = new Map<unknown, (value: Record<string, unknown>) => void>()
+  const notifications: Record<string, unknown>[] = []
   createInterface({ input: child.stdout }).on('line', (line) => {
     const message = JSON.parse(line) as Record<string, unknown>
+    if (message.id === undefined) {
+      notifications.push(message)
+      return
+    }
     waiting.get(message.id)?.(message)
     waiting.delete(message.id)
   })
   return {
     child,
+    notifications,
     request: (message) => new Promise((resolveResponse) => {
       waiting.set(message.id, resolveResponse)
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
@@ -97,6 +104,26 @@ describe('pipeline server + stdio shim', () => {
     // Results are text only — nothing is duplicated into the agent's context.
     expect(result.structuredContent).toBeUndefined()
     expect(await connected).toMatchObject({ projectPath: project, tabId: 'tab-7', client: { name: 'test-client', version: '1.2.3' } })
+
+    // Server-initiated MCP notification reaches the shim's stdout for this tab.
+    let sent = false
+    for (let i = 0; i < 40 && !sent; i++) {
+      sent = server.sendMcpNotification(project, 'tab-7', 'notifications/message', {
+        level: 'notice',
+        logger: 'aide.subagents',
+        data: { event: 'subagent_finished', id: 'sub-1' }
+      })
+      if (!sent) await new Promise((r) => setTimeout(r, 25))
+    }
+    expect(sent).toBe(true)
+    for (let i = 0; i < 40 && shim.notifications.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    expect(shim.notifications[0]).toMatchObject({
+      jsonrpc: '2.0',
+      method: 'notifications/message',
+      params: { logger: 'aide.subagents', data: { event: 'subagent_finished', id: 'sub-1' } }
+    })
   })
 
   it('reports unknown tools and methods as JSON-RPC errors', async () => {

@@ -290,6 +290,9 @@ interface EditorAPI {
   onPlanSnapshot: (cb: (snapshot: import('../../shared/plan').PlanSnapshot) => void) => () => void
   onPlanDecisionEntry: (cb: (event: { planId: string; decision: number }) => void) => () => void
   onPipelineTranscript: (cb: (event: { runId: string; node: string; visit: number; entry: HistoryEntry }) => void) => () => void
+  // Subagents
+  subagentList: () => Promise<import('../../shared/subagentTypes').TabSubagentsState[]>
+  onSubagentState: (cb: (state: import('../../shared/subagentTypes').TabSubagentsState) => void) => () => void
   // Feature switches
   featuresGet: () => Promise<import('../../shared/features').FeatureSet>
   onFeaturesChanged: (cb: () => void) => () => void

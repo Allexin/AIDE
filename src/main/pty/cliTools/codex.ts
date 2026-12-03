@@ -263,7 +263,7 @@ export const codexTool: CliTool = {
   /** Codex's TUI runs a ~120 ms PasteBurst heuristic on Windows ConPTY that treats an Enter
    *  arriving inside the burst window as a newline instead of submit (docs/timers.md). */
   postPasteSubmitDelayMs(): number {
-    return 250
+    return 300
   },
 
   // ── Startup health ────────────────────────────────────────────────────────

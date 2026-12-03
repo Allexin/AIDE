@@ -23,7 +23,7 @@ import {
   type ToolbarItem
 } from '../config/toolbarConfig'
 import { openProjectAndTrack } from '../windows/editor'
-import { featureBusy, peerStore, pipelineView, planService } from '../pipeline'
+import { featureBusy, peerStore, pipelineView, planService, subagents } from '../pipeline'
 import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
 import { featureRefusal, featureSaveRefusal, projectFeatures, readFeatureLayers, requireFeature, writeGlobalFeatures, writePersonalFeatures } from '../config/features'
 import { ALL_FEATURES_ON, parseFeatureLayer, type FeatureLayer, type FeatureName } from '../../shared/features'
@@ -606,6 +606,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.handle('pipeline:get-report', (event, runId: string) => {
     const projectPath = projectWith(event, 'pipelines')
     return projectPath ? pipelineView.report(projectPath, runId) : null
+  })
+  ipcMain.handle('subagent:list', (event) => {
+    const projectPath = projectOf(event.sender)
+    return projectPath ? subagents.getProjectUiStates(projectPath) : []
   })
 
   // ── CLI tools: list registered tools ──────────────────────────────────────────

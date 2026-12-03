@@ -117,13 +117,15 @@ export class McpServer {
           id: message.id,
           result: {
             protocolVersion,
-            capabilities: { tools: { listChanged: false } },
+            capabilities: { tools: { listChanged: false }, logging: {} },
             serverInfo: { name: this.info.name, version: this.info.version },
             instructions: typeof this.info.instructions === 'function' ? this.info.instructions(context) : this.info.instructions
           }
         }
       }
       case 'ping':
+        return { jsonrpc: '2.0', id: message.id, result: {} }
+      case 'logging/setLevel':
         return { jsonrpc: '2.0', id: message.id, result: {} }
       case 'tools/list':
         return {

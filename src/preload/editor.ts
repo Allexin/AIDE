@@ -198,6 +198,9 @@ export interface EditorAPI {
   onPlanSnapshot: (cb: (snapshot: unknown) => void) => () => void
   onPlanDecisionEntry: (cb: (event: { planId: string; decision: number }) => void) => () => void
   onPipelineTranscript: (cb: (event: { runId: string; node: string; visit: number; entry: unknown }) => void) => () => void
+  // Subagents
+  subagentList: () => Promise<import('../shared/subagentTypes').TabSubagentsState[]>
+  onSubagentState: (cb: (state: import('../shared/subagentTypes').TabSubagentsState) => void) => () => void
   // Feature switches: the effective value for this window's project, and when it may have changed
   featuresGet: () => Promise<{ pipelines: boolean; plans: boolean; agents: boolean }>
   onFeaturesChanged: (cb: () => void) => () => void
@@ -529,6 +532,13 @@ const editorApi: EditorAPI = {
     const handler = (_: unknown, snapshot: unknown): void => cb(snapshot)
     ipcRenderer.on('pipeline:run-state', handler)
     return () => ipcRenderer.removeListener('pipeline:run-state', handler)
+  },
+  subagentList: (): Promise<import('../shared/subagentTypes').TabSubagentsState[]> =>
+    ipcRenderer.invoke('subagent:list'),
+  onSubagentState: (cb: (state: import('../shared/subagentTypes').TabSubagentsState) => void): (() => void) => {
+    const handler = (_: unknown, state: import('../shared/subagentTypes').TabSubagentsState): void => cb(state)
+    ipcRenderer.on('subagent:state', handler)
+    return () => ipcRenderer.removeListener('subagent:state', handler)
   },
   onPipelineTranscript: (cb: (event: { runId: string; node: string; visit: number; entry: unknown }) => void): (() => void) => {
     const handler = (_: unknown, event: { runId: string; node: string; visit: number; entry: unknown }): void => cb(event)

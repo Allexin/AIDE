@@ -7,7 +7,9 @@ import { usePanelStore } from '../../store/usePanelStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
 import RunStateBanner from '../pipeline/RunStateBanner'
+import SubagentBanner from './SubagentBanner'
 import PipelineView, { PipelineTabButton } from '../pipeline/PipelineView'
+import { useSubagentStore } from '../../store/useSubagentStore'
 import { hasPipelineTab, usePipelineStore } from '../../store/usePipelineStore'
 import { hasPlans, usePlanStore } from '../../store/usePlanStore'
 import { pipelineTabShown, shownFeatures, useFeatureStore } from '../../store/useFeatureStore'
@@ -315,6 +317,25 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
     useSessionStore()
 
   const projectPath = useFileTreeStore((s) => s.projectPath)
+
+  useEffect(() => {
+    const store = useSubagentStore.getState()
+    if (!projectPath) {
+      store.setAll([])
+      return
+    }
+    let cancelled = false
+    window.editorApi.subagentList().then((states) => {
+      if (!cancelled) useSubagentStore.getState().setAll(states)
+    }).catch(() => {})
+    const unsub = window.editorApi.onSubagentState((state) => {
+      useSubagentStore.getState().setTab(state)
+    })
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [projectPath])
 
   const [deadSessionDialog, setDeadSessionDialog] = useState(false)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
@@ -698,6 +719,9 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
         </button>
       </div>
 
+      {/* Running / finished AIDE subagents for the active terminal tab */}
+      <SubagentBanner tabId={terminalVisible ? activeTabId : null} />
+
       {/* xterm.js instances (one per tab, stacked with position:absolute) */}
       <div
         ref={containerRef}
@@ -815,16 +839,19 @@ interface TabButtonProps {
 function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: TabButtonProps): React.ReactElement {
   const [dim, setDim] = useState(false)
   const [hovered, setHovered] = useState(false)
+  const subagentState = useSubagentStore((s) => s.byTab[tab.tabId])
+  const runningSubagents = subagentState?.running.length ?? 0
+  const pendingFinishedSubagents = subagentState?.pendingFinished.length ?? 0
   const tooltip = [tab.slug, ...(tab.sessionId ? [`[${tab.sessionId}]`] : [])].join('\n')
 
   useEffect(() => {
-    if (!tab.attention) {
+    if (!tab.attention && pendingFinishedSubagents === 0) {
       setDim(false)
       return
     }
     const id = setInterval(() => setDim((d) => !d), 500)
     return () => clearInterval(id)
-  }, [tab.attention])
+  }, [tab.attention, pendingFinishedSubagents])
 
   const color = tab.attention
     ? dim ? '#555' : '#f0a500'  // amber blink — same as log panel
@@ -863,6 +890,34 @@ function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: Tab
     >
       {isLocked && <span title="Remotely controlled" style={{ flexShrink: 0, fontSize: 12 }}>📱</span>}
       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{tab.slug}</span>
+      {runningSubagents > 0 && (
+        <span
+          title={`${runningSubagents} running subagent${runningSubagents === 1 ? '' : 's'}`}
+          style={{
+            flexShrink: 0,
+            fontSize: 10,
+            padding: '0 4px',
+            borderRadius: 3,
+            background: '#22303c',
+            color: '#4fc3f7',
+            fontVariantNumeric: 'tabular-nums'
+          }}
+        >
+          {runningSubagents}
+        </span>
+      )}
+      {pendingFinishedSubagents > 0 && (
+        <span
+          title={`${pendingFinishedSubagents} finished subagent${pendingFinishedSubagents === 1 ? '' : 's'} waiting to notify`}
+          style={{
+            flexShrink: 0,
+            fontSize: 10,
+            color: dim ? '#6b5218' : '#ffd866'
+          }}
+        >
+          ✓
+        </span>
+      )}
       {canClose && (hovered || isActive) && (
         <span
           onClick={(e) => { e.stopPropagation(); onClose() }}

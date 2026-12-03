@@ -29,7 +29,8 @@ import { smokeTestMachine } from './smoke'
 import { ptyRegistry } from '../pty/registry'
 import { tabActivity } from '../pty/tabActivity'
 import { AgentMessagingService } from '../agents/agentMessaging'
-import { SubagentService } from '../agents/subagents'
+import { SubagentService, type SubagentOwner } from '../agents/subagents'
+import type { TabSubagentsState } from '../../shared/subagentTypes'
 import { PeerStore, REMOTE_PEERS_FILENAME } from '../remote/peerStore'
 import { addFsChangeObserver } from '../filetree/watcher'
 import { projectFeatures } from '../config/features'
@@ -107,7 +108,7 @@ export const agentMessaging = new AgentMessagingService({
   peerStore
 })
 
-const subagents = new SubagentService(
+export const subagents = new SubagentService(
   (projectPath) => getProjectUserPath(projectPath, 'subagents'),
   (cli, options) => {
     const tool = getToolById(cli)
@@ -117,7 +118,35 @@ const subagents = new SubagentService(
   (error, id) => logEvent('subagent-error', { id, message: error instanceof Error ? error.message : String(error) }, 'warn')
 )
 
+const subagentUiListeners = new Set<(projectPath: string, state: TabSubagentsState) => void>()
 const forgetSubagents = (tabId: string): void => subagents.forgetTab(tabId)
+const onSubagentTabActivity = (tabId: string): void => subagents.onTabInputChanged(tabId)
+
+function findPtyManager(projectPath: string) {
+  for (const mgr of ptyRegistry.values()) {
+    if (mgr.getProjectPath() === projectPath) return mgr
+  }
+  return null
+}
+
+subagents.setNotificationHooks({
+  notifyMcp: (owner: SubagentOwner, method, params) => {
+    pipelineServer.sendMcpNotification(owner.projectPath, owner.tabId, method, params)
+  },
+  isTabReady: (owner: SubagentOwner) => {
+    const mgr = findPtyManager(owner.projectPath)
+    return Boolean(mgr?.isTabReady(owner.tabId))
+  },
+  hasUserDraft: (tabId: string) => tabActivity.hasUserDraft(tabId),
+  submitToTab: async (owner: SubagentOwner, text: string) => {
+    const mgr = findPtyManager(owner.projectPath)
+    if (!mgr) return false
+    return mgr.submitText(owner.tabId, text)
+  },
+  onUiChange: (projectPath, state) => {
+    for (const listener of subagentUiListeners) listener(projectPath, state)
+  }
+})
 
 function planGuide(): string {
   return readFileSync(join(__dirname, '../../resources/docs/plan-guide.md'), 'utf8')
@@ -203,6 +232,8 @@ export async function startPipelineServer(): Promise<void> {
       }
     })
     tabActivity.on('forget', forgetSubagents)
+    tabActivity.on('draft-changed', onSubagentTabActivity)
+    tabActivity.on('idle', onSubagentTabActivity)
     logEvent('pipeline-server-started', { port: pipelineServer.getPort() })
     // CLI tabs get AIDE's MCP server at launch, with the paths of this AIDE.
     const launch = shimLaunch(process.execPath, shimPath(), runtimeDir())
@@ -228,6 +259,8 @@ export async function startPipelineServer(): Promise<void> {
  */
 export async function stopPipelineServer(): Promise<void> {
   tabActivity.off('forget', forgetSubagents)
+  tabActivity.off('draft-changed', onSubagentTabActivity)
+  tabActivity.off('idle', onSubagentTabActivity)
   planService.prepareShutdown()
   pipelineManager.prepareShutdown()
   killAllProcessTreesSync()
@@ -246,6 +279,8 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
   planService.on('changed', onPlanChanged)
   const onDecisionEntry = (path: string, planId: string, decision: number): void => { if (path === projectPath) send('plan:decision-entry', { planId, decision }) }
   planService.on('decision-entry', onDecisionEntry)
+  const onSubagentUi = (path: string, state: TabSubagentsState): void => { if (path === projectPath) send('subagent:state', state) }
+  subagentUiListeners.add(onSubagentUi)
   // aide/config.json may carry the project layer of the feature switches (put there by hand):
   // the window reads its switches again, as it does after Settings saves them.
   const stopConfigWatch = addFsChangeObserver((path, fullPath) => {
@@ -264,6 +299,7 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
     unsubscribe()
     planService.off('changed', onPlanChanged)
     planService.off('decision-entry', onDecisionEntry)
+    subagentUiListeners.delete(onSubagentUi)
     stopConfigWatch()
     planService.forget(projectPath)
     pipelineManager.forget(projectPath)

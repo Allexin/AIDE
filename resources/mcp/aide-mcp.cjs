@@ -115,6 +115,54 @@ function writeLine(line) {
   if (line) process.stdout.write(line + '\n')
 }
 
+let notificationStream = null
+let notificationPort = 0
+
+/** Open a background NDJSON stream for server-initiated MCP notifications (notifications/message, etc.). */
+function ensureNotificationStream(info) {
+  if (!process.env.AIDE_TAB_ID) return
+  if (notificationStream && notificationPort === info.port) return
+  if (notificationStream) {
+    try { notificationStream.destroy() } catch {}
+    notificationStream = null
+    notificationPort = 0
+  }
+  notificationPort = info.port
+  const req = http.request({
+    host: '127.0.0.1',
+    port: info.port,
+    path: '/mcp/notifications',
+    method: 'GET',
+    headers: { ...headers(info), connection: 'close' }
+  }, (res) => {
+    if (res.statusCode !== 200) {
+      res.resume()
+      if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
+      return
+    }
+    res.setEncoding('utf8')
+    let buffer = ''
+    res.on('data', (chunk) => {
+      buffer += chunk
+      const lines = buffer.split('\n')
+      buffer = lines.pop()
+      for (const line of lines) if (line.trim()) writeLine(line.trim())
+    })
+    res.on('end', () => {
+      if (buffer.trim()) writeLine(buffer.trim())
+      if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
+    })
+    res.on('error', () => {
+      if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
+    })
+  })
+  req.on('error', () => {
+    if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
+  })
+  req.end()
+  notificationStream = req
+}
+
 async function handleLine(line) {
   let message
   try { message = JSON.parse(line) } catch {
@@ -123,6 +171,7 @@ async function handleLine(line) {
   }
   const info = discover()
   if (!info) { writeLine(offlineResponse(message)); return }
+  ensureNotificationStream(info)
   try {
     const res = await post(info, line)
     if (res.status === 200 && res.text.trim()) writeLine(res.text.trim())

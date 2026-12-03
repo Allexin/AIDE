@@ -73,6 +73,30 @@ describe('tabActivity draft tracking and idle state', () => {
     expect(tabActivity.hasUserDraft(tab)).toBe(false)
   })
 
+  it('does not count spaces or newlines alone as a non-empty draft, and emits draft-cleared', () => {
+    const tab = 't-draft-3'
+    const cleared: string[] = []
+    const onCleared = (id: string): void => { cleared.push(id) }
+    tabActivity.on('draft-cleared', onCleared)
+    try {
+      tabActivity.markIdle(tab)
+      tabActivity.input(tab, '   ')
+      tabActivity.input(tab, '\n')
+      tabActivity.input(tab, '\x1b\r')
+      expect(tabActivity.hasUserDraft(tab)).toBe(false)
+      expect(cleared).toEqual([])
+
+      tabActivity.input(tab, 'hi')
+      expect(tabActivity.hasUserDraft(tab)).toBe(true)
+
+      tabActivity.input(tab, '\x7f\x7f')
+      expect(tabActivity.hasUserDraft(tab)).toBe(false)
+      expect(cleared).toEqual([tab])
+    } finally {
+      tabActivity.off('draft-cleared', onCleared)
+    }
+  })
+
   it('clears draft on Ctrl+C, Ctrl+U, and Ctrl+D', () => {
     const tab = 't-draft-4'
     tabActivity.markIdle(tab)

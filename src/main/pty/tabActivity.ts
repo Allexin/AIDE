@@ -13,8 +13,10 @@ import { EventEmitter } from 'events'
  * refuse delivery instead of colliding with a draft the user is typing.
  *
  * Emits:
- *   'idle' (tabId)   — when a tab becomes idle
- *   'forget' (tabId) — when a tab is closed / forgotten
+ *   'idle' (tabId)           — when a tab becomes idle
+ *   'draft-cleared' (tabId)  — when a tab's non-whitespace draft becomes empty
+ *   'draft-changed' (tabId, hasDraft) — when a tab's hasUserDraft flips
+ *   'forget' (tabId)         — when a tab is closed / forgotten
  */
 
 interface DraftState {
@@ -169,10 +171,16 @@ class TabActivity extends EventEmitter {
   private readonly drafts = new Map<string, DraftState>()
 
   markIdle(tabId: string, forceEmit = false): void {
+    const hadDraft = this.hasUserDraft(tabId)
     const draft = this.drafts.get(tabId)
     if (draft?.singleBusyKey) {
       draft.text = ''
       draft.singleBusyKey = false
+    }
+    const hasDraft = this.hasUserDraft(tabId)
+    if (hadDraft && !hasDraft) {
+      this.emit('draft-changed', tabId, false)
+      this.emit('draft-cleared', tabId)
     }
     const alreadyIdle = this.idle.has(tabId)
     if (alreadyIdle && !forceEmit) return
@@ -186,6 +194,7 @@ class TabActivity extends EventEmitter {
 
   /** Data written to a tab by the user; a submit makes it busy, typing tracks unsent draft text. */
   input(tabId: string, data: string): void {
+    const hadDraft = this.hasUserDraft(tabId)
     let state = this.drafts.get(tabId)
     if (!state) {
       state = { text: '', singleBusyKey: false }
@@ -193,16 +202,22 @@ class TabActivity extends EventEmitter {
     }
     const submitted = applyInputToDraft(state, data, this.idle.has(tabId))
     if (submitted) this.markBusy(tabId)
+    const hasDraft = this.hasUserDraft(tabId)
+    if (hadDraft !== hasDraft) {
+      this.emit('draft-changed', tabId, hasDraft)
+      if (!hasDraft) this.emit('draft-cleared', tabId)
+    }
   }
 
   isIdle(tabId: string): boolean {
     return this.idle.has(tabId)
   }
 
-  /** Whether the user appears to have unsent text in this tab's CLI input box. */
+  /** Whether the user appears to have unsent non-whitespace text in this tab's CLI input box.
+   *  Spaces and newlines alone do not count as a non-empty input box. */
   hasUserDraft(tabId: string): boolean {
     const state = this.drafts.get(tabId)
-    return !!state && state.text.length > 0
+    return !!state && state.text.trim().length > 0
   }
 
   forget(tabId: string): void {

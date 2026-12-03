@@ -81,8 +81,8 @@ export interface AgentPtyManager {
 export interface AgentActivitySource {
   isIdle(tabId: string): boolean
   hasUserDraft(tabId: string): boolean
-  on(event: 'idle' | 'forget', listener: (tabId: string) => void): unknown
-  off(event: 'idle' | 'forget', listener: (tabId: string) => void): unknown
+  on(event: 'idle' | 'forget' | 'draft-cleared', listener: (tabId: string) => void): unknown
+  off(event: 'idle' | 'forget' | 'draft-cleared', listener: (tabId: string) => void): unknown
 }
 
 export interface AgentMessagingDeps {
@@ -287,14 +287,16 @@ export class AgentMessagingService {
     this.localHostName = deps.localHostname ?? hostname
   }
 
-  /** Subscribe to tab idle / close events so queued messages flush automatically. */
+  /** Subscribe to tab ready/idle, draft-cleared, and close events so queued messages flush automatically. */
   attach(): () => void {
-    const onIdle = (tabId: string): void => { void this.flush(tabId) }
+    const onFlush = (tabId: string): void => { void this.flush(tabId) }
     const onForget = (tabId: string): void => { this.pending.delete(tabId) }
-    this.activity.on('idle', onIdle)
+    this.activity.on('idle', onFlush)
+    this.activity.on('draft-cleared', onFlush)
     this.activity.on('forget', onForget)
     return () => {
-      this.activity.off('idle', onIdle)
+      this.activity.off('idle', onFlush)
+      this.activity.off('draft-cleared', onFlush)
       this.activity.off('forget', onForget)
     }
   }
@@ -675,7 +677,7 @@ export class AgentMessagingService {
     if (this.activity.hasUserDraft(tabId)) {
       return { status: 'rejected', reason: 'The target tab has unsent text in its input box. Wait for the user to finish first.' }
     }
-    if (mgr.isTabReady(tabId) && this.activity.isIdle(tabId)) {
+    if (mgr.isTabReady(tabId)) {
       const sent = await mgr.submitText(tabId, text)
       return sent ? { status: 'delivered' } : { status: 'failed', reason: 'Target agent tab is closed.' }
     }
@@ -685,17 +687,14 @@ export class AgentMessagingService {
     else this.pending.set(tabId, { projectPath: mgr.getProjectPath(), messages: [text] })
     return {
       status: 'queued',
-      reason: !mgr.isTabReady(tabId)
-        ? 'Target agent is still starting; message is queued and will be delivered once ready.'
-        : 'Target agent is currently busy; message is queued and will be delivered once it becomes idle.'
+      reason: 'Target agent is still starting; message is queued and will be delivered once ready.'
     }
   }
 
   private async flush(tabId: string): Promise<void> {
     const entry = this.pending.get(tabId)
     if (!entry || entry.messages.length === 0) return
-    if (!this.activity.isIdle(tabId)) return
-    // If the user started typing a draft while the agent was busy, hold off until they finish.
+    // If the user started typing a draft while the agent was starting, hold off until they finish.
     if (this.activity.hasUserDraft(tabId)) return
 
     const mgr = this.findLocalManagerByPath(entry.projectPath)

@@ -88,6 +88,7 @@ export class PipelineServer {
   private token = ''
   private readonly projects = new Set<string>()
   private readonly openStreams = new Set<http.ServerResponse>()
+  private readonly mcpNotificationStreams = new Map<string, Set<http.ServerResponse>>()
   private mcp: McpServer | null = null
   private options: PipelineServerOptions | null = null
   private readonly channels = new Map<string, OpenChannel>()
@@ -160,9 +161,13 @@ export class PipelineServer {
     if (this.options) removeAllProjectRuntimes(this.options.runtimeDir, this.projects)
     for (const res of this.openStreams) res.end()
     this.openStreams.clear()
+    this.mcpNotificationStreams.clear()
     const srv = this.server
     this.server = null
-    if (srv) await new Promise<void>((resolve) => srv.close(() => resolve()))
+    if (srv) {
+      srv.closeAllConnections?.()
+      await new Promise<void>((resolve) => srv.close(() => resolve()))
+    }
   }
 
   private authorized(req: http.IncomingMessage): string | null {
@@ -172,6 +177,21 @@ export class PipelineServer {
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
     const project = String(req.headers['x-aide-project'] ?? '')
     return this.projects.has(project) ? project : null
+  }
+
+  /** Push a JSON-RPC server-initiated MCP notification to all open shim streams for a tab. */
+  sendMcpNotification(projectPath: string, tabId: string, method: string, params: Record<string, unknown>): boolean {
+    const key = `${projectPath}\n${tabId}`
+    const streams = this.mcpNotificationStreams.get(key)
+    if (!streams || streams.size === 0) return false
+    const line = JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n'
+    let delivered = false
+    for (const res of streams) {
+      if (res.destroyed || res.writableEnded) continue
+      res.write(line)
+      delivered = true
+    }
+    return delivered
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -187,9 +207,10 @@ export class PipelineServer {
         orchestrators.touch(projectPath, tabId)
         // An agent calling the pipeline is working, whatever its PTY shows. Messages on /mcp are read first:
         // a notification (notifications/cancelled) means the agent stopped, not that it works.
-        if (url.pathname !== '/mcp') tabActivity.markBusy(tabId)
+        if (url.pathname !== '/mcp' && url.pathname !== '/mcp/notifications') tabActivity.markBusy(tabId)
       }
       if (req.method === 'POST' && url.pathname === '/mcp') await this.handleMcp(req, res, projectPath, this.mcp!)
+      else if (req.method === 'GET' && url.pathname === '/mcp/notifications') this.handleMcpNotifications(res, projectPath, tabId)
       else if (req.method === 'POST' && url.pathname === '/step') {
         const channel = this.channels.get(String(req.headers['x-aide-step'] ?? ''))
         if (channel && channel.projectPath === projectPath) await this.handleMcp(req, res, projectPath, channel.mcp)
@@ -284,6 +305,38 @@ export class PipelineServer {
       if (!res.writableEnded) logEvent('pipeline-wait-ended', { projectPath, runId, via: 'events', reason: 'connection-closed' })
       cleanup()
     })
+    res.on('error', cleanup)
+  }
+
+  private handleMcpNotifications(res: http.ServerResponse, projectPath: string, tabId: string | null): void {
+    if (!tabId) {
+      res.writeHead(400, { 'content-type': 'text/plain' }).end('Missing x-aide-tab')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-cache', connection: 'close' })
+    this.openStreams.add(res)
+    const key = `${projectPath}\n${tabId}`
+    let set = this.mcpNotificationStreams.get(key)
+    if (!set) {
+      set = new Set()
+      this.mcpNotificationStreams.set(key, set)
+    }
+    set.add(res)
+    const heartbeat = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write('\n')
+    }, HEARTBEAT_MS)
+    heartbeat.unref()
+    const cleanup = (): void => {
+      clearInterval(heartbeat)
+      this.openStreams.delete(res)
+      const current = this.mcpNotificationStreams.get(key)
+      if (current) {
+        current.delete(res)
+        if (current.size === 0) this.mcpNotificationStreams.delete(key)
+      }
+    }
+    res.on('close', cleanup)
+    res.on('finish', cleanup)
     res.on('error', cleanup)
   }
 

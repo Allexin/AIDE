@@ -131,4 +131,64 @@ describe('headless subagents', () => {
     expect(run.cancel).toHaveBeenCalledOnce()
     expect(await closing).toMatchObject([{ state: 'stopped' }])
   })
+
+  it('tracks latest thinking, emits MCP notification, holds auto-inject on draft, and flushes once input clears', async () => {
+    let onEntry: ((entry: { role: 'assistant'; blocks: Array<{ type: 'thinking'; thinking: string } | { type: 'tool_use'; id: string; name: string; input: unknown }> }) => void) | undefined
+    const p1 = pending()
+    const p2 = pending()
+    const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
+      .mockImplementationOnce((_cli, opts) => { onEntry = opts.onEntry as typeof onEntry; return p1.run })
+      .mockImplementationOnce(() => p2.run)
+
+    const mcpNotifications: Array<{ method: string; params: Record<string, unknown> }> = []
+    const submitted: string[] = []
+    let draft = true
+
+    const service = new SubagentService(() => runRoot, start, vi.fn())
+    service.setNotificationHooks({
+      notifyMcp: (_owner, method, params) => mcpNotifications.push({ method, params }),
+      isTabReady: () => true,
+      hasUserDraft: () => draft,
+      submitToTab: async (_owner, text) => { submitted.push(text); return true }
+    })
+
+    const a1 = service.spawn(owner, options)
+    onEntry?.({ role: 'assistant', blocks: [{ type: 'thinking', thinking: 'First line\n**Checking build errors**' }] })
+    expect(service.getTabUiState(owner.projectPath, owner.tabId).running[0]).toMatchObject({
+      id: a1.id,
+      thinking: 'Checking build errors'
+    })
+
+    // Finishes while user has a draft -> MCP notification fires, PTY injection is held
+    p1.finish(success)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(mcpNotifications).toHaveLength(1)
+    expect(mcpNotifications[0]).toMatchObject({
+      method: 'notifications/message',
+      params: { logger: 'aide.subagents', data: { event: 'subagent_finished', id: a1.id, state: 'completed' } }
+    })
+    expect(submitted).toHaveLength(0)
+    expect(service.getTabUiState(owner.projectPath, owner.tabId)).toMatchObject({
+      running: [],
+      notificationBlockedByDraft: true,
+      pendingFinished: [expect.objectContaining({ id: a1.id, notified: false })]
+    })
+
+    // Draft clears -> auto-injects immediately and clears pendingFinished
+    draft = false
+    service.onTabInputChanged(owner.tabId)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0]).toContain(a1.id)
+    expect(service.getTabUiState(owner.projectPath, owner.tabId).pendingFinished).toEqual([])
+
+    // When a caller is already in agent_wait, no PTY injection happens
+    const a2 = service.spawn(owner, options)
+    const waiting = service.wait(owner, [a2.id], 1000)
+    p2.finish(success)
+    await waiting
+    await new Promise((r) => setTimeout(r, 10))
+    expect(submitted).toHaveLength(1)
+    expect(mcpNotifications).toHaveLength(2)
+  })
 })

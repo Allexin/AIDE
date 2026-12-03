@@ -299,14 +299,13 @@ export class PtyManager {
     const tab = this.tabs.get(tabId)
     if (!tab) return
     tabActivity.markBusy(tabId)
-    const echoed = this.nextOutput(tabId, ECHO_TIMEOUT_MS)
-    tab.pty.write(`\x1b[200~${text}\x1b[201~`)
-    if (!(await echoed)) {
-      cliLog('startup', `${tab.toolName} did not render the pasted prompt within ${ECHO_TIMEOUT_MS / 1000}s; submitting anyway.`)
-    }
     const postPasteDelay = tab.tool.postPasteSubmitDelayMs?.() ?? 0
-    if (postPasteDelay > 0) {
-      await new Promise((resolve) => setTimeout(resolve, postPasteDelay))
+    const settled = postPasteDelay > 0
+      ? this.waitForOutputSettle(tabId, postPasteDelay, ECHO_TIMEOUT_MS)
+      : this.nextOutput(tabId, ECHO_TIMEOUT_MS)
+    tab.pty.write(`\x1b[200~${text}\x1b[201~`)
+    if (!(await settled)) {
+      cliLog('startup', `${tab.toolName} did not render the pasted prompt within ${ECHO_TIMEOUT_MS / 1000}s; submitting anyway.`)
     }
     if (!this.tabs.has(tabId)) return
     tab.pty.write(tab.tool.interactiveSubmitSequence?.() ?? '\r')
@@ -320,6 +319,27 @@ export class PtyManager {
         clearTimeout(timer)
         unsubscribe()
         resolve(true)
+      })
+    })
+  }
+
+  /** Wait for PTY output to arrive and stay quiet for quietMs (bounded by maxWaitMs).
+   *  Resolves true if at least one output chunk arrived, false on total silence timeout. */
+  private waitForOutputSettle(tabId: string, quietMs: number, maxWaitMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let sawOutput = false
+      let settleTimer: ReturnType<typeof setTimeout> | null = null
+      const finish = (ok: boolean): void => {
+        clearTimeout(maxTimer)
+        if (settleTimer) clearTimeout(settleTimer)
+        unsubscribe()
+        resolve(ok)
+      }
+      const maxTimer = setTimeout(() => finish(sawOutput), maxWaitMs)
+      const unsubscribe = this.subscribeToOutput(tabId, () => {
+        sawOutput = true
+        if (settleTimer) clearTimeout(settleTimer)
+        settleTimer = setTimeout(() => finish(true), quietMs)
       })
     })
   }
