@@ -3,7 +3,7 @@ import { logEvent } from '../../diagnostics'
 import { orchestrators } from '../orchestrators'
 import { clip, inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
 import type { PipelineManager } from '../manager'
-import { MACHINE_FILE_SCHEMA } from '../engine/machineSchema'
+import { machineFileSchema } from '../engine/machineSchema'
 import { compactReport } from '../engine/reportView'
 import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compat'
 import type { PlanService } from '../plan/planService'
@@ -22,12 +22,19 @@ import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, toolFeature, type FeatureSet } from
  * data as one line of JSON, never duplicated into `structuredContent`.
  */
 
+export interface EnabledCliInfo {
+  id: string
+  name: string
+}
+
 export interface ToolEnvironment {
   aideVersion: string
   /** Shell launcher for the event feed (`<launcher> events --run <id>`). */
   launcherPath: string
   /** Absent in contexts without an engine (tests of the handshake). */
   manager?: PipelineManager
+  /** Headless CLIs currently enabled in AIDE Settings. */
+  enabledClis?: () => EnabledCliInfo[]
   /** Authoring guide text (`pipeline_guide`). */
   authoringGuide?: () => string
   /** Smoke test of a machine (`pipeline_smoke`). */
@@ -153,6 +160,22 @@ function engineVersionsText(): string {
   return lines.join('\n')
 }
 
+export function enabledClisSection(clis: EnabledCliInfo[]): string {
+  if (clis.length === 0) {
+    return [
+      '## Enabled CLIs in this AIDE',
+      '',
+      'No headless CLIs are currently enabled in AIDE Settings. Ask the user to enable at least one CLI in AIDE Settings before writing or running pipelines or plans.'
+    ].join('\n')
+  }
+  return [
+    '## Enabled CLIs in this AIDE',
+    '',
+    'Use ONLY the headless CLIs enabled in this AIDE instance (listed below). Any other CLI id in examples below is a placeholder — always substitute from this list; disabled CLIs are rejected by validation and execution:',
+    ...clis.map((c) => `- \`${c.id}\` (${c.name})`)
+  ].join('\n')
+}
+
 function ok(text: string): ToolResult {
   return { text }
 }
@@ -246,9 +269,12 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
         orchestrators.hello({ projectPath: context.projectPath, connectionId: context.connectionId, tabId: context.tabId, client: context.clientInfo })
         // The project's git mode in one line (docs/pipeline-git-modes-spec.md §7); pipeline_validate lists the problems of an invalid config.
         const git = pipelines ? (await pipelines.projectCheck(context.projectPath)).git : null
+        const clis = env().enabledClis?.()
+        const cliLine = clis ? `Enabled headless CLIs: ${clis.length ? clis.map((c) => `${c.id} (${c.name})`).join(', ') : 'none (enable a CLI in AIDE Settings)'}.` : null
         const text = [
           `Connected to AIDE ${aideVersion} for project ${context.projectPath}.`,
           ...(git ? [`Project ${git}${git === 'git: invalid config' ? ' (pipeline_validate lists the problems)' : ''}.`] : []),
+          ...(cliLine ? [cliLine] : []),
           '',
           ...(features.plans ? ORCHESTRATOR_RULES : ORCHESTRATOR_RULES_WITHOUT_PLANS),
           '',
@@ -463,7 +489,10 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       name: 'pipeline_schema',
       description: 'JSON Schema of a machine file (aide/pipelines/*.json), for authoring machines.',
       inputSchema: OBJECT({}),
-      handler: () => data(MACHINE_FILE_SCHEMA)
+      handler: () => {
+        const clis = env().enabledClis?.()
+        return data(machineFileSchema(clis?.map((c) => c.id)))
+      }
     },
     {
       name: 'pipeline_guide',
@@ -471,7 +500,10 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       inputSchema: OBJECT({}),
       handler: () => {
         const guide = env().authoringGuide?.()
-        return guide ? ok(`${guide}\n\n${engineVersionsText()}`) : fail('The authoring guide is not available.')
+        if (!guide) return fail('The authoring guide is not available.')
+        const clis = env().enabledClis?.()
+        const header = clis ? `${enabledClisSection(clis)}\n\n` : ''
+        return ok(`${header}${guide}\n\n${engineVersionsText()}`)
       }
     },
     {
@@ -520,6 +552,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     ...buildPlanTools(() => ({
       plans: env().plans,
       guide: env().planGuide,
+      enabledClis: env().enabledClis,
       lastEvent: lastProjectEventId,
       waitAfter: async (context, since, seconds) => {
         return waitText(await waitForEvent(context, null, since, waitSeconds(seconds, DEFAULT_WAIT_SEC)), env(), context.projectPath, context.tabId)

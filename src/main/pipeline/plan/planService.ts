@@ -271,6 +271,10 @@ export class PlanService extends EventEmitter {
 
   create(projectPath: string, input: Record<string, unknown>): PlanFile {
     const plan = newPlan(input)
+    if (plan.orchestrator?.cli) {
+      const cliErr = this.manager.checkHeadlessCli(plan.orchestrator.cli)
+      if (cliErr) throw new Error(cliErr)
+    }
     const store = this.store(projectPath)
     if (store.exists(plan.id)) throw new Error(`Plan "${plan.id}" already exists; change it with plan_edit.`)
     store.write(plan)
@@ -290,6 +294,10 @@ export class PlanService extends EventEmitter {
     const plan = store.read(id)
     if (baseRevision !== plan.revision) throw new Error(`The plan is at revision ${plan.revision}, not ${baseRevision}: it changed since you read it. Read it again with plan_get.`)
     const { plan: edited, changed } = applyOps(plan, ops, this.lockedTask(projectPath, id))
+    if (ops.some((op) => op.op === 'set' && op.orchestrator !== undefined) && edited.orchestrator?.cli) {
+      const cliErr = this.manager.checkHeadlessCli(edited.orchestrator.cli)
+      if (cliErr) throw new Error(cliErr)
+    }
     edited.revision = plan.revision + 1
     store.write(edited)
     store.appendJournal(id, { kind: 'note', at: new Date().toISOString(), text: `Revision ${edited.revision} by the ${by}: ${ops.map((op) => op.op).join(', ')}` })

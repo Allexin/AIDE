@@ -30,6 +30,8 @@ export interface ManagerEnvironment {
   runsRoot(projectPath: string): string
   libraryDirs(projectPath: string): Array<{ dir: string; source: 'shared' | 'personal' }>
   headlessClis(): string[]
+  /** Subset of `headlessClis` currently enabled in AIDE Settings. */
+  enabledHeadlessClis?(): string[]
   /** Engine dependencies except `emit`, `onStateChange`, `onTranscript`, `readRole`, which the manager supplies. */
   deps(projectPath: string): Pick<EngineDeps, 'startAgent' | 'runCheck' | 'git' | 'accountPool'> & { shadow?: ShadowStore }
   /**
@@ -140,8 +142,22 @@ export class PipelineManager extends EventEmitter {
     }
   }
 
+  /** Why `cli` cannot be used for a headless step or plan Orchestrator, or null. */
+  checkHeadlessCli(cli: string): string | null {
+    if (!this.env.headlessClis().includes(cli)) return `CLI "${cli}" does not support headless runs.`
+    const enabled = this.env.enabledHeadlessClis?.()
+    if (enabled && !enabled.includes(cli)) {
+      return `CLI "${cli}" is disabled in AIDE Settings (enabled headless CLIs: ${enabled.length ? enabled.join(', ') : 'none'}).`
+    }
+    return null
+  }
+
   validate(entry: LibraryEntry): ValidationResult {
-    return validateMachine(entry.machine, { headlessClis: this.env.headlessClis(), roleExists: (role) => roleExists(entry.machineDir, role) })
+    return validateMachine(entry.machine, {
+      headlessClis: this.env.headlessClis(),
+      enabledHeadlessClis: this.env.enabledHeadlessClis?.(),
+      roleExists: (role) => roleExists(entry.machineDir, role)
+    })
   }
 
   listMachines(projectPath: string): { machines: MachineInfo[]; errors: Array<{ file: string; error: string }> } {

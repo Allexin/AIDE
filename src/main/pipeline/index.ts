@@ -7,6 +7,7 @@ import { pipelineServer } from './server/pipelineServer'
 import { shimLaunch, writeLauncher } from './server/runtimeFiles'
 import { AIDE_WORK_INSTRUCTION, buildPipelineTools, serverInstructions } from './mcp/tools'
 import { getAppConfig } from '../config/appConfig'
+import { getActivatedTools } from '../config/appState'
 import { orchestrators } from './orchestrators'
 import { setLaunchMcpProvider } from '../pty/ptyManager'
 import { aideMcpServers } from '../aideMcp/launch'
@@ -46,6 +47,15 @@ import { PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureName } from
 
 let launcherPath = ''
 
+function activeHeadlessTools() {
+  const activated = new Set(getActivatedTools())
+  return getRegisteredTools().filter((tool) => tool.headless && activated.has(tool.id))
+}
+
+function isCliEnabled(cli: string): boolean {
+  return getActivatedTools().includes(cli)
+}
+
 export const pipelineManager = new PipelineManager({
   runsRoot: (projectPath) => getProjectUserPath(projectPath, 'runs'),
   libraryDirs: (projectPath) => [
@@ -53,10 +63,12 @@ export const pipelineManager = new PipelineManager({
     { dir: getProjectUserPath(projectPath, 'pipelines'), source: 'personal' }
   ],
   headlessClis: () => getRegisteredTools().filter((tool) => tool.headless).map((tool) => tool.id),
+  enabledHeadlessClis: () => activeHeadlessTools().map((tool) => tool.id),
   deps: (projectPath) => ({
     startAgent: ({ cli, ...options }) => {
       const tool = getToolById(cli)
       if (!tool) return failedRun('not_installed', `CLI "${cli}" is not registered in AIDE`)
+      if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
       // CLIs without a structured-output mode take the answer as a tool call (see ResultTool).
       const channel = tool.headless?.resultTool && options.outputSchema ? pipelineServer.openResultChannel(options.cwd, options.outputSchema) : null
       if (!channel) return startHeadless(tool, options)
@@ -113,6 +125,7 @@ export const subagents = new SubagentService(
   (cli, options) => {
     const tool = getToolById(cli)
     if (!tool?.headless) return failedRun('not_installed', `CLI "${cli}" does not support headless runs`)
+    if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
     return startHeadless(tool, { ...options, env: { AIDE_TAB_ID: undefined } })
   },
   (error, id) => logEvent('subagent-error', { id, message: error instanceof Error ? error.message : String(error) }, 'warn')
@@ -204,8 +217,9 @@ export async function startPipelineServer(): Promise<void> {
           aideVersion: app.getVersion(),
           launcherPath,
           manager: pipelineManager,
+          enabledClis: () => activeHeadlessTools().map((tool) => ({ id: tool.id, name: tool.name })),
           authoringGuide,
-          smoke: (projectPath, machineId, pingAgents) => smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents),
+          smoke: (projectPath, machineId, pingAgents) => smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents, isCliEnabled),
           plans: planService,
           planGuide,
           toolbarGuide,
@@ -223,10 +237,11 @@ export async function startPipelineServer(): Promise<void> {
               mgr.getProjectPath() === projectPath && mgr.getTabs().some((tab) => tab.tabId === tabId)
             ),
             installedClis: async () => {
-              const candidates = getRegisteredTools().filter((tool) => tool.headless)
+              const candidates = activeHeadlessTools()
               const installed = await Promise.allSettled(candidates.map(async (tool) => await tool.isInstalled() ? [tool.id] : []))
               return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
-            }
+            },
+            enabledClis: () => activeHeadlessTools().map((tool) => tool.id)
           }
         }))
       }

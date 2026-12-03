@@ -124,6 +124,7 @@ type RunOptions = Omit<HeadlessRunOptions, 'env'>
 export class SubagentService {
   private readonly agents = new Map<string, Subagent>()
   private readonly deliveringTabs = new Set<string>()
+  private readonly waitingTabs = new Map<string, number>()
   private hooks: SubagentNotificationHooks = {}
 
   constructor(
@@ -199,31 +200,57 @@ export class SubagentService {
   }
 
   async wait(owner: SubagentOwner, ids: string[], timeoutMs: number, signal?: AbortSignal) {
-    const agents = [...new Set(ids)].map((id) => this.get(owner, id))
+    const { ready } = await this.waitDetailed(owner, ids, timeoutMs, signal)
+    return ready
+  }
+
+  /** Wait for any of `ids` to finish, and also collect any other finished-but-unnotified
+   *  subagents in the same tab so the caller learns about them without a PTY injection. */
+  async waitDetailed(owner: SubagentOwner, ids: string[], timeoutMs: number, signal?: AbortSignal) {
+    const uniqueIds = [...new Set(ids)]
+    const idSet = new Set(uniqueIds)
+    const agents = uniqueIds.map((id) => this.get(owner, id))
     const ready = () => agents.filter((agent) => !active(agent))
-    if (!ready().length && !signal?.aborted) {
-      await new Promise<void>((resolve) => {
-        const finish = () => {
-          clearTimeout(timer)
-          signal?.removeEventListener('abort', finish)
-          for (const agent of agents) agent.listeners.delete(finish)
-          resolve()
+    this.waitingTabs.set(owner.tabId, (this.waitingTabs.get(owner.tabId) ?? 0) + 1)
+    try {
+      if (!ready().length && !signal?.aborted) {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer)
+            signal?.removeEventListener('abort', finish)
+            for (const agent of agents) agent.listeners.delete(finish)
+            resolve()
+          }
+          const timer = setTimeout(finish, timeoutMs)
+          signal?.addEventListener('abort', finish, { once: true })
+          for (const agent of agents) agent.listeners.add(finish)
+        })
+      }
+      const done = ready()
+      const otherFinished = this.owned(owner).filter(
+        (agent) => !active(agent) && !agent.notified && !idSet.has(agent.id)
+      )
+      let changed = false
+      for (const agent of [...done, ...otherFinished]) {
+        if (!agent.notified) {
+          agent.notified = true
+          changed = true
         }
-        const timer = setTimeout(finish, timeoutMs)
-        signal?.addEventListener('abort', finish, { once: true })
-        for (const agent of agents) agent.listeners.add(finish)
-      })
-    }
-    const done = ready()
-    let changed = false
-    for (const agent of done) {
-      if (!agent.notified) {
-        agent.notified = true
-        changed = true
+      }
+      if (changed) this.emitUiState(owner)
+      return {
+        ready: done.map((agent) => snapshot(agent)),
+        otherFinished: otherFinished.map((agent) => snapshot(agent, false))
+      }
+    } finally {
+      const remaining = (this.waitingTabs.get(owner.tabId) ?? 1) - 1
+      if (remaining <= 0) this.waitingTabs.delete(owner.tabId)
+      else this.waitingTabs.set(owner.tabId, remaining)
+      if (remaining <= 0) {
+        const unnotified = this.owned(owner).filter((a) => !active(a) && !a.notified)
+        if (unnotified.length > 0) void this.tryNotifyTab(owner)
       }
     }
-    if (changed) this.emitUiState(owner)
-    return done.map((agent) => snapshot(agent))
   }
 
   /** Return UI-visible state for a specific tab, or all tabs in a project. */
@@ -260,6 +287,7 @@ export class SubagentService {
 
   forgetTab(tabId: string): void {
     const owner = this.findOwnerByTab(tabId)
+    this.waitingTabs.delete(tabId)
     for (const agent of this.agents.values()) {
       if (agent.owner.tabId !== tabId) continue
       this.stop(agent.owner, agent.id)
@@ -407,6 +435,7 @@ export class SubagentService {
 
   private async tryNotifyTab(owner: SubagentOwner): Promise<void> {
     if (!this.hooks.submitToTab) return
+    if ((this.waitingTabs.get(owner.tabId) ?? 0) > 0) return
     const pending = this.owned(owner).filter((a) => !active(a) && !a.notified)
     if (pending.length === 0) return
     if (this.deliveringTabs.has(owner.tabId)) return

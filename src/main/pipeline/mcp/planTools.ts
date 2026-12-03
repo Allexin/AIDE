@@ -1,6 +1,7 @@
 import type { ToolContext, ToolDefinition, ToolResult } from './protocol'
 import type { PlanService } from '../plan/planService'
 import type { PlanOp } from '../plan/planFile'
+import { enabledClisSection, type EnabledCliInfo } from './tools'
 
 /**
  * Plan MCP tools: the Strategist's interface to plans (docs/plan-mode-spec.md).
@@ -11,6 +12,8 @@ import type { PlanOp } from '../plan/planFile'
 export interface PlanToolEnvironment {
   plans?: PlanService
   guide?: () => string
+  /** Headless CLIs currently enabled in AIDE Settings. */
+  enabledClis?: () => EnabledCliInfo[]
   /** Block until the project's next event after `since`; the text of the result. */
   waitAfter(context: ToolContext, since: number, seconds: unknown): Promise<string>
   /** The id of the project's last event, to wait from. */
@@ -37,7 +40,7 @@ const TASK_SCHEMA = OBJECT({
 }, ['id', 'title'])
 
 const ORCHESTRATOR_SCHEMA = OBJECT({
-  cli: { type: 'string', description: 'CLI id, e.g. claude-code, codex.' },
+  cli: { type: 'string', description: 'Enabled AIDE CLI id (see plan_guide for the enabled list).' },
   model: { type: 'string' },
   effort: { type: 'string' },
   prompt: { type: 'string', description: 'What the Orchestrator checks after each step and when it wakes you.' },
@@ -97,7 +100,10 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       inputSchema: OBJECT({}),
       handler: () => {
         const guide = env().guide?.()
-        return guide ? ok(guide) : fail('The plan guide is not available.')
+        if (!guide) return fail('The plan guide is not available.')
+        const clis = env().enabledClis?.()
+        const header = clis ? `${enabledClisSection(clis)}\n\n` : ''
+        return ok(`${header}${guide}`)
       }
     },
     {

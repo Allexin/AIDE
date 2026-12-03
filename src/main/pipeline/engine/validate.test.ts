@@ -141,6 +141,16 @@ describe('validateMachine', () => {
     expect(validateMachine(machine([agent('a', { cli: 'open-code', effort: 'max' })]), openCodeEnv).errors).toEqual([])
   })
 
+  it('rejects headless CLIs that are disabled in AIDE Settings', () => {
+    const restricted = { ...env, headlessClis: ['claude-code', 'codex', 'open-code'], enabledHeadlessClis: ['open-code'] }
+    expect(validateMachine(machine([agent('a', { cli: 'open-code' })], { defaults: { cli: 'open-code' } }), restricted).errors).toEqual([])
+    const stepErrs = validateMachine(machine([agent('a', { cli: 'codex' })], { defaults: { cli: 'open-code' } }), restricted).errors.join('\n')
+    expect(stepErrs).toContain('CLI "codex" is disabled in AIDE Settings (enabled headless CLIs: open-code)')
+    const commit = { type: 'commit', id: 'c', review: 'agent', prep: agent('prep', { cli: 'open-code', output: 'commitPrep' }), reviewer: { role: 'roles/r.md', cli: 'codex' } } as Step
+    const reviewerErrs = validateMachine(machine([commit], { defaults: { cli: 'open-code' } }), restricted).errors.join('\n')
+    expect(reviewerErrs).toContain('CLI "codex" is disabled in AIDE Settings (enabled headless CLIs: open-code)')
+  })
+
   it('requires a strict schema for Codex steps', () => {
     const text = errorsOf(machine([agent('a', { cli: 'codex', output: 'loose' })], { schemas: { loose: { type: 'object', properties: { a: { type: 'string' } } } } }))
     expect(text).toMatch(/not strict enough for Codex/)

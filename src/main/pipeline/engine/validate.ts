@@ -13,8 +13,21 @@ import { ENGINE_VERSION, outdatedMachine } from './compat'
 export interface ValidationEnvironment {
   /** CLI ids that support headless runs. */
   headlessClis: string[]
+  /** Subset of `headlessClis` currently enabled in AIDE Settings; when set, disabled CLIs fail validation. */
+  enabledHeadlessClis?: string[]
   /** Whether a role file exists (path relative to the machine's directory). */
   roleExists(rolePath: string): boolean
+}
+
+function checkHeadlessCli(cli: string, label: string, env: ValidationEnvironment, err: (m: string) => void): void {
+  if (!env.headlessClis.includes(cli)) {
+    err(`${label}: CLI "${cli}" does not support headless runs.`)
+    return
+  }
+  if (env.enabledHeadlessClis && !env.enabledHeadlessClis.includes(cli)) {
+    const enabled = env.enabledHeadlessClis.length ? env.enabledHeadlessClis.join(', ') : 'none'
+    err(`${label}: CLI "${cli}" is disabled in AIDE Settings (enabled headless CLIs: ${enabled}).`)
+  }
 }
 
 export interface ValidationResult {
@@ -179,7 +192,7 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
           else if (!env.roleExists(step.reviewer.role)) err(`${label}: role file "${step.reviewer.role}" not found.`)
           const cli = step.reviewer?.cli ?? defaultCli
           if (!cli) err(`${label}: the reviewer has no "cli" and the machine has no default.`)
-          else if (!env.headlessClis.includes(cli)) err(`${label}: CLI "${cli}" does not support headless runs.`)
+          else checkHeadlessCli(cli, label, env, err)
           checkEffort(step.reviewer?.effort ?? machine.defaults?.effort, cli, `${label} reviewer`, err)
         }
         break
@@ -197,7 +210,7 @@ function validateAgent(step: AgentStep, tree: MachineTree, node: TreeNode, machi
   else if (!env.roleExists(step.role)) err(`${label}: role file "${step.role}" not found.`)
   const cli = step.cli ?? defaultCli
   if (!cli) err(`${label}: no "cli" and the machine has no default.`)
-  else if (!env.headlessClis.includes(cli)) err(`${label}: CLI "${cli}" does not support headless runs.`)
+  else checkHeadlessCli(cli, label, env, err)
   if (step.permissions && step.permissions !== 'read-only' && step.permissions !== 'write') err(`${label}: "permissions" must be "read-only" or "write".`)
   checkEffort(step.effort ?? machine.defaults?.effort, cli, label, err)
   if (!step.output) err(`${label}: "output" schema is required.`)

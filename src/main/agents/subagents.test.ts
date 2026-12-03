@@ -23,8 +23,8 @@ function pending(sendMessage?: HeadlessRun['sendMessage']) {
   return { run: { result, cancel, sendMessage }, finish }
 }
 
-function mcpCaller(service: SubagentService) {
-  const tools = buildSubagentTools(() => ({ service, liveTab: () => true, installedClis: async () => ['codex'] }))
+function mcpCaller(service: SubagentService, enabledClis?: () => string[]) {
+  const tools = buildSubagentTools(() => ({ service, liveTab: () => true, installedClis: async () => enabledClis ? enabledClis() : ['codex'], enabledClis }))
   const server = new McpServer({ name: 'aide', version: 'test', instructions: '' }, () => tools)
   return async (name: string, args: Record<string, unknown>) => {
     const response = await server.handle(
@@ -68,6 +68,12 @@ describe('headless subagents', () => {
 
     const invalid = await call('agent_spawn', { cli, task, permissions: 'unknown' })
     expect(invalid.isError).toBe(true)
+    expect(start).not.toHaveBeenCalled()
+
+    const restrictedCall = mcpCaller(service, () => ['open-code'])
+    const disabled = await restrictedCall('agent_spawn', { cli: 'codex', task })
+    expect(disabled.isError).toBe(true)
+    expect(disabled.content[0].text).toContain('CLI "codex" is not enabled in AIDE Settings')
     expect(start).not.toHaveBeenCalled()
 
     const inspect = await call('agent_spawn', { cli, task })
@@ -190,5 +196,38 @@ describe('headless subagents', () => {
     await new Promise((r) => setTimeout(r, 10))
     expect(submitted).toHaveLength(1)
     expect(mcpNotifications).toHaveLength(2)
+  })
+
+  it('does not inject into PTY while waiting in agent_wait and returns other finished subagents in waitDetailed', async () => {
+    const p1 = pending()
+    const p2 = pending()
+    const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
+      .mockReturnValueOnce(p1.run)
+      .mockReturnValueOnce(p2.run)
+
+    const submitted: string[] = []
+    const service = new SubagentService(() => runRoot, start, vi.fn())
+    service.setNotificationHooks({
+      isTabReady: () => true,
+      hasUserDraft: () => false,
+      submitToTab: async (_owner, text) => { submitted.push(text); return true }
+    })
+
+    const a1 = service.spawn(owner, options)
+    const a2 = service.spawn(owner, options)
+
+    // Parent is waiting on a1; a2 finishes while agent_wait is active -> must NOT inject
+    const waiting = service.waitDetailed(owner, [a1.id], 1000)
+    p2.finish(success)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(submitted).toHaveLength(0)
+
+    // Once a1 finishes, waitDetailed returns a1 in ready AND a2 in otherFinished, with zero PTY injection
+    p1.finish(success)
+    const result = await waiting
+    await new Promise((r) => setTimeout(r, 10))
+    expect(result.ready).toMatchObject([{ id: a1.id, state: 'completed' }])
+    expect(result.otherFinished).toMatchObject([{ id: a2.id, state: 'completed' }])
+    expect(submitted).toHaveLength(0)
   })
 })

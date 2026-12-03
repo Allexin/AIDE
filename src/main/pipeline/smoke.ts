@@ -17,7 +17,13 @@ import { walkSteps, type Step } from '../../shared/pipelineMachine'
 const CHECK_TIMEOUT_MS = 10 * 60_000
 const PING_SCHEMA = { type: 'object', additionalProperties: false, required: ['reply'], properties: { reply: { type: 'string' } } }
 
-export async function smokeTestMachine(manager: PipelineManager, projectPath: string, machineId: string, pingAgents: boolean): Promise<string> {
+export async function smokeTestMachine(
+  manager: PipelineManager,
+  projectPath: string,
+  machineId: string,
+  pingAgents: boolean,
+  isEnabled?: (cli: string) => boolean
+): Promise<string> {
   const entry = manager.machineEntry(projectPath, machineId)
   if (!entry) return `Unknown machine "${machineId}".`
   const { machine } = entry
@@ -37,6 +43,7 @@ export async function smokeTestMachine(manager: PipelineManager, projectPath: st
     const tool = getToolById(cli)
     if (!tool) { lines.push(`✗ CLI "${cli}" is not registered in AIDE`); continue }
     if (!tool.headless) { lines.push(`✗ ${tool.name} has no headless support`); continue }
+    if (isEnabled && !isEnabled(cli)) { lines.push(`✗ ${tool.name} ("${cli}") is disabled in AIDE Settings`); continue }
     const problem = tool.installProblem ? await tool.installProblem() : (await tool.isInstalled() ? null : 'not installed')
     if (problem) { lines.push(`✗ ${tool.name}: ${problem}`); continue }
     if (!pingAgents) { lines.push(`✓ ${tool.name} installed`); continue }

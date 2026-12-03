@@ -172,3 +172,40 @@ describe('waiting for events', () => {
     expect(liveWaiters()).toBe(0)
   })
 })
+
+describe('enabled CLIs exposure', () => {
+  const ctx: ToolContext = { projectPath: '/projects/clis', connectionId: 'c', tabId: null, clientInfo: null }
+  const callTool = async (name: string, enabled: Array<{ id: string; name: string }>) => {
+    const tool = buildPipelineTools(() => ({
+      aideVersion: 't',
+      launcherPath: 'l',
+      enabledClis: () => enabled,
+      authoringGuide: () => '# Guide body',
+      planGuide: () => '# Plan body'
+    })).find((t) => t.name === name)!
+    return tool.handler({}, ctx)
+  }
+
+  it('lists only enabled CLIs in pipeline_hello, pipeline_guide, plan_guide, and pipeline_schema', async () => {
+    const onlyOpenCode = [{ id: 'open-code', name: 'OpenCode 2' }]
+
+    const hello = await callTool('pipeline_hello', onlyOpenCode)
+    expect(hello.text).toContain('Enabled headless CLIs: open-code (OpenCode 2).')
+    expect(hello.text).not.toContain('codex')
+
+    const guide = await callTool('pipeline_guide', onlyOpenCode)
+    expect(guide.text).toContain('## Enabled CLIs in this AIDE')
+    expect(guide.text).toContain('- `open-code` (OpenCode 2)')
+    expect(guide.text.indexOf('## Enabled CLIs in this AIDE')).toBeLessThan(guide.text.indexOf('# Guide body'))
+
+    const planGuide = await callTool('plan_guide', onlyOpenCode)
+    expect(planGuide.text).toContain('## Enabled CLIs in this AIDE')
+    expect(planGuide.text).toContain('- `open-code` (OpenCode 2)')
+
+    const schema = JSON.parse((await callTool('pipeline_schema', onlyOpenCode)).text)
+    expect(schema.properties.defaults.properties.cli.enum).toEqual(['open-code'])
+    expect(schema.$defs.agent.properties.cli.enum).toEqual(['open-code'])
+    const commitDef = schema.$defs.step.oneOf.find((s: { properties?: { type?: { const?: string } } }) => s.properties?.type?.const === 'commit')
+    expect(commitDef.properties.reviewer.properties.cli.enum).toEqual(['open-code'])
+  })
+})

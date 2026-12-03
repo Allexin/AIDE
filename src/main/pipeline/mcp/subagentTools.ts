@@ -6,6 +6,7 @@ export interface SubagentToolEnvironment {
   service: SubagentService
   liveTab(projectPath: string, tabId: string): boolean
   installedClis(): Promise<string[]>
+  enabledClis?(): string[]
 }
 
 function object(properties: Record<string, unknown> = {}, required: string[] = []) {
@@ -45,9 +46,9 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
   return [
     {
       name: 'agent_spawn',
-      description: 'Start a headless subagent in this project using a different CLI if desired. Returns an id immediately. Use permissions: "write" for implementation or commands that change state; otherwise use the read-only default. Give it a self-contained task, not your conversation. Call with no arguments to discover installed headless CLIs.',
+      description: 'Start a headless subagent in this project using a different CLI if desired. Returns an id immediately. Use permissions: "write" for implementation or commands that change state; otherwise use the read-only default. Give it a self-contained task, not your conversation. Call with no arguments to discover enabled and installed headless CLIs.',
       inputSchema: object({
-        cli: { type: 'string', description: 'AIDE CLI id, e.g. claude-code or codex.' },
+        cli: { type: 'string', description: 'Enabled AIDE CLI id (call agent_spawn with no arguments to list available CLIs).' },
         task: { type: 'string', maxLength: 32000 },
         model: { type: 'string', description: 'Optional model id for the selected CLI.' },
         permissions: {
@@ -65,8 +66,13 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
         if (permissions !== undefined && permissions !== 'read-only' && permissions !== 'write') {
           throw new Error('"permissions" must be "read-only" or "write".')
         }
+        const cli = requiredText(args.cli, 'cli', 64)
+        const enabled = runtime.enabledClis?.()
+        if (enabled && !enabled.includes(cli)) {
+          throw new Error(`CLI "${cli}" is not enabled in AIDE Settings (enabled headless CLIs: ${enabled.length ? enabled.join(', ') : 'none'}).`)
+        }
         return data(runtime.service.spawn(owner, {
-          cli: requiredText(args.cli, 'cli', 64),
+          cli,
           task: requiredText(args.task, 'task', 32000),
           model: args.model === undefined ? undefined : requiredText(args.model, 'model', 128),
           permissions,
@@ -101,9 +107,15 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
         context.signal?.addEventListener('abort', onAbort, { once: true })
         orchestrators.on('input', onInput)
         try {
-          const ready = await runtime.service.wait(owner, args.ids.map(idOf), seconds(args.timeoutSec, 60, 3000) * 1000, controller.signal)
-          if (ready.length) return data({ ready })
-          return data({ ready, reason: controller.signal.reason ?? 'timeout' })
+          const { ready, otherFinished } = await runtime.service.waitDetailed(
+            owner,
+            args.ids.map(idOf),
+            seconds(args.timeoutSec, 60, 3000) * 1000,
+            controller.signal
+          )
+          const extra = otherFinished.length ? { otherFinished } : {}
+          if (ready.length) return data({ ready, ...extra })
+          return data({ ready, reason: controller.signal.reason ?? 'timeout', ...extra })
         } finally {
           context.signal?.removeEventListener('abort', onAbort)
           orchestrators.off('input', onInput)
