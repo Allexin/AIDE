@@ -235,7 +235,7 @@ class ViewerService {
     }
     // A page is shown whole: a range would cut its source, not the page.
     if (args.range && kind === 'html') throw new Error('"range" does not work on HTML pages.')
-    const range = kind === 'image' ? null : (args.range ?? null)
+    const range = kind === 'image' || kind === 'model3d' ? null : (args.range ?? null)
     const prepared = prepareShow(kind, current, baseFull, range)
     const shownAt = Date.now()
     const payloadMarks = args.marks === undefined ? null : args.marks === true ? [] : args.marks
@@ -423,7 +423,8 @@ class ViewerService {
     // A page reloads on any file it loaded, itself included; Markdown re-renders on its own
     // text through viewer:live and reloads only the images.
     const changed = fold(fullPath)
-    if (p.loadedFiles.has(changed) && (d.kind === 'html' || changed !== fold(d.absolute))) this.schedulePageReload(p)
+    if (p.loadedFiles.has(changed) && (d.kind === 'html' || d.kind === 'model3d' || changed !== fold(d.absolute))) this.schedulePageReload(p)
+    if (d.kind === 'model3d') return
     if (fold(fullPath) !== fold(d.absolute)) return
     const seq = p.lastShow.seq
     let live: ViewerLivePayload

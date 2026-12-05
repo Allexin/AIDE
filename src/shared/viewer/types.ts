@@ -3,7 +3,7 @@ import type { Mark } from './marks'
 
 /** What crosses between main and the viewer window (docs/file-viewer-spec.md). */
 
-export type ViewerKind = 'markdown' | 'image' | 'html' | 'text'
+export type ViewerKind = 'markdown' | 'image' | 'html' | 'text' | 'model3d'
 
 export interface ViewerReplyTab {
   available: boolean

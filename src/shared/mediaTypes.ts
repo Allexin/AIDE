@@ -3,13 +3,14 @@
  * binary/media viewer and the Folder Gallery column.
  */
 
-export type MediaKind = 'image' | 'svg' | 'audio' | 'video' | 'pdf'
+export type MediaKind = 'image' | 'svg' | 'audio' | 'video' | 'pdf' | 'model3d'
 export type FileViewKind = MediaKind | 'markdown' | 'binary' | 'text'
 export type GalleryMode = 'hidden' | 'shown' | 'auto'
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'ico'])
 const AUDIO_EXTS = new Set(['wav', 'mp3', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac'])
 const VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'ogv', 'mov'])
+const MODEL3D_EXTS = new Set(['glb', 'gltf', 'obj', 'stl', 'fbx', 'ply'])
 
 export function getFileExtension(filePath: string): string {
   const name = filePath.split(/[/\\]/).pop() ?? ''
@@ -26,12 +27,13 @@ export function getMediaKind(filePath: string): MediaKind | null {
   if (AUDIO_EXTS.has(ext)) return 'audio'
   if (VIDEO_EXTS.has(ext)) return 'video'
   if (ext === 'pdf') return 'pdf'
+  if (MODEL3D_EXTS.has(ext)) return 'model3d'
   return null
 }
 
-/** True for any binary media format (excludes SVG, which is editable XML). */
+/** True for any binary/3D media format (excludes SVG, which is editable XML). */
 export function isBinaryMediaKind(kind: MediaKind | null): boolean {
-  return kind === 'image' || kind === 'audio' || kind === 'video' || kind === 'pdf'
+  return kind === 'image' || kind === 'audio' || kind === 'video' || kind === 'pdf' || kind === 'model3d'
 }
 
 /** True for Markdown documents (dual Preview / Code mode in EditorPanel, does not trigger Gallery Auto mode). */

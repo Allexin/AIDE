@@ -2,6 +2,7 @@ import { realpathSync, statSync, readFileSync } from 'fs'
 import { extname, isAbsolute, relative, resolve, sep } from 'path'
 import { spawn } from 'child_process'
 import type { ViewerKind } from '../../shared/viewer/types'
+import { getMediaKind } from '../../shared/mediaTypes'
 
 /** File access for the viewer: containment, kinds, reading (docs/file-viewer-spec.md). */
 
@@ -24,6 +25,7 @@ export function viewerKind(path: string): ViewerKind {
   if (ext === '.md' || ext === '.markdown') return 'markdown'
   if (IMAGE_TYPES[ext]) return 'image'
   if (ext === '.html' || ext === '.htm') return 'html'
+  if (getMediaKind(path) === 'model3d') return 'model3d'
   return 'text'
 }
 
@@ -56,6 +58,7 @@ export function resolveProjectFile(projectPath: string, path: string): { absolut
 /** Text of a text file, a data URL of an image; throws on binary or oversized files. */
 export function readForView(absolute: string, kind: ViewerKind): string {
   const size = statSync(absolute).size
+  if (kind === 'model3d') return ''
   if (kind === 'image') {
     if (size > MAX_IMAGE_BYTES) throw new Error(`The image is larger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB.`)
     return `data:${IMAGE_TYPES[extname(absolute).toLowerCase()]};base64,${readFileSync(absolute).toString('base64')}`
@@ -68,6 +71,7 @@ export function readForView(absolute: string, kind: ViewerKind): string {
 
 /** `git show HEAD:<relPath>`; '' when the file is not in HEAD, null on other failures. */
 export function gitShowHead(projectPath: string, relPath: string, kind: ViewerKind): Promise<string | null> {
+  if (kind === 'model3d') return Promise.resolve(null)
   return new Promise((done) => {
     const proc = spawn('git', ['show', `HEAD:${relPath}`], { cwd: projectPath, windowsHide: true })
     const out: Buffer[] = []

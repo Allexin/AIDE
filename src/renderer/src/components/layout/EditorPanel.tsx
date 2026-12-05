@@ -414,7 +414,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         return mk === 'image' || mk === 'svg'
       })
     }
-    if (kind === 'audio' || kind === 'video') {
+    if (kind === 'audio' || kind === 'video' || kind === 'model3d') {
       return nodes.filter((n) => getMediaKind(n.name) === kind)
     }
     if (kind === 'markdown') {
@@ -557,7 +557,9 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         useEditorStore.getState().setCursorPosition(null)
         useEditorStore
           .getState()
-          .setCurrentLanguage(kind === 'pdf' ? 'PDF' : kind.charAt(0).toUpperCase() + kind.slice(1))
+          .setCurrentLanguage(
+            kind === 'pdf' ? 'PDF' : kind === 'model3d' ? '3D Model' : kind.charAt(0).toUpperCase() + kind.slice(1)
+          )
         return
       }
 

@@ -46,7 +46,14 @@ const TYPES: Record<string, string> = {
   '.ttf': 'font/ttf',
   '.otf': 'font/otf',
   '.wasm': 'application/wasm',
-  '.pdf': 'application/pdf'
+  '.pdf': 'application/pdf',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.obj': 'text/plain; charset=utf-8',
+  '.mtl': 'text/plain; charset=utf-8',
+  '.stl': 'model/stl',
+  '.fbx': 'application/octet-stream',
+  '.ply': 'application/octet-stream'
 }
 
 export function contentType(path: string): string {

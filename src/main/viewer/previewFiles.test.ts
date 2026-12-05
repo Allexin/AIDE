@@ -85,6 +85,9 @@ describe('content types and CSP', () => {
   it('knows the media of pages', () => {
     expect(contentType('a/B.MP3')).toBe('audio/mpeg')
     expect(contentType('x.html')).toMatch(/^text\/html/)
+    expect(contentType('models/hero.glb')).toBe('model/gltf-binary')
+    expect(contentType('models/scene.gltf')).toBe('model/gltf+json')
+    expect(contentType('models/part.stl')).toBe('model/stl')
     expect(contentType('x.unknown')).toBe('application/octet-stream')
   })
 

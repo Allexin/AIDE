@@ -89,19 +89,21 @@ export default function GalleryColumn(): React.ReactElement {
     return nodes.filter((n) => n.type === 'file')
   }, [selectedDir, dirContents])
 
-  const { audioFiles, imageFiles, videoFiles, otherFiles } = useMemo(() => {
+  const { audioFiles, imageFiles, videoFiles, modelFiles, otherFiles } = useMemo(() => {
     const audio: TreeNode[] = []
     const images: TreeNode[] = []
     const video: TreeNode[] = []
+    const models: TreeNode[] = []
     const other: TreeNode[] = []
     for (const f of files) {
       const kind = getMediaKind(f.name)
       if (kind === 'audio') audio.push(f)
       else if (kind === 'image' || kind === 'svg') images.push(f)
       else if (kind === 'video') video.push(f)
+      else if (kind === 'model3d') models.push(f)
       else other.push(f)
     }
-    return { audioFiles: audio, imageFiles: images, videoFiles: video, otherFiles: other }
+    return { audioFiles: audio, imageFiles: images, videoFiles: video, modelFiles: models, otherFiles: other }
   }, [files])
 
   // Stop audio if the currently playing track is no longer in this folder
@@ -652,6 +654,65 @@ export default function GalleryColumn(): React.ReactElement {
                       }}
                     >
                       ▶ {ext}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: '#cccccc',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      {node.name}
+                    </span>
+                  </div>
+                )
+              })}
+            </section>
+          )}
+
+          {/* 3D Models section */}
+          {modelFiles.length > 0 && (
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: '#9cdcfe', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+                3D Models ({modelFiles.length})
+              </span>
+              {modelFiles.map((node) => {
+                const isOpen = openFile === node.path
+                const ext = getFileExtension(node.name).toUpperCase()
+                return (
+                  <div
+                    key={node.path}
+                    title={node.name}
+                    draggable
+                    onDragStart={(e) => handleFileDragStart(e, node.path)}
+                    onContextMenu={(e) => handleFileContextMenu(e, node)}
+                    onDoubleClick={() => handleFileDoubleClick(node.path)}
+                    onClick={() => selectFile(node)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '4px 7px',
+                      borderRadius: 4,
+                      cursor: 'pointer',
+                      background: isOpen ? '#37373d' : '#2a2a2c',
+                      border: isOpen ? '1px solid #007acc' : '1px solid #353538'
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 600,
+                        color: '#4ec9b0',
+                        background: '#203632',
+                        borderRadius: 3,
+                        padding: '1px 5px',
+                        flexShrink: 0
+                      }}
+                    >
+                      ◆ {ext}
                     </span>
                     <span
                       style={{

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import DOMPurify from 'dompurify'
 import {
   buildPreviewUrl,
@@ -13,6 +13,8 @@ import { renderMermaid } from '../viewer/mermaid'
 import '../history/transcript.css'
 import '../viewer/viewer.css'
 import { useToastStore } from '../../store/useToastStore'
+
+const Model3DViewer = React.lazy(() => import('./Model3DViewer'))
 
 export type BinaryViewKind = Exclude<FileViewKind, 'text'>
 
@@ -641,6 +643,31 @@ export default function BinaryViewer({
           }}
         />
       </div>
+    )
+  }
+
+  if (kind === 'model3d') {
+    return (
+      <Suspense
+        fallback={
+          <div
+            style={{
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: '#1a1a1d',
+              color: '#cccccc',
+              fontSize: 13
+            }}
+          >
+            Loading 3D viewer…
+          </div>
+        }
+      >
+        <Model3DViewer url={url} fileName={fileName} />
+      </Suspense>
     )
   }
 

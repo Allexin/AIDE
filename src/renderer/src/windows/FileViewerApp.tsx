@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ViewerHistoryState, ViewerLivePayload, ViewerReplyTab, ViewerShowPayload } from '../../../shared/viewer/types'
 import { composeMessage, type ViewerComment } from '../../../shared/viewer/compose'
 import { DocumentView, type DisplaySpec } from '../components/viewer/DocumentView'
@@ -13,6 +13,8 @@ import '../components/viewer/viewer.css'
  * The file viewer window (docs/file-viewer-spec.md): what the agent showed with its changes
  * marked, live changes since the show, and comments sent back to the agent's tab.
  */
+
+const Model3DViewer = React.lazy(() => import('../components/editor/Model3DViewer'))
 
 const api = window.fileViewerApi
 
@@ -326,9 +328,17 @@ export default function FileViewerApp(): React.ReactElement {
   }
 
   const pageView = show?.kind === 'html' && view === 'rendered' && show.page !== null
+  const modelView = show?.kind === 'model3d'
+  const nonTextView = pageView || modelView
+  const modelUrl = useMemo(() => {
+    if (!show || show.kind !== 'model3d') return null
+    const fileName = show.relPath.split('/').pop() ?? show.relPath
+    return `${show.assetBase}${encodeURIComponent(fileName)}?v=${reloadKey}`
+  }, [show, reloadKey])
   const frozenChanged = (!liveOn && latestLive !== null && latestLive !== appliedLive) || pageStale
   const problem = appliedLive?.content === null ? appliedLive.problem : null
   const status = !show ? ''
+    : modelView ? '3D model'
     : pageView ? (liveMode ? 'Live: source changed since shown' : show.base === null ? 'No base' : show.base === show.shown ? 'No changes since the previous show' : 'Changed since the previous show: see Source')
     : seen ? (spec?.base === null ? 'Seen' : 'Live: changes since seen')
     : liveMode ? 'Live: changes since shown'
@@ -403,14 +413,14 @@ export default function FileViewerApp(): React.ReactElement {
           {show && <span className={`vw-status${liveMode ? ' live' : ''}`}>{status}</span>}
           {frozenChanged && <span className="vw-frozen">File changed</span>}
           {problem && <span className="vw-problem">{problem}</span>}
-          {show && !pageView && (
+          {show && !nonTextView && (
             <span className="vw-nav">
               <button disabled={stops === 0} onClick={() => goTo(stop - 1)} title="Previous change (Shift+F7)">‹</button>
               <span>{stops === 0 ? '0 of 0' : `${stop} of ${stops}`}</span>
               <button disabled={stops === 0} onClick={() => goTo(stop + 1)} title="Next change (F7)">›</button>
             </span>
           )}
-          {show && !pageView && <button disabled={stops === 0} onClick={markSeen} title="Clear the marks: changes from now on are marked against what you see now">Seen</button>}
+          {show && !nonTextView && <button disabled={stops === 0} onClick={markSeen} title="Clear the marks: changes from now on are marked against what you see now">Seen</button>}
           {pageView && (
             <>
               <button className={network ? 'vw-net on' : 'vw-net'} onClick={() => setNetwork((n) => !n)}
@@ -420,10 +430,13 @@ export default function FileViewerApp(): React.ReactElement {
               <button onClick={() => { setPageStale(false); setReloadKey((k) => k + 1) }} title="Reload the page">Reload</button>
             </>
           )}
-          {!pageView && <label className="vw-live" title="Show removed text. Uncheck to see only what is in the file now.">
+          {modelView && (
+            <button onClick={() => { setPageStale(false); setReloadKey((k) => k + 1) }} title="Reload the 3D model">Reload</button>
+          )}
+          {!nonTextView && <label className="vw-live" title="Show removed text. Uncheck to see only what is in the file now.">
             <input type="checkbox" checked={showRemoved} onChange={(e) => setShowRemoved(e.target.checked)} /> Removed
           </label>}
-          <label className="vw-live" title={pageView ? 'Reload the page when a file it loaded changes. Uncheck to keep it as it is.' : 'Update the view while the file changes. Uncheck to freeze it, e.g. to copy text.'}>
+          <label className="vw-live" title={nonTextView ? 'Reload when the file or its assets change. Uncheck to keep it as it is.' : 'Update the view while the file changes. Uncheck to freeze it, e.g. to copy text.'}>
             <input type="checkbox" checked={liveOn} onChange={(e) => toggleLive(e.target.checked)} /> Live
           </label>
           {(show?.kind === 'markdown' || show?.kind === 'html') && (
@@ -448,6 +461,14 @@ export default function FileViewerApp(): React.ReactElement {
           : pageView && show?.page
             ? <iframe key={`${reloadKey}-${network ? 'net' : 'off'}`} ref={frameRef} className="vp-frame" title={show.relPath}
                 sandbox="allow-scripts" allow="autoplay; fullscreen" src={network ? show.page.network : show.page.offline} />
+          : modelView && modelUrl && show
+            ? (
+              <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+                <Suspense fallback={<div className="vw-empty">Loading 3D viewer…</div>}>
+                  <Model3DViewer url={modelUrl} fileName={show.relPath.split('/').pop() ?? show.relPath} />
+                </Suspense>
+              </div>
+            )
           : spec
             ? <DocumentView ref={docRef} spec={spec} onMouseUp={onDocMouseUp} onMouseDown={() => setSelection(null)} />
             : <div className="vw-empty">No files in viewer history yet.</div>}
