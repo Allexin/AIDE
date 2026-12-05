@@ -137,8 +137,11 @@ export function buildOpenCodeConfigContent(mcpServers: string[], resultTool?: Re
 export function promptWithResultTool(options: Pick<HeadlessRunOptions, 'prompt' | 'systemAppend'>, resultTool: ResultTool): string {
   const prompt = options.systemAppend ? `${options.systemAppend}\n\n---\n\n${options.prompt}` : options.prompt
   return prompt + '\n\n---\n\n'
-    + `When you are done, submit your final answer by calling the tool \`submit_result\` of the MCP server \`${resultTool.serverName}\`: its parameters are the required answer format. `
-    + 'If it reports problems, correct the answer and call it again. Once it accepts the answer, end your turn. Do not write the answer as JSON in a message.'
+    + '## How to finish this step\n\n'
+    + '1. Complete all required work first. Do NOT call `submit_result` until you are completely finished.\n'
+    + `2. When all work is done, submit the required report once by calling the tool \`submit_result\` of the MCP server \`${resultTool.serverName}\` (its parameters are the required output schema; do not print the JSON in a text message instead).\n`
+    + '3. If `submit_result` reports validation errors, fix the parameters and call it again.\n'
+    + '4. As soon as `submit_result` accepts the answer, stop immediately: do NOT call `submit_result` or any other tool again, and end your turn with a brief plain-text confirmation (or nothing).'
 }
 
 // ── Invocation ────────────────────────────────────────────────────────────────
@@ -200,6 +203,7 @@ export const openCodeHeadless: HeadlessCapability = {
     let fatal: string | null = null
     let limit: string | null = null
     let emptySteps = 0
+    let stoppedAfterSubmit = false
     const startedAt = Date.now()
     const resultTool = options.outputSchema ? options.resultTool : undefined
 
@@ -227,6 +231,11 @@ export const openCodeHeadless: HeadlessCapability = {
         }
         // Each retry of a failing provider call is a new step_start with nothing after it.
         if (event.type === 'step_start') {
+          if (!stoppedAfterSubmit && resultTool?.submitted() !== undefined) {
+            stoppedAfterSubmit = true
+            void handle.cancel()
+            return
+          }
           emptySteps++
           if (emptySteps >= RETRIES_BEFORE_LIMIT && sessionId && !limit) {
             const retry = readOpenCodeRetry(sessionId)
@@ -247,6 +256,10 @@ export const openCodeHeadless: HeadlessCapability = {
         }
         const blocks = openCodePartBlocks(part)
         if (blocks.length > 0) options.onEntry?.({ role: 'assistant', blocks })
+        if (event.type === 'step_finish' && !stoppedAfterSubmit && resultTool?.submitted() !== undefined) {
+          stoppedAfterSubmit = true
+          void handle.cancel()
+        }
       }
     })
 
@@ -254,7 +267,7 @@ export const openCodeHeadless: HeadlessCapability = {
       const costUsd = (sessionId ? readOpenCodeRunCost(sessionId, startedAt) : null) ?? streamedCost
       const base: HeadlessResult = { ok: false, sessionId, structured: null, finalText: finalText || null, costUsd, warnings, error: null }
       if (limit) return { ...base, error: { code: 'limit', message: limit } }
-      const exitError = processError(exit, 'OpenCode')
+      const exitError = stoppedAfterSubmit ? null : processError(exit, 'OpenCode')
       if (exitError && !isClassifiedFailure(exitError)) return { ...base, error: exitError }
       const failure = fatal ? { code: classifyFailure(fatal), message: fatal } : exitError
       const submitted = resultTool?.submitted()

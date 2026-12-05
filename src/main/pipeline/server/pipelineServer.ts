@@ -56,13 +56,13 @@ interface OpenChannel {
 function resultTool(schema: JsonSchema, record: (answer: unknown) => void): ToolDefinition {
   return {
     name: 'submit_result',
-    description: 'Submit the final answer of this pipeline step. Its parameters are the required answer format. Call it once you are done; if it reports problems, correct the answer and call it again.',
+    description: 'Submit the final report of this pipeline step once all required work is finished. Its parameters are the required answer format. Call it once at the very end; if it reports validation errors, correct the parameters and call it again. Once accepted, do not call it again.',
     inputSchema: schema,
     handler: (args) => {
       const errors = validateAgainstSchema(args, schema)
       if (errors.length > 0) return { text: `The answer does not match the required format: ${errors.join('; ')}. Call submit_result again with a corrected answer.`, isError: true }
       record(args)
-      return { text: 'Answer recorded. The step is complete: end your turn now.' }
+      return { text: 'Answer recorded. The step is complete: do not call submit_result or any other tool again, and end your turn now.' }
     }
   }
 }

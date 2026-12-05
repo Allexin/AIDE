@@ -247,7 +247,7 @@ function iterationResults(tree: MachineTree, loops: TreeBlock[], current: string
 
 export function outputContract(schemaName: string, schema: Record<string, unknown>): string {
   return [
-    `Your final answer must be a single JSON object matching the "${schemaName}" schema below. AIDE parses it to decide the next step; prose outside the JSON is ignored.`,
+    `When all of your work for this step is finished, report the result as a JSON object matching the "${schemaName}" schema below. AIDE uses it to decide the next step; prose outside it is ignored.`,
     '```json',
     JSON.stringify(schema, null, 2),
     '```'

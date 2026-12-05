@@ -19,8 +19,15 @@ interface Shim {
   notifications: Record<string, unknown>[]
 }
 
+function shimEnv(runtimeDir: string, extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.AIDE_PROJECT
+  delete env.AIDE_TAB_ID
+  return { ...env, AIDE_RUNTIME_DIR: runtimeDir, ...extraEnv }
+}
+
 function startShim(cwd: string, runtimeDir: string, args: string[] = ['mcp'], extraEnv: Record<string, string> = {}): Shim {
-  const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: { ...process.env, AIDE_RUNTIME_DIR: runtimeDir, ...extraEnv } })
+  const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: shimEnv(runtimeDir, extraEnv) })
   const waiting = new Map<unknown, (value: Record<string, unknown>) => void>()
   const notifications: Record<string, unknown>[] = []
   createInterface({ input: child.stdout }).on('line', (line) => {
@@ -45,7 +52,7 @@ function startShim(cwd: string, runtimeDir: string, args: string[] = ['mcp'], ex
 
 function runFeed(cwd: string, runtimeDir: string, args: string[]): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: { ...process.env, AIDE_RUNTIME_DIR: runtimeDir } })
+    const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: shimEnv(runtimeDir) })
     let stdout = ''
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.on('close', (code) => resolveRun({ code, stdout }))
@@ -165,7 +172,7 @@ describe('pipeline server + stdio shim', () => {
   })
 
   async function streamLines(args: string[], emitLive: () => void, count: number, cwd: string = project): Promise<Array<Record<string, unknown>>> {
-    const child = spawn(process.execPath, [SHIM, 'events', ...args], { cwd, env: { ...process.env, AIDE_RUNTIME_DIR: runtimeDir } })
+    const child = spawn(process.execPath, [SHIM, 'events', ...args], { cwd, env: shimEnv(runtimeDir) })
     const lines: Array<Record<string, unknown>> = []
     await new Promise<void>((resolveLines) => {
       createInterface({ input: child.stdout }).on('line', (line) => {

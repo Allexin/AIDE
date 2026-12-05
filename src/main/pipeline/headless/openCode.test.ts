@@ -115,8 +115,10 @@ describe('opencode headless adapter', () => {
     expect(config.mcp.aide).toMatchObject({ enabled: false })
     expect(config.mcp.aide_step).toEqual({ type: 'remote', url: 'http://127.0.0.1:1/step', headers: { 'x-aide-step': 's1' }, oauth: false, enabled: true })
     const prompt = promptWithResultTool({ prompt: 'do the thing', systemAppend: 'You are a reviewer.' }, tool)
-    expect(prompt.startsWith('You are a reviewer.\n\n---\n\ndo the thing\n\n---\n\nWhen you are done')).toBe(true)
+    expect(prompt.startsWith('You are a reviewer.\n\n---\n\ndo the thing\n\n---\n\n## How to finish this step')).toBe(true)
     expect(prompt).toContain('tool `submit_result` of the MCP server `aide_step`')
+    expect(prompt).toContain('Do NOT call `submit_result` until you are completely finished')
+    expect(prompt).toContain('do NOT call `submit_result` or any other tool again')
     expect(prompt).not.toContain('JSON Schema')
   })
 
@@ -144,6 +146,21 @@ describe('opencode headless adapter', () => {
     expect(unanswered.error).toMatchObject({ code: 'unavailable', message: reset })
     const limited = await openCodeHeadless.run(options([line({ type: 'error', sessionID: SID, error: { type: 'provider.quota', message: 'quota exceeded' } })], { outputSchema: { type: 'object' }, resultTool: tool({ verdict: 'accept' }) })).result
     expect(limited.error?.code).toBe('limit')
+  })
+
+  it('stops OpenCode cleanly on step_finish once the result tool accepted an answer', async () => {
+    let answer: unknown = undefined
+    const tool: ResultTool = { serverName: 'aide_step', url: 'http://127.0.0.1:1/step', headers: {}, submitted: () => answer }
+    const result = await openCodeHeadless.run({
+      ...options([
+        line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+        line(toolEvent('c1', 'aide_step_submit_result', { verdict: 'accept' }, 'Answer recorded.')),
+        line(stepFinish(0.015)),
+        { sleep: 60_000 }
+      ], { outputSchema: { type: 'object' }, resultTool: tool }),
+      onEntry: () => { answer = { verdict: 'accept' } }
+    }).result
+    expect(result).toMatchObject({ ok: true, error: null, structured: { verdict: 'accept' }, costUsd: 0.015, warnings: [] })
   })
 
   it('prepends role instructions and appends the output schema', () => {
