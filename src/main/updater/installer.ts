@@ -307,6 +307,15 @@ export function listLinuxAppImageProcesses(
 
 export const STAGING_PREFIX = 'staging-'
 export const APPLY_CONFIG = 'apply.json'
+/**
+ * PowerShell launcher command used on Windows to spawn `apply-update.ps1` detached with a hidden console.
+ * Spawning `powershell.exe` directly with Node's `detached: true` sets `DETACHED_PROCESS` (no console),
+ * causing Windows PowerShell 5.1 to exit immediately with code 0 without executing `-File`.
+ * Paths are passed via env vars (`AIDE_UPDATE_PS`, `AIDE_UPDATE_SCRIPT`, `AIDE_UPDATE_CONFIG`, `AIDE_UPDATE_DIR`).
+ */
+export const WINDOWS_HELPER_LAUNCH_COMMAND =
+  'Start-Process -FilePath $env:AIDE_UPDATE_PS -WorkingDirectory $env:AIDE_UPDATE_DIR -WindowStyle Hidden ' +
+  '-ArgumentList (\'-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "\' + $env:AIDE_UPDATE_SCRIPT + \'" -ConfigPath "\' + $env:AIDE_UPDATE_CONFIG + \'"\')'
 const STARTED_MARKER = 'started'
 const RESULT_FILE = 'result.json'
 const HELPER_LOG = 'helper.log'
@@ -354,6 +363,23 @@ function isHelperAlive(updateDir: string, isAlive: (pid: number) => boolean): bo
     return Number.isInteger(pid) && pid > 0 && isAlive(pid)
   } catch {
     return false
+  }
+}
+
+/**
+ * Remove a file or directory without Electron's asar fs wrapper intercepting `.asar` files.
+ * Electron patches `fs` so `.asar` archives look like read-only virtual directories, causing
+ * `rmSync(..., { recursive: true })` to fail with `ENOTEMPTY` on staged/old builds containing `app.asar`.
+ */
+export function rmSyncNoAsar(target: string, options?: Parameters<typeof rmSync>[1]): void {
+  const proc = process as { noAsar?: boolean }
+  const prev = proc.noAsar
+  proc.noAsar = true
+  try {
+    rmSync(target, options)
+  } finally {
+    if (prev === undefined) delete proc.noAsar
+    else proc.noAsar = prev
   }
 }
 
@@ -409,14 +435,14 @@ export function settleUpdateFolder(
       // Replacement already wrote `started` and the helper is still finalizing result.json.
       return {}
     }
-    rmSync(updateDir, { recursive: true, force: true })
+    rmSyncNoAsar(updateDir, { recursive: true, force: true })
     return settled
   }
 
   for (const name of readdirSync(updateDir)) {
     const pid = name.startsWith(STAGING_PREFIX) ? Number(name.slice(STAGING_PREFIX.length)) : NaN
-    if (!Number.isInteger(pid) || !isAlive(pid)) rmSync(join(updateDir, name), { recursive: true, force: true })
+    if (!Number.isInteger(pid) || !isAlive(pid)) rmSyncNoAsar(join(updateDir, name), { recursive: true, force: true })
   }
-  if (readdirSync(updateDir).length === 0) rmSync(updateDir, { recursive: true, force: true })
+  if (readdirSync(updateDir).length === 0) rmSyncNoAsar(updateDir, { recursive: true, force: true })
   return {}
 }

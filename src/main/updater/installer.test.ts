@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   detectAppImageExtractAndRun, downloadFile, findBuildRoot, findChecksum, isSelfUpdateSupported,
   listLinuxAppImageProcesses, otherInstances, parseProcCmdline, parseProcEnviron, resolveUpdateDir,
-  selectInstallAssets, settleUpdateFolder
+  rmSyncNoAsar, selectInstallAssets, settleUpdateFolder
 } from './installer'
 
 const BASE = 'https://github.com/Allexin/AIDE/releases/download/v1.2.3/'
@@ -355,5 +355,23 @@ describe('settleUpdateFolder', () => {
     // Once the helper is dead without result.json, the folder is cleaned up.
     expect(settleUpdateFolder(linuxUpdate, dead, { appImagePath: '/home/user/AIDE.AppImage' })).toEqual({})
     expect(existsSync(linuxUpdate)).toBe(false)
+  })
+
+  it('rmSyncNoAsar deletes directories cleanly and restores process.noAsar', () => {
+    const proc = process as { noAsar?: boolean }
+    const hadNoAsar = 'noAsar' in proc
+    const prev = proc.noAsar
+    try {
+      proc.noAsar = false
+      const staged = join(dir, 'staged')
+      mkdirSync(join(staged, 'resources'), { recursive: true })
+      writeFileSync(join(staged, 'resources', 'app.asar'), 'fake-asar')
+      rmSyncNoAsar(staged, { recursive: true, force: true })
+      expect(existsSync(staged)).toBe(false)
+      expect(proc.noAsar).toBe(false)
+    } finally {
+      if (!hadNoAsar) delete proc.noAsar
+      else proc.noAsar = prev
+    }
   })
 })

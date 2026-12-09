@@ -1,14 +1,14 @@
 import { app, BrowserWindow, net } from 'electron'
-import { execFile, spawn } from 'child_process'
+import { execFile, spawn, spawnSync } from 'child_process'
 import { randomBytes } from 'crypto'
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { logEvent } from '../diagnostics'
 import { pipelineManager, planService } from '../pipeline'
 import { getRunningCount } from '../toolbar/processManager'
 import {
-  APPLY_CONFIG, STAGING_PREFIX, detectAppImageExtractAndRun, downloadFile, findBuildRoot, findChecksum,
-  isSelfUpdateSupported, listLinuxAppImageProcesses, otherInstances, resolveUpdateDir, safeRealpath,
+  APPLY_CONFIG, STAGING_PREFIX, WINDOWS_HELPER_LAUNCH_COMMAND, detectAppImageExtractAndRun, downloadFile, findBuildRoot, findChecksum,
+  isSelfUpdateSupported, listLinuxAppImageProcesses, otherInstances, resolveUpdateDir, rmSyncNoAsar, safeRealpath,
   settleUpdateFolder, type AideProcess, type InstallAssets
 } from './installer'
 
@@ -197,7 +197,7 @@ async function download(version: string, assets: InstallAssets, controller: Abor
       }
     }
 
-    rmSync(staging, { recursive: true, force: true })
+    rmSyncNoAsar(staging, { recursive: true, force: true })
     mkdirSync(staging, { recursive: true })
 
     const checksums = await net.fetch(assets.checksums.url, { signal: controller.signal })
@@ -230,14 +230,14 @@ async function download(version: string, assets: InstallAssets, controller: Abor
       await unpack(archive, unpacked, controller.signal)
       const build = findBuildRoot(unpacked, basename(process.execPath))
       if (!build) throw new Error('The downloaded archive does not contain an AIDE build.')
-      rmSync(archive, { force: true })
+      rmSyncNoAsar(archive, { force: true })
       stagedBuild = build
     }
 
     setState({ phase: 'ready' })
     logEvent('self-update-staged', { version })
   } catch (err) {
-    rmSync(staging, { recursive: true, force: true })
+    rmSyncNoAsar(staging, { recursive: true, force: true })
     if (controller.signal.aborted) {
       setState({ phase: 'idle', version: null, received: 0, total: null })
     } else {
@@ -268,7 +268,7 @@ export function cancelInstall(): void {
     return
   }
   if (state.phase === 'ready' || state.phase === 'failed') {
-    rmSync(stagingDir(), { recursive: true, force: true })
+    rmSyncNoAsar(stagingDir(), { recursive: true, force: true })
     stagedBuild = null
     setState({ phase: 'idle', version: null, received: 0, total: null, error: null })
   }
@@ -312,7 +312,7 @@ function startHelper(build: string): void {
   const dir = updateDir()
   mkdirSync(dir, { recursive: true })
   for (const leftover of ['started', 'result.json', 'old', 'helper.log', 'helper.pid']) {
-    rmSync(join(dir, leftover), { recursive: true, force: true })
+    rmSyncNoAsar(join(dir, leftover), { recursive: true, force: true })
   }
 
   if (isLinuxAppImage()) {
@@ -335,14 +335,24 @@ function startHelper(build: string): void {
   }), 'utf8')
 
   const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-ConfigPath', config], {
+  const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_HELPER_LAUNCH_COMMAND], {
     cwd: dir,
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true
+    stdio: 'pipe',
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: PROCESS_LIST_TIMEOUT_MS,
+    env: {
+      ...process.env,
+      AIDE_UPDATE_PS: powershell,
+      AIDE_UPDATE_SCRIPT: script,
+      AIDE_UPDATE_CONFIG: config,
+      AIDE_UPDATE_DIR: dir
+    }
   })
-  child.on('error', (err) => { logEvent('self-update-helper-failed', { message: err.message }, 'warn') })
-  child.unref()
+  if (result.error || result.status !== 0) {
+    const message = result.error?.message || result.stderr?.trim() || `exit code ${result.status}`
+    logEvent('self-update-helper-failed', { message }, 'warn')
+  }
 }
 
 function startHelperLinux(dir: string, stagedAppImage: string): void {

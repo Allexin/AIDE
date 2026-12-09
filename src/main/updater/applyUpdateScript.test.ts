@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { WINDOWS_HELPER_LAUNCH_COMMAND } from './installer'
 
 // The real helper against a fake install folder: a copy of cmd.exe stands in for AIDE.exe on Windows,
 // and fake executable shell scripts stand in for the AppImage on Linux.
@@ -112,6 +113,38 @@ describe.runIf(process.platform === 'win32')('apply-update.ps1', () => {
     expect(result().ok).toBe(true)
     expect(marker('resources/version.txt')).toBe('new')
     return exited
+  }, 60_000)
+
+  it('survives parent exit and swaps the build when launched via WINDOWS_HELPER_LAUNCH_COMMAND', async () => {
+    const configPath = config(['/c', `echo 1> ${join(update, 'started')}`])
+    const psExe = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const launcher = spawnSync(process.execPath, [
+      '-e',
+      'const { spawnSync } = require("child_process"); const r = spawnSync(process.env.AIDE_UPDATE_PS, ["-NoProfile", "-NonInteractive", "-Command", process.env.LAUNCH_CMD], { cwd: process.env.AIDE_UPDATE_DIR, stdio: "pipe", encoding: "utf8", windowsHide: true }); if (r.status !== 0) { console.error(r.stderr); process.exit(r.status || 1); } process.exit(0);'
+    ], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        LAUNCH_CMD: WINDOWS_HELPER_LAUNCH_COMMAND,
+        AIDE_UPDATE_PS: psExe,
+        AIDE_UPDATE_SCRIPT: SCRIPT,
+        AIDE_UPDATE_CONFIG: configPath,
+        AIDE_UPDATE_DIR: update
+      }
+    })
+    expect(launcher.stderr).toBe('')
+    expect(launcher.status).toBe(0)
+
+    const resultPath = join(update, 'result.json')
+    const deadline = Date.now() + 20_000
+    while (!existsSync(resultPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    expect(existsSync(resultPath)).toBe(true)
+    expect(result().ok).toBe(true)
+    expect(marker('resources/version.txt')).toBe('new')
+    expect(existsSync(join(update, 'old'))).toBe(false)
   }, 60_000)
 })
 
