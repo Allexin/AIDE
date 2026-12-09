@@ -56,7 +56,7 @@ describe('feature switches in the MCP server', () => {
     // Compact leading index must fit within Codex CLI's ~250-char deferred namespace preview
     // while keeping every enabled domain visible before truncation.
     const preview = instructions.slice(0, 240)
-    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'agent_list', 'agent_spawn']) {
+    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'app_*', 'agent_list', 'agent_spawn']) {
       expect(preview).toContain(token)
     }
   })
@@ -119,7 +119,7 @@ describe('feature switches in the MCP server', () => {
     const mcp = server((projectPath) => projectPath === 'a' ? { pipelines: false, plans: false, agents: false } : ALL_FEATURES_ON)
     const a = await session(mcp, 'a')
     const b = await session(mcp, 'b')
-    expect(a.tools).toEqual(['toolbar_guide', 'aide_guide', 'view_show'])
+    expect(a.tools).toEqual(['toolbar_guide', 'aide_guide', 'view_show', 'app_list', 'app_attach', 'app_call', 'app_detach'])
     expect(b.tools.length).toBeGreaterThan(20)
     expect(b.instructions).toContain('pipeline_hello')
   })

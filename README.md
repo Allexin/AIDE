@@ -118,6 +118,7 @@ Missing yours? Ask your agent to add itself to AIDE: there is a [step-by-step gu
 <summary><b>More</b>: remote access, updates, diagnostics</summary>
 
 - **Remote access**: continue a session from a phone, tablet or any browser via a QR code ([`docs/remote-access.md`](docs/remote-access.md))
+- **External app access points**: connect any local desktop or web app bidirectionally to an agent tab without per-CLI MCP setup ([`docs/external-app-access-points.md`](docs/external-app-access-points.md))
 - **Updates**: in-app update check against GitHub releases
 - **Crash diagnostics**: an event trail that survives a crash ([`docs/crash-diagnostics.md`](docs/crash-diagnostics.md))
 - **Unreal Engine** project discovery

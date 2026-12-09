@@ -31,6 +31,7 @@ import { ptyRegistry } from '../pty/registry'
 import { tabActivity } from '../pty/tabActivity'
 import { AgentMessagingService } from '../agents/agentMessaging'
 import { SubagentService, type SubagentOwner } from '../agents/subagents'
+import { AppEndpointService } from '../apps/appEndpoints'
 import type { TabSubagentsState } from '../../shared/subagentTypes'
 import { PeerStore, REMOTE_PEERS_FILENAME } from '../remote/peerStore'
 import { addFsChangeObserver } from '../filetree/watcher'
@@ -46,6 +47,7 @@ import { PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureName } from
 
 
 let launcherPath = ''
+let detachAppEndpointsActivity: (() => void) | null = null
 
 function activeHeadlessTools() {
   const activated = new Set(getActivatedTools())
@@ -120,6 +122,13 @@ export const agentMessaging = new AgentMessagingService({
   peerStore
 })
 
+/** External App Access Points discovery, ownership, and reverse input delivery. */
+export const appEndpoints = new AppEndpointService({
+  managers: () => ptyRegistry.values(),
+  runtimeDir,
+  localPort: () => pipelineServer.getPort()
+})
+
 export const subagents = new SubagentService(
   (projectPath) => getProjectUserPath(projectPath, 'subagents'),
   (cli, options) => {
@@ -191,6 +200,7 @@ export async function startPipelineServer(): Promise<void> {
   new AccountPool(pipelineManager).attach()
   new EventRelay(pipelineManager).attach()
   agentMessaging.attach()
+  detachAppEndpointsActivity = appEndpoints.attach()
   try {
     launcherPath = writeLauncher(runtimeDir(), process.execPath, shimPath())
     await pipelineServer.start({
@@ -201,6 +211,7 @@ export async function startPipelineServer(): Promise<void> {
         list: () => agentMessaging.listLocal(),
         send: (req) => agentMessaging.deliverLocal(req)
       },
+      appSendHandler: (authHeader, rawBody) => appEndpoints.handleIncomingSend(authHeader, rawBody),
       // A feature switched off in Settings leaves its part out.
       instructions: (context) => {
         const features = projectFeatures(context.projectPath)
@@ -242,6 +253,12 @@ export async function startPipelineServer(): Promise<void> {
               return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
             },
             enabledClis: () => activeHeadlessTools().map((tool) => tool.id)
+          },
+          apps: {
+            list: (projectPath, tabId) => appEndpoints.listApps(projectPath, tabId),
+            attach: (projectPath, tabId, id, force) => appEndpoints.attachApp(projectPath, tabId, id, force),
+            call: (projectPath, tabId, action, args, appId) => appEndpoints.callAction(projectPath, tabId, action, args, appId),
+            detach: (projectPath, tabId, appId) => appEndpoints.detachApp(projectPath, tabId, appId)
           }
         }))
       }
@@ -276,6 +293,9 @@ export async function stopPipelineServer(): Promise<void> {
   tabActivity.off('forget', forgetSubagents)
   tabActivity.off('draft-changed', onSubagentTabActivity)
   tabActivity.off('idle', onSubagentTabActivity)
+  detachAppEndpointsActivity?.()
+  detachAppEndpointsActivity = null
+  await appEndpoints.shutdown()
   planService.prepareShutdown()
   pipelineManager.prepareShutdown()
   killAllProcessTreesSync()
@@ -319,6 +339,7 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
     planService.forget(projectPath)
     pipelineManager.forget(projectPath)
     orchestrators.forgetProject(projectPath)
+    void appEndpoints.detachProject(projectPath)
     pipelineServer.unregisterProject(projectPath)
   }
 }

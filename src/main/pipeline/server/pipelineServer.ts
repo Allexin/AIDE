@@ -9,6 +9,7 @@ import { validateAgainstSchema } from '../engine/schema'
 import type { JsonSchema } from '../engine/types'
 import type { ResultTool } from '../headless/types'
 import type { AgentDeliverRequest, AgentInfo, AgentSendResult } from '../../agents/agentMessaging'
+import type { AppIncomingSendResult } from '../../apps/appEndpoints'
 import { pruneStaleRuntimes, removeAllProjectRuntimes, removeProjectRuntime, writeProjectRuntime } from './runtimeFiles'
 
 /**
@@ -39,6 +40,8 @@ export interface PipelineServerOptions {
     list: () => AgentInfo[]
     send: (req: AgentDeliverRequest) => Promise<AgentSendResult>
   }
+  /** Reverse channel for attached external apps (POST /apps/send with Bearer sendToken). */
+  appSendHandler?: (authHeader: string | undefined, rawBody: string) => Promise<AppIncomingSendResult>
 }
 
 /** MCP server name of a step's result channel. */
@@ -197,6 +200,10 @@ export class PipelineServer {
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (req.method === 'POST' && url.pathname === '/apps/send') {
+        await this.handleAppSend(req, res)
+        return
+      }
       const projectPath = this.authorized(req)
       if (!projectPath) {
         res.writeHead(403, { 'content-type': 'text/plain' }).end('Forbidden')
@@ -423,6 +430,28 @@ export class PipelineServer {
     }
     const result = await handlers.send(payload as AgentDeliverRequest)
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result))
+  }
+
+  private async handleAppSend(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const handler = this.options?.appSendHandler
+    if (!handler) {
+      res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'External app endpoint is not available.' }))
+      return
+    }
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length
+      if (size > MAX_BODY_BYTES) {
+        res.writeHead(413, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'Payload too large.' }))
+        return
+      }
+      chunks.push(chunk as Buffer)
+    }
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined
+    const result = await handler(authHeader, rawBody)
+    res.writeHead(result.httpStatus, { 'content-type': 'application/json' }).end(JSON.stringify(result.body))
   }
 }
 

@@ -14,6 +14,7 @@ import { EventEmitter } from 'events'
  *
  * Emits:
  *   'idle' (tabId)           — when a tab becomes idle
+ *   'busy' (tabId)           — when an idle tab becomes busy
  *   'draft-cleared' (tabId)  — when a tab's non-whitespace draft becomes empty
  *   'draft-changed' (tabId, hasDraft) — when a tab's hasUserDraft flips
  *   'forget' (tabId)         — when a tab is closed / forgotten
@@ -189,7 +190,8 @@ class TabActivity extends EventEmitter {
   }
 
   markBusy(tabId: string): void {
-    this.idle.delete(tabId)
+    if (!this.idle.delete(tabId)) return
+    this.emit('busy', tabId)
   }
 
   /** Data written to a tab by the user; a submit makes it busy, typing tracks unsent draft text. */

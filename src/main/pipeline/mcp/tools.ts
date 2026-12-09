@@ -11,6 +11,7 @@ import { buildPlanTools } from './planTools'
 import { buildViewTools, type ViewToolEnvironment } from './viewTools'
 import { buildAgentTools, type AgentToolEnvironment } from './agentTools'
 import { buildSubagentTools, type SubagentToolEnvironment } from './subagentTools'
+import { buildAppTools, type AppToolEnvironment } from './appTools'
 import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, toolFeature, type FeatureSet } from '../../../shared/features'
 
 /**
@@ -56,6 +57,8 @@ export interface ToolEnvironment {
   /** Inter-agent messaging (`agent_list`, `agent_send`). */
   agents?: AgentToolEnvironment
   subagents?: SubagentToolEnvironment
+  /** External app access points (`app_list`, `app_attach`, `app_call`, `app_detach`). */
+  apps?: AppToolEnvironment
 }
 
 export const ORCHESTRATOR_RULES = [
@@ -108,6 +111,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.plans ? ['plans (plan_*)'] : []),
     ...(features.pipelines ? ['pipelines (pipeline_*)'] : []),
     'file viewer (view_show)',
+    'external apps (app_*)',
     ...(features.agents ? ['agent tabs (agent_list, agent_send)', 'subagents (agent_spawn)'] : [])
   ]
   const intro = [
@@ -116,7 +120,8 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; plan_guide says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
     ...(features.agents ? ['Subagents (agent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use agent_wait for results.'] : []),
-    'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.'
+    'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.',
+    'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
   ].join(' ')
   const guides = [
     ...(features.pipelines ? ['pipeline_guide (writing machines)'] : []),
@@ -560,7 +565,8 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     })),
     ...buildViewTools(() => ({ show: env().viewShow })),
     ...buildAgentTools(() => env().agents ?? {}),
-    ...buildSubagentTools(() => env().subagents)
+    ...buildSubagentTools(() => env().subagents),
+    ...buildAppTools(() => env().apps ?? {})
   )
   // Feature switches: the tools of a feature that is off are not offered, and plan_run says
   // up front that it cannot run while pipelines are off.
