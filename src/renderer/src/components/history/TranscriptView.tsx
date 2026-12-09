@@ -25,11 +25,33 @@ export function TranscriptView({ entries, toolName, loading = false, resetKey }:
   const atBottomRef = useRef(true)
   const openRef = useRef(new Set<string>())
   const [, setOpenVersion] = useState(0)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; hasSelection: boolean } | null>(null)
+  const [copiedVisible, setCopiedVisible] = useState(false)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     atBottomRef.current = true
     openRef.current = new Set()
+    setContextMenu(null)
   }, [resetKey])
+
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current)
+  }, [])
+
+  const showCopied = useCallback(() => {
+    setCopiedVisible(true)
+    if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current)
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = null
+      setCopiedVisible(false)
+    }, 1400)
+  }, [])
+
+  const copyText = useCallback((text: string) => {
+    if (!text) return
+    void navigator.clipboard.writeText(text).then(() => showCopied())
+  }, [showCopied])
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -59,16 +81,39 @@ export function TranscriptView({ entries, toolName, loading = false, resetKey }:
   const onScroll = (): void => {
     const element = scrollRef.current
     if (element) atBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_THRESHOLD_PX
+    setContextMenu(null)
   }
 
-  // Links open in the external browser (the window's open handler does that);
-  // anything else, e.g. relative file links, must not navigate the window.
+  // Handle code-block copy buttons and links (external browser only;
+  // relative file links must not navigate the window).
   const onClick = (event: React.MouseEvent): void => {
-    const anchor = (event.target as HTMLElement).closest('a')
+    const target = event.target as HTMLElement
+    const copyBtn = target.closest('.md-code-copy')
+    if (copyBtn) {
+      event.preventDefault()
+      event.stopPropagation()
+      const code = copyBtn.closest('.md-code-wrap')?.querySelector('pre.md-code > code')?.textContent ?? ''
+      copyText(code)
+      return
+    }
+    const anchor = target.closest('a')
     if (!anchor) return
     event.preventDefault()
     const href = anchor.getAttribute('href') ?? ''
     if (/^https?:\/\//i.test(href)) window.open(href, '_blank')
+  }
+
+  const onContextMenu = (event: React.MouseEvent): void => {
+    event.preventDefault()
+    const sel = window.getSelection()
+    const hasSelection = !!(sel && !sel.isCollapsed && sel.toString().length > 0)
+    setContextMenu({ x: event.clientX, y: event.clientY, hasSelection })
+  }
+
+  const handleContextCopy = (): void => {
+    const text = window.getSelection()?.toString() ?? ''
+    setContextMenu(null)
+    copyText(text)
   }
 
   const body = loading
@@ -80,17 +125,31 @@ export function TranscriptView({ entries, toolName, loading = false, resetKey }:
           const row = rows[item.index]
           return <div key={item.key} data-index={item.index} ref={virtualizer.measureElement}
             style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${item.start}px)` }}>
-            <Row row={row} toolName={toolName} open={openRef.current.has(row.key)} toggle={toggle} />
+            <Row row={row} toolName={toolName} open={openRef.current.has(row.key)} toggle={toggle} onCopy={copyText} />
           </div>
         })}
       </div>
 
-  return <div style={{ flex: '1 1 0', height: '100%', minHeight: 0, position: 'relative', display: 'flex', flexDirection: 'column' }}>
-    <div ref={scrollRef} onScroll={onScroll} onClick={onClick}
+  return <div className="tx-root" style={{ flex: '1 1 0', height: '100%', minHeight: 0, position: 'relative', display: 'flex', flexDirection: 'column' }}>
+    <div ref={scrollRef} onScroll={onScroll} onClick={onClick} onContextMenu={onContextMenu}
       style={{ flex: '1 1 0', minHeight: 0, overflowX: 'hidden', overflowY: 'auto', overscrollBehavior: 'contain', userSelect: 'text' }}>
       {body}
     </div>
-    {!loading && rows.length > 0 && <CopyButton getText={() => transcriptToMarkdown(rows, toolName)} />}
+    {!loading && rows.length > 0 && <CopyButton onClick={() => copyText(transcriptToMarkdown(rows, toolName))} />}
+    {contextMenu && (
+      <TranscriptContextMenu
+        x={contextMenu.x}
+        y={contextMenu.y}
+        hasSelection={contextMenu.hasSelection}
+        onCopy={handleContextCopy}
+        onDismiss={() => setContextMenu(null)}
+      />
+    )}
+    {copiedVisible && (
+      <div className="tx-copied-toast" role="status" aria-live="polite">
+        Copied
+      </div>
+    )}
   </div>
 }
 
@@ -104,23 +163,105 @@ function Empty({ text }: { text: string }): React.ReactElement {
   return <div style={{ padding: '16px 20px', color: '#777', fontSize: 12 }}>{text}</div>
 }
 
-function CopyButton({ getText }: { getText: () => string }): React.ReactElement {
-  const [copied, setCopied] = useState(false)
-  const copy = (): void => {
-    void navigator.clipboard.writeText(getText()).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
-  }
-  return <button onClick={copy} title="Copy the whole transcript as Markdown"
-    style={{ position: 'absolute', top: 6, right: 14, padding: '3px 8px', fontSize: 11, border: '1px solid #444', borderRadius: 3, background: 'rgba(37, 37, 38, 0.92)', color: copied ? '#4ec9b0' : '#999', cursor: 'pointer', fontFamily: 'Segoe UI, sans-serif' }}>
-    {copied ? 'Copied' : 'Copy as Markdown'}
+function CopyIcon(): React.ReactElement {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1" />
+      <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" />
+    </svg>
+  )
+}
+
+function CopyButton({ onClick }: { onClick: () => void }): React.ReactElement {
+  return <button type="button" onClick={onClick} title="Copy the whole transcript as Markdown"
+    style={{ position: 'absolute', top: 6, right: 14, padding: '3px 8px', fontSize: 11, border: '1px solid #444', borderRadius: 3, background: 'rgba(37, 37, 38, 0.92)', color: '#999', cursor: 'pointer', fontFamily: 'Segoe UI, sans-serif' }}>
+    Copy as Markdown
   </button>
+}
+
+function TranscriptContextMenu({
+  x,
+  y,
+  hasSelection,
+  onCopy,
+  onDismiss
+}: {
+  x: number
+  y: number
+  hasSelection: boolean
+  onCopy: () => void
+  onDismiss: () => void
+}): React.ReactElement {
+  useEffect(() => {
+    const onMouseDown = (): void => onDismiss()
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') onDismiss()
+    }
+    const onBlur = (): void => onDismiss()
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [onDismiss])
+
+  const left = Math.max(4, Math.min(x, window.innerWidth - 110))
+  const top = Math.max(4, Math.min(y, window.innerHeight - 36))
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        // Prevent focus change so text selection is preserved when clicking Copy.
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+      style={{
+        position: 'fixed',
+        top,
+        left,
+        background: '#252526',
+        border: '1px solid #3d3d3d',
+        borderRadius: 2,
+        zIndex: 9999,
+        minWidth: 100,
+        boxShadow: '0 2px 8px rgba(0, 0, 0, 0.5)'
+      }}
+    >
+      <button
+        type="button"
+        disabled={!hasSelection}
+        onClick={hasSelection ? onCopy : undefined}
+        onMouseEnter={(e) => {
+          if (hasSelection) (e.currentTarget as HTMLElement).style.background = '#04395e'
+        }}
+        onMouseLeave={(e) => {
+          ;(e.currentTarget as HTMLElement).style.background = 'none'
+        }}
+        style={{
+          display: 'block',
+          width: '100%',
+          background: 'none',
+          border: 'none',
+          color: hasSelection ? '#cccccc' : '#555',
+          cursor: hasSelection ? 'pointer' : 'default',
+          padding: '6px 12px',
+          textAlign: 'left',
+          fontSize: 13,
+          fontFamily: 'Segoe UI, sans-serif'
+        }}
+      >
+        Copy
+      </button>
+    </div>
+  )
 }
 
 const ROW_PADDING = '3px 20px'
 
-function Row({ row, toolName, open, toggle }: { row: TranscriptRow; toolName: string; open: boolean; toggle: (key: string) => void }): React.ReactElement {
+function Row({ row, toolName, open, toggle, onCopy }: { row: TranscriptRow; toolName: string; open: boolean; toggle: (key: string) => void; onCopy: (text: string) => void }): React.ReactElement {
   switch (row.type) {
     case 'header': {
       const isUser = row.role === 'user'
@@ -129,7 +270,12 @@ function Row({ row, toolName, open, toggle }: { row: TranscriptRow; toolName: st
       </div>
     }
     case 'text':
-      return <div style={{ padding: ROW_PADDING }}><Markdown text={row.text} /></div>
+      return <div className="tx-text-row">
+        <Markdown text={row.text} />
+        <button type="button" className="tx-copy-icon" title="Copy" aria-label="Copy" onClick={() => onCopy(row.text)}>
+          <CopyIcon />
+        </button>
+      </div>
     case 'thinking':
       return <div style={{ padding: ROW_PADDING }}>
         <Collapsible label="Thinking" color="#858585" open={open} toggle={() => toggle(row.key)}>

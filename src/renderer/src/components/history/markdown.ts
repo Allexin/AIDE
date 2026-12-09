@@ -33,7 +33,7 @@ function escapeHtml(text: string): string {
 const codeRenderer = {
   code({ text, lang }: { text: string; lang?: string }): string {
     const language = (lang ?? '').trim().split(/\s+/)[0] ?? ''
-    return `<pre class="md-code" data-lang="${escapeHtml(language)}"><code>${escapeHtml(text)}</code></pre>`
+    return `<div class="md-code-wrap"><pre class="md-code" data-lang="${escapeHtml(language)}"><code>${escapeHtml(text)}</code></pre><span class="md-code-copy" role="button" title="Copy" aria-label="Copy"></span></div>`
   }
 }
 
