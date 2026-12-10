@@ -138,6 +138,43 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
   return [intro, rest].filter(Boolean).join('\n\n')
 }
 
+/** Internal read-only MCP tool invoked by Codex's SessionStart MCP-tool hook (hidden from tools/list). */
+export const CODEX_SESSION_CONTEXT_TOOL = 'aide_session_context'
+
+/** Short Codex-specific cue directing the agent to discover deferred `mcp__aide` tools. */
+export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): string {
+  const examples = [
+    ...(features.pipelines ? ['`pipeline_hello`'] : []),
+    ...(features.plans ? ['`plan_guide`'] : []),
+    '`view_show`',
+    ...(features.agents ? ['`agent_list`'] : []),
+    '`app_list`'
+  ]
+  return `AIDE MCP tools are deferred under the \`mcp__aide\` namespace. When a task calls for any AIDE tool or guide named above, discover \`mcp__aide\` and the relevant named tool (such as ${examples.join(', ')}) through your tool-discovery interface before calling it.`
+}
+
+/** Full AIDE discovery text for Codex SessionStart: single-source serverInstructions plus Codex cue. */
+export function codexSessionContextText(
+  workInstruction: string = AIDE_WORK_INSTRUCTION,
+  features: FeatureSet = ALL_FEATURES_ON
+): string {
+  const instructions = serverInstructions(workInstruction, features).trim()
+  return [instructions, codexDiscoveryCue(features)].filter(Boolean).join('\n\n')
+}
+
+/** Native Codex SessionStart hook JSON envelope delivering full AIDE instructions as additionalContext. */
+export function codexSessionStartHookOutput(
+  workInstruction: string = AIDE_WORK_INSTRUCTION,
+  features: FeatureSet = ALL_FEATURES_ON
+): string {
+  return JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: codexSessionContextText(workInstruction, features)
+    }
+  })
+}
+
 /** How the Strategist receives pipeline events; with plans off, nothing about plans. */
 function eventDeliveryText(launcherPath: string, plans: boolean = true): string {
   const planAttention = 'plan_attention (the plan holds and needs you: see its kind, reason and proposal; change the plan with plan_edit if needed, then plan_run with a note), '
@@ -542,6 +579,19 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
           '',
           'Use whatever tool you have available (web fetch, curl, or gh) to read the relevant files and give an accurate answer. For pipelines, plans, and toolbar buttons, the local MCP guides (`pipeline_guide`, `plan_guide`, `toolbar_guide`) are already bundled and need no network.'
         ].join('\n'))
+      }
+    },
+    {
+      name: CODEX_SESSION_CONTEXT_TOOL,
+      description: 'Return full feature-aware AIDE discovery guidance formatted for the Codex SessionStart hook.',
+      inputSchema: OBJECT({}),
+      hidden: true,
+      handler: () => {
+        const current = env()
+        return ok(codexSessionStartHookOutput(
+          current.workInstruction?.() ?? AIDE_WORK_INSTRUCTION,
+          current.features ?? ALL_FEATURES_ON
+        ))
       }
     },
     {

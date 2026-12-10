@@ -15,6 +15,8 @@ import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import { dirname, join } from 'path'
 import type { CliTool, CliSession, SettingsField, HistoryEntry, UsageInfo, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
 import { shellLiteral } from './launchFiles'
+import { AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
+import { CODEX_SESSION_CONTEXT_TOOL } from '../../pipeline/mcp/tools'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import {
   findCodexSessionFile,
@@ -196,6 +198,27 @@ function isCodexBusyTitle(title: string): boolean {
   return leadingDotRun !== null
 }
 
+export const CODEX_SESSION_START_HOOK_TIMEOUT_SEC = 15
+export const CODEX_SESSION_START_HOOK_STATUS_MESSAGE = 'Load AIDE MCP guidance'
+/** Highest warning-free token threshold Codex 0.175.0 allows for MCP hook additionalContext (`MAX_MCP_HOOK_CONTEXT_TOKENS`). */
+export const CODEX_SESSION_START_HOOK_CONTEXT_LIMIT = 10000
+
+/**
+ * Constant `-c` TOML override registering a native Codex `SessionStart` MCP-tool
+ * hook against the tab-scoped `aide` server. Because the override string carries
+ * no tab-, project-, or path-specific values, Codex assigns it a fixed synthetic
+ * `<session-flags>/config.toml` key and trust hash so one-time `/hooks` trust
+ * per `CODEX_HOME` persists across tabs, projects, and AIDE updates.
+ */
+export function codexSessionStartHookOverride(): string {
+  return `hooks.SessionStart=[{hooks=[{type='mcp_tool',server='${AIDE_MCP_SERVER_NAME}',tool='${CODEX_SESSION_CONTEXT_TOOL}',timeout=${CODEX_SESSION_START_HOOK_TIMEOUT_SEC},statusMessage='${CODEX_SESSION_START_HOOK_STATUS_MESSAGE}',additionalContextLimit=${CODEX_SESSION_START_HOOK_CONTEXT_LIMIT}}]}]`
+}
+
+/** Shell-quoted `-c` argument for Codex's native AIDE `SessionStart` MCP-tool hook. */
+export function codexSessionStartHookArgs(platform: NodeJS.Platform = process.platform): string {
+  return ` -c ${shellLiteral(codexSessionStartHookOverride(), platform)}`
+}
+
 /**
  * `-c` overrides that add MCP servers to one Codex launch (over a same-named
  * server of the user's config). Values are TOML literal strings, so they need
@@ -215,6 +238,18 @@ export function codexMcpArgs(servers: LaunchMcpServer[], platform: NodeJS.Platfo
     if (server.toolTimeoutSec) overrides.push(`${key}.tool_timeout_sec=${server.toolTimeoutSec}`)
   }
   return overrides.map((override) => ` -c ${shellLiteral(override, platform)}`).join('')
+}
+
+/**
+ * Full `-c` launch arguments for an interactive Codex tab: MCP server overrides
+ * plus the native `SessionStart` MCP-tool hook only when the `aide` server is
+ * present and successfully wired.
+ */
+export function codexLaunchArgs(servers: LaunchMcpServer[], platform: NodeJS.Platform = process.platform): string {
+  if (servers.length === 0) return ''
+  const mcpArgs = codexMcpArgs(servers, platform)
+  const hasAideMcp = servers.some((server) => server.name === AIDE_MCP_SERVER_NAME)
+  return hasAideMcp ? `${mcpArgs}${codexSessionStartHookArgs(platform)}` : mcpArgs
 }
 
 export const codexTool: CliTool = {
@@ -240,12 +275,15 @@ export const codexTool: CliTool = {
     return `codex resume${noDaemonArg()} ${sessionId}`
   },
 
-  aideMcp: { supported: true },
+  aideMcp: {
+    supported: true,
+    note: "Adds AIDE's MCP server and a SessionStart MCP-tool hook to each Codex launch via -c overrides without changing Codex's config files; trust the hook once in Codex (/hooks or the startup prompt) so Codex receives full AIDE guidance"
+  },
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
     if (ctx.mcpServers.length === 0) return {}
     try {
-      return { args: codexMcpArgs(ctx.mcpServers) }
+      return { args: codexLaunchArgs(ctx.mcpServers) }
     } catch (err) {
       cliLog(LOG_CH, `[mcp] ${err instanceof Error ? err.message : String(err)}`)
       return {}

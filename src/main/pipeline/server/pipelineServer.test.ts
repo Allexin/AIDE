@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import http from 'http'
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { join, resolve } from 'path'
 import { tmpdir } from 'os'
 import { createInterface } from 'readline'
 import { PipelineServer } from './pipelineServer'
-import { buildPipelineTools } from '../mcp/tools'
+import { CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools } from '../mcp/tools'
 import { orchestrators } from '../orchestrators'
 import { pipelineEvents } from '../events'
 import { tabActivity } from '../../pty/tabActivity'
@@ -50,9 +51,9 @@ function startShim(cwd: string, runtimeDir: string, args: string[] = ['mcp'], ex
   }
 }
 
-function runFeed(cwd: string, runtimeDir: string, args: string[]): Promise<{ code: number | null; stdout: string }> {
+function runFeed(cwd: string, runtimeDir: string, args: string[], extraEnv: Record<string, string> = {}): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: shimEnv(runtimeDir) })
+    const child = spawn(process.execPath, [SHIM, ...args], { cwd, env: shimEnv(runtimeDir, extraEnv) })
     let stdout = ''
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.on('close', (code) => resolveRun({ code, stdout }))
@@ -75,7 +76,11 @@ describe('pipeline server + stdio shim', () => {
       serverName: 'aide',
       serverVersion: '0.0.0-test',
       instructions: 'test instructions',
-      tools: () => buildPipelineTools(() => ({ aideVersion: '0.0.0-test', launcherPath: 'aide-pipeline' }))
+      tools: (context) => buildPipelineTools(() => ({
+        aideVersion: '0.0.0-test',
+        launcherPath: 'aide-pipeline',
+        workInstruction: () => `Work instruction for ${context.projectPath}`
+      }))
     })
   })
 
@@ -151,6 +156,197 @@ describe('pipeline server + stdio shim', () => {
     expect(init.result).toMatchObject({ protocolVersion: '2025-03-26', serverInfo: { version: 'offline' } })
     const call = await shim.request({ id: 2, method: 'tools/call', params: { name: 'pipeline_hello' } })
     expect(String((call.error as { message: string }).message)).toContain('not running')
+  })
+
+  it('delivers aide_session_context and notifications over the real shim for non-Latin-1 (Cyrillic/CJK) project paths', async () => {
+    const unicodeProject = join(root, 'проект-日本語')
+    mkdirSync(unicodeProject, { recursive: true })
+    server.registerProject(unicodeProject)
+    try {
+      const shim = startShim(unicodeProject, runtimeDir, ['mcp'], {
+        AIDE_TAB_ID: 'tab-unicode',
+        AIDE_PROJECT: unicodeProject
+      })
+      shims.push(shim)
+
+      const init = await shim.request({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } })
+      expect(init.result).toMatchObject({ serverInfo: { name: 'aide', version: '0.0.0-test' } })
+      shim.notify({ method: 'notifications/initialized' })
+
+      const res = await shim.request({ id: 2, method: 'tools/call', params: { name: CODEX_SESSION_CONTEXT_TOOL, arguments: {} } })
+      expect(res.error).toBeUndefined()
+      const payload = JSON.parse((res.result as { content: Array<{ text: string }> }).content[0].text) as {
+        hookSpecificOutput: { hookEventName: string; additionalContext: string }
+      }
+      expect(payload.hookSpecificOutput.hookEventName).toBe('SessionStart')
+      expect(payload.hookSpecificOutput.additionalContext).toContain(`Work instruction for ${unicodeProject}`)
+      expect(payload.hookSpecificOutput.additionalContext).toContain('mcp__aide')
+
+      // Notification stream also connects cleanly without ERR_INVALID_CHAR on non-Latin-1 paths.
+      let sent = false
+      for (let i = 0; i < 40 && !sent; i++) {
+        sent = server.sendMcpNotification(unicodeProject, 'tab-unicode', 'notifications/message', {
+          level: 'notice',
+          logger: 'aide.unicode',
+          data: { ok: true }
+        })
+        if (!sent) await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(sent).toBe(true)
+      for (let i = 0; i < 40 && shim.notifications.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(shim.notifications[0]).toMatchObject({ method: 'notifications/message', params: { logger: 'aide.unicode' } })
+    } finally {
+      server.unregisterProject(unicodeProject)
+    }
+  })
+
+  it('requires an exact project match when AIDE_PROJECT is set and never falls back to an open parent project', async () => {
+    const child = join(project, 'nested-child-project')
+    mkdirSync(child, { recursive: true })
+    server.registerProject(child)
+    try {
+      const shim = startShim(child, runtimeDir, ['mcp'], {
+        AIDE_TAB_ID: 'tab-child',
+        AIDE_PROJECT: child
+      })
+      shims.push(shim)
+
+      const live = await shim.request({ id: 1, method: 'tools/call', params: { name: CODEX_SESSION_CONTEXT_TOOL, arguments: {} } })
+      expect(live.error).toBeUndefined()
+      const livePayload = JSON.parse((live.result as { content: Array<{ text: string }> }).content[0].text) as {
+        hookSpecificOutput: { hookEventName: string; additionalContext: string }
+      }
+      expect(livePayload.hookSpecificOutput.additionalContext).toContain(`Work instruction for ${child}`)
+
+      // Simulate editor.ts teardown window: child project is unregistered while parent remains open.
+      server.unregisterProject(child)
+      const afterClose = await shim.request({ id: 2, method: 'tools/call', params: { name: CODEX_SESSION_CONTEXT_TOOL, arguments: {} } })
+      expect(afterClose.result).toBeUndefined()
+      expect(String((afterClose.error as { message: string }).message)).toContain('not running')
+
+      // A fresh shim pinned to an unregistered child directory also gets no parent context.
+      const unregChild = join(project, 'never-registered-child')
+      mkdirSync(unregChild, { recursive: true })
+      const freshShim = startShim(unregChild, runtimeDir, ['mcp'], {
+        AIDE_TAB_ID: 'tab-unreg',
+        AIDE_PROJECT: unregChild
+      })
+      shims.push(freshShim)
+      const freshCall = await freshShim.request({ id: 1, method: 'tools/call', params: { name: CODEX_SESSION_CONTEXT_TOOL, arguments: {} } })
+      expect(freshCall.result).toBeUndefined()
+      expect(String((freshCall.error as { message: string }).message)).toContain('not running')
+    } finally {
+      server.unregisterProject(child)
+    }
+  })
+
+  it('stays compatible with an older server for ASCII and Latin-1 paths, and omits legacy header for non-Latin-1', async () => {
+    const legacyRoot = mkdtempSync(join(tmpdir(), 'aide-legacy-compat-'))
+    const legacyRuntime = join(legacyRoot, 'runtime')
+    mkdirSync(join(legacyRuntime, 'projects'), { recursive: true })
+
+    // Explicitly controlled absolute path identifiers independent of tmpdir() / user profile name.
+    const asciiProj = process.platform === 'win32' ? 'C:\\aide-compat\\ascii-project' : '/aide-compat/ascii-project'
+    const latin1Proj = process.platform === 'win32' ? 'C:\\aide-compat\\Café' : '/aide-compat/Café'
+    const unicodeProj = process.platform === 'win32' ? 'C:\\aide-compat\\проект-日本語' : '/aide-compat/проект-日本語'
+    const legacyAllowed = new Set([asciiProj, latin1Proj])
+
+    const seenByProject = new Map<string, Array<http.IncomingHttpHeaders>>()
+    const legacyToken = 'legacy-secret-token'
+    // Old-style server for ASCII + Latin-1 (authorizes via legacy x-aide-project only);
+    // for non-Latin-1 verifies only x-aide-project-b64 is sent (no raw header).
+    const legacyServer = http.createServer((req, res) => {
+      const b64 = typeof req.headers['x-aide-project-b64'] === 'string'
+        ? Buffer.from(req.headers['x-aide-project-b64'], 'base64').toString('utf8')
+        : ''
+      const list = seenByProject.get(b64) ?? []
+      list.push(req.headers)
+      seenByProject.set(b64, list)
+
+      if (req.headers['x-aide-token'] !== legacyToken) {
+        res.writeHead(403, { 'content-type': 'text/plain' }).end('Forbidden')
+        return
+      }
+      const rawProject = typeof req.headers['x-aide-project'] === 'string' ? req.headers['x-aide-project'] : ''
+      const okLegacy = legacyAllowed.has(rawProject)
+      const okUnicode = b64 === unicodeProj && req.headers['x-aide-project'] === undefined
+      if (!okLegacy && !okUnicode) {
+        res.writeHead(403, { 'content-type': 'text/plain' }).end('Forbidden')
+        return
+      }
+      if (req.method === 'GET' && req.url === '/mcp/notifications') {
+        res.writeHead(200, { 'content-type': 'application/x-ndjson' }).end('\n')
+        return
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/wait')) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'timeout', since: 0 }) + '\n')
+        return
+      }
+      let body = ''
+      req.on('data', (c) => { body += c })
+      req.on('end', () => {
+        const msg = JSON.parse(body) as { id?: unknown }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id ?? null,
+          result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'aide', version: 'legacy' } }
+        }))
+      })
+    })
+    await new Promise<void>((resolveListen) => legacyServer.listen(0, '127.0.0.1', () => resolveListen()))
+    const legacyPort = (legacyServer.address() as { port: number }).port
+    for (const [stem, projectPath] of [['ascii', asciiProj], ['latin1', latin1Proj], ['unicode', unicodeProj]] as const) {
+      writeFileSync(
+        join(legacyRuntime, 'projects', `${stem}.json`),
+        JSON.stringify({ projectPath, port: legacyPort, token: legacyToken, pid: process.pid }),
+        'utf8'
+      )
+    }
+
+    const spawned: Shim[] = []
+    try {
+      for (const proj of [asciiProj, latin1Proj]) {
+        const shim = startShim(legacyRoot, legacyRuntime, ['mcp'], { AIDE_TAB_ID: 'tab-legacy', AIDE_PROJECT: proj })
+        spawned.push(shim)
+        const init = await shim.request({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } })
+        expect(init.error).toBeUndefined()
+        expect(init.result).toMatchObject({ serverInfo: { name: 'aide', version: 'legacy' } })
+
+        const feed = await runFeed(legacyRoot, legacyRuntime, ['wait', '--run', 'run-legacy', '--since', '0'], { AIDE_PROJECT: proj })
+        expect(feed.code).toBe(0)
+        expect(JSON.parse(feed.stdout)).toMatchObject({ type: 'timeout', since: 0 })
+
+        const headers = seenByProject.get(proj) ?? []
+        expect(headers.length).toBeGreaterThanOrEqual(2)
+        for (const h of headers) {
+          expect(h['x-aide-project']).toBe(proj)
+          expect(h['x-aide-project-b64']).toBe(Buffer.from(proj, 'utf8').toString('base64'))
+        }
+      }
+
+      // Non-Latin-1 path: omits legacy x-aide-project (would throw ERR_INVALID_CHAR) and sends x-aide-project-b64.
+      const unicodeShim = startShim(legacyRoot, legacyRuntime, ['mcp'], { AIDE_TAB_ID: 'tab-unicode', AIDE_PROJECT: unicodeProj })
+      spawned.push(unicodeShim)
+      const unicodeInit = await unicodeShim.request({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } })
+      expect(unicodeInit.error).toBeUndefined()
+      const unicodeHeaders = seenByProject.get(unicodeProj) ?? []
+      expect(unicodeHeaders.length).toBeGreaterThanOrEqual(1)
+      for (const h of unicodeHeaders) {
+        expect(h['x-aide-project']).toBeUndefined()
+        expect(h['x-aide-project-b64']).toBe(Buffer.from(unicodeProj, 'utf8').toString('base64'))
+      }
+    } finally {
+      await Promise.all(spawned.map((shim) => new Promise<void>((resolveExit) => {
+        if (shim.child.exitCode !== null || shim.child.signalCode !== null) { resolveExit(); return }
+        shim.child.once('exit', () => resolveExit())
+        shim.child.kill()
+      })))
+      legacyServer.closeAllConnections?.()
+      await new Promise<void>((resolveClose) => legacyServer.close(() => resolveClose()))
+      rmSync(legacyRoot, { recursive: true, force: true })
+    }
   })
 
   it('wait returns a significant event already in the log', async () => {
@@ -338,16 +534,24 @@ describe('pipeline server + stdio shim', () => {
       await until(() => shim.child.exitCode !== null)
     })
 
-    it('housekeeping MCP messages do not mark the tab busy, only tools/call does', async () => {
+    it('housekeeping MCP messages and aide_session_context do not mark the tab busy, only agent tools/call does', async () => {
       const tabHeaders = { ...headers, 'x-aide-tab': 'tab-cancel' }
       tabActivity.markIdle('tab-cancel')
       await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 99 } }) })
       expect(tabActivity.isIdle('tab-cancel')).toBe(true)
-      await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) })
+      const listRes = await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) })
+      const listJson = await listRes.json() as { result: { tools: Array<{ name: string }> } }
+      expect(listJson.result.tools.map((t) => t.name)).not.toContain(CODEX_SESSION_CONTEXT_TOOL)
       expect(tabActivity.isIdle('tab-cancel')).toBe(true)
       await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }) })
       expect(tabActivity.isIdle('tab-cancel')).toBe(true)
-      await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'pipeline_hello', arguments: {} } }) })
+      const ctxRes = await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: CODEX_SESSION_CONTEXT_TOOL, arguments: {} } }) })
+      const ctxJson = await ctxRes.json() as { result: { content: Array<{ text: string }> } }
+      const parsedCtx = JSON.parse(ctxJson.result.content[0].text) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } }
+      expect(parsedCtx.hookSpecificOutput.hookEventName).toBe('SessionStart')
+      expect(parsedCtx.hookSpecificOutput.additionalContext).toContain('mcp__aide')
+      expect(tabActivity.isIdle('tab-cancel')).toBe(true)
+      await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'pipeline_hello', arguments: {} } }) })
       expect(tabActivity.isIdle('tab-cancel')).toBe(false)
       tabActivity.forget('tab-cancel')
     })

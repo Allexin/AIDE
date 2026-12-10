@@ -7,7 +7,7 @@ import { shellLiteral } from './launchFiles'
 import { syncDevinMcpConfig } from './devinMcp'
 import { syncAntigravityMcpConfig } from './antigravityMcp'
 import { buildAntigravityTabSettings } from './antigravityHooks'
-import { codexMcpArgs } from './codex'
+import { codexLaunchArgs, codexMcpArgs, codexSessionStartHookArgs, codexSessionStartHookOverride, codexTool } from './codex'
 import { claudeMcpConfig, claudeMcpEnv } from './claudeCode'
 import { cursorMcpPlugin } from './cursorAgent'
 import { openCodeMcpConfigContent } from './openCode'
@@ -48,6 +48,49 @@ describe('AIDE MCP server at launch', () => {
       " -c 'mcp_servers.aide.tool_timeout_sec=3100'"
     )
     expect(() => codexMcpArgs([{ ...server, command: String.raw`C:\O'Brien\AIDE.exe` }], 'win32')).toThrow(/single quote/)
+  })
+
+  it('adds a constant SessionStart MCP-tool hook to Codex only when aide MCP is wired', () => {
+    const winArgs = codexLaunchArgs([server], 'win32')
+    const hookWin = codexSessionStartHookArgs('win32')
+    expect(winArgs).toBe(`${codexMcpArgs([server], 'win32')}${hookWin}`)
+    expect(winArgs).not.toContain('"')
+    expect(codexSessionStartHookOverride()).toBe(
+      "hooks.SessionStart=[{hooks=[{type='mcp_tool',server='aide',tool='aide_session_context',timeout=15,statusMessage='Load AIDE MCP guidance',additionalContextLimit=10000}]}]"
+    )
+
+    // Trust identity stays byte-for-byte identical across different tabs, projects, and AIDE install paths.
+    const otherServer: LaunchMcpServer = {
+      ...server,
+      command: String.raw`D:\Other\AIDE.exe`,
+      tabEnv: { AIDE_TAB_ID: 'tab-99', AIDE_PROJECT: String.raw`E:\Another Project` }
+    }
+    const otherWinArgs = codexLaunchArgs([otherServer], 'win32')
+    expect(otherWinArgs.slice(codexMcpArgs([otherServer], 'win32').length)).toBe(hookWin)
+
+    // POSIX quoting works cleanly too.
+    const linuxArgs = codexLaunchArgs([server], 'linux')
+    expect(linuxArgs).toBe(`${codexMcpArgs([server], 'linux')}${codexSessionStartHookArgs('linux')}`)
+
+    // Gating: no servers, non-aide server, or failed MCP wiring never emits the hook.
+    expect(codexLaunchArgs([], 'win32')).toBe('')
+    const foreignServer: LaunchMcpServer = { ...server, name: 'other' }
+    expect(codexLaunchArgs([foreignServer], 'win32')).toBe(codexMcpArgs([foreignServer], 'win32'))
+    expect(codexLaunchArgs([foreignServer], 'win32')).not.toContain('hooks.SessionStart')
+    expect(() => codexLaunchArgs([{ ...server, command: String.raw`C:\O'Brien\AIDE.exe` }], 'win32')).toThrow(/single quote/)
+
+    // Interactive prepareLaunch gates on wired MCP servers and catches quoting failures cleanly.
+    expect(codexTool.prepareLaunch?.({ tabId: 'tab-1', projectPath: 'D:\\P', hook: null, mcpServers: [] })).toEqual({})
+    const withAide = codexTool.prepareLaunch?.({ tabId: 'tab-3', projectPath: 'D:\\Games\\Re Engine', hook: null, mcpServers: [server] })
+    expect(withAide?.args).toContain('mcp_servers.aide.command=')
+    expect(withAide?.args).toContain('hooks.SessionStart=')
+    const failedMcp = codexTool.prepareLaunch?.({
+      tabId: 'tab-3',
+      projectPath: "D:\\O'Brien\\proj",
+      hook: null,
+      mcpServers: [{ ...server, tabEnv: { AIDE_TAB_ID: 'tab-3', AIDE_PROJECT: "D:\\O'Brien\\proj" } }]
+    })
+    expect(failedMcp).toEqual({})
   })
 
   it('gives Claude Code, Cursor and OpenCode the server with the tab identity', () => {

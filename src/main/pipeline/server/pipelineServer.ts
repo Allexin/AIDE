@@ -2,6 +2,7 @@ import http from 'http'
 import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 import { logEvent } from '../../diagnostics'
 import { McpServer, type RequestContext, type ToolDefinition } from '../mcp/protocol'
+import { CODEX_SESSION_CONTEXT_TOOL } from '../mcp/tools'
 import { orchestrators } from '../orchestrators'
 import { tabActivity } from '../../pty/tabActivity'
 import { inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
@@ -78,10 +79,13 @@ function isAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true } catch (err) { return (err as NodeJS.ErrnoException).code === 'EPERM' }
 }
 
-/** Whether a JSON-RPC payload invokes an MCP tool (handshake/discovery like initialize, tools/list, ping does not mean the agent is busy). */
+/** Whether a JSON-RPC payload invokes an agent MCP tool (handshake/discovery and internal context hook calls do not mean the agent is busy). */
 function hasToolCall(payload: unknown): boolean {
   return (Array.isArray(payload) ? payload : [payload]).some(
-    (m) => !!m && typeof m === 'object' && (m as { method?: unknown }).method === 'tools/call'
+    (m) => !!m
+      && typeof m === 'object'
+      && (m as { method?: unknown }).method === 'tools/call'
+      && (m as { params?: { name?: unknown } }).params?.name !== CODEX_SESSION_CONTEXT_TOOL
   )
 }
 
@@ -178,7 +182,13 @@ export class PipelineServer {
     const expected = Buffer.from(this.token)
     const given = Buffer.from(token)
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
-    const project = String(req.headers['x-aide-project'] ?? '')
+    const encoded = req.headers['x-aide-project-b64']
+    let project = ''
+    if (typeof encoded === 'string' && encoded.length > 0) {
+      project = Buffer.from(encoded, 'base64').toString('utf8')
+    } else if (typeof req.headers['x-aide-project'] === 'string') {
+      project = req.headers['x-aide-project']
+    }
     return this.projects.has(project) ? project : null
   }
 

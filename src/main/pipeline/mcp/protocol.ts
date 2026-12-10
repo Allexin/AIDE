@@ -35,6 +35,8 @@ export interface ToolDefinition {
   name: string
   description: string
   inputSchema: Record<string, unknown>
+  /** Omit from `tools/list` while keeping callable via `tools/call` (e.g. internal hook tools). */
+  hidden?: boolean
   handler(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> | ToolResult
 }
 
@@ -131,7 +133,7 @@ export class McpServer {
         return {
           jsonrpc: '2.0',
           id: message.id,
-          result: { tools: this.tools(context).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) }
+          result: { tools: this.tools(context).filter((t) => !t.hidden).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) }
         }
       case 'tools/call': {
         const name = params.name

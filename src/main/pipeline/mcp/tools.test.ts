@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { AIDE_WORK_INSTRUCTION, buildPipelineTools, serverInstructions } from './tools'
+import { AIDE_WORK_INSTRUCTION, CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, codexDiscoveryCue, codexSessionContextText, codexSessionStartHookOutput, serverInstructions } from './tools'
 import { McpServer, type ToolContext } from './protocol'
 import { pipelineEvents } from '../events'
 import { logEvent } from '../../diagnostics'
@@ -41,6 +41,45 @@ describe('work instruction', () => {
     expect(await init()).toBe('first')
     current = 'second'
     expect(await init()).toBe('second')
+  })
+
+  it('aide_session_context is hidden from tools/list and returns live Codex SessionStart JSON', async () => {
+    let instruction = AIDE_WORK_INSTRUCTION
+    const server = new McpServer(
+      { name: 'aide', version: 't', instructions: () => serverInstructions(instruction) },
+      () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', workInstruction: () => instruction }))
+    )
+    const reqCtx = { projectPath: 'p', connectionId: 'c', tabId: 'tab-1' }
+    const listed = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, reqCtx) as { result: { tools: Array<{ name: string }> } }
+    expect(listed.result.tools.map((t) => t.name)).not.toContain(CODEX_SESSION_CONTEXT_TOOL)
+
+    const callContext = async (): Promise<{ hookSpecificOutput: { hookEventName: string; additionalContext: string } }> => {
+      const reply = await server.handle(
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: CODEX_SESSION_CONTEXT_TOOL, arguments: {} } },
+        reqCtx
+      ) as { result: { content: Array<{ text: string }>; isError?: boolean } }
+      expect(reply.result.isError).toBeUndefined()
+      return JSON.parse(reply.result.content[0].text)
+    }
+
+    const first = await callContext()
+    expect(first.hookSpecificOutput.hookEventName).toBe('SessionStart')
+    expect(first.hookSpecificOutput.additionalContext).toBe(codexSessionContextText(AIDE_WORK_INSTRUCTION))
+    expect(first.hookSpecificOutput.additionalContext).toContain(serverInstructions(AIDE_WORK_INSTRUCTION))
+    expect(first.hookSpecificOutput.additionalContext).toContain('mcp__aide')
+    expect(first.hookSpecificOutput.additionalContext).toContain(codexDiscoveryCue())
+
+    // Live updates (including UTF-8 and empty override) reach subsequent calls (e.g. post-compact).
+    instruction = 'Используй пайплайны — всегда.'
+    const updated = await callContext()
+    expect(updated.hookSpecificOutput.additionalContext).toContain('Используй пайплайны — всегда.')
+    expect(updated.hookSpecificOutput.additionalContext).not.toContain(AIDE_WORK_INSTRUCTION)
+
+    instruction = ''
+    const cleared = await callContext()
+    expect(cleared.hookSpecificOutput.additionalContext).toBe(JSON.parse(codexSessionStartHookOutput('')).hookSpecificOutput.additionalContext)
+    expect(cleared.hookSpecificOutput.additionalContext).not.toContain(AIDE_WORK_INSTRUCTION)
+    expect(cleared.hookSpecificOutput.additionalContext).toContain('mcp__aide')
   })
 })
 

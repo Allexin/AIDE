@@ -119,7 +119,7 @@ Verified live on 2026-10-29 with a probe server that reports its environment.
 | CLI | How the server is added | Verified |
 |---|---|---|
 | Claude Code | per-tab JSON file, `--mcp-config "<file>"` | print and interactive: loaded without an approval prompt, `AIDE_TAB_ID` arrives |
-| Codex | `-c mcp_servers.aide.command=…`, `.args`, `.env`, `.tool_timeout_sec` | `codex exec` through Windows PowerShell (`-EncodedCommand`, as AIDE launches), paths with spaces; overrides a same-named `[mcp_servers.aide]` of the user's config |
+| Codex | `-c mcp_servers.aide.command=…`, `.args`, `.env`, `.tool_timeout_sec` + constant `-c hooks.SessionStart=…` MCP-tool hook | `codex exec` and `codex app-server` (`0.175.0`) through Windows PowerShell (`-EncodedCommand`, as AIDE launches), paths with spaces and UTF-8; overrides a same-named `[mcp_servers.aide]` of the user's config |
 | OpenCode | `OPENCODE_CONFIG_CONTENT` in the tab's environment (merged over an existing value) | `opencode run --standalone` |
 | Cursor Agent | a per-tab plugin directory (`.cursor-plugin/plugin.json` with `mcpServers`), `--plugin-dir "<dir>"` | print and interactive: loaded without an approval prompt, nothing stored in `~/.cursor` |
 | Devin | the project's `.devin/mcp_config.local.json` | print and interactive: loaded without an approval prompt; `AIDE_TAB_ID` arrives from Devin's own environment |
@@ -134,9 +134,13 @@ Notes:
   (unless already set by the user) so Claude Code loads AIDE's MCP tools eagerly
   into the cached prompt prefix instead of hiding them behind deferred `ToolSearch`.
 - **Codex**: values are TOML literal strings, so paths need no escaping; a
-  value with a single quote cannot be passed and the server is left out (logged).
-  The arguments contain no double quotes, which Windows PowerShell 5.1 would
-  mangle on the way to the program.
+  value with a single quote cannot be passed and the server (along with its
+  `SessionStart` hook) is left out (logged). The arguments contain no double
+  quotes, which Windows PowerShell 5.1 would mangle on the way to the program.
+  When the `aide` MCP server is wired, AIDE also passes a constant
+  `-c hooks.SessionStart=…` MCP-tool hook so Codex receives the full AIDE
+  guidance despite the ~250-char deferred namespace preview cap (see
+  [Codex SessionStart discovery context](#codex-sessionstart-discovery-context)).
 - **Cursor**: Cursor reads MCP servers only from `mcp.json` files, but a local
   plugin can carry them, and `--plugin-dir` loads one for a single launch.
 - **Devin**: Devin takes MCP servers only from files (`~/.claude.json`,
@@ -173,6 +177,146 @@ project's `.mcp.json` (an unapproved one, so this may only show that unapproved
 project servers do not load); a same-named user-scope entry was not tested. If
 one wins over `--mcp-config`, AIDE's server needs another name.
 
+## Codex SessionStart discovery context
+
+Codex CLI (`0.171.0+`) always defers MCP tools behind `tool_search` and
+truncates each MCP server's `instructions` string to ~250 characters in the
+`Deferred tool namespaces` section. To deliver the full, feature-aware AIDE
+guidance on startup, resume (including sessions originally started outside
+AIDE), and compaction without synthetic turns, PTY injection, or editing the
+user's Codex config files, interactive Codex launches in AIDE attach a native
+Codex `SessionStart` MCP-tool hook when AIDE MCP is enabled and wired:
+
+```text
+-c 'hooks.SessionStart=[{hooks=[{type=''mcp_tool'',server=''aide'',tool=''aide_session_context'',timeout=15,statusMessage=''Load AIDE MCP guidance'',additionalContextLimit=10000}]}]'
+```
+
+### How delivery works
+
+- **Single source of truth.** The hook calls the unlisted (`hidden: true`),
+  read-only MCP tool `aide_session_context` on the tab-scoped `aide` server
+  (`src/main/pipeline/mcp/tools.ts`). Because the tool is omitted from
+  `tools/list` and `eagerTools`, other CLIs and Codex's deferred tool catalog
+  are unaffected, and `PipelineServer` treats it as housekeeping so it does not
+  mark an idle tab busy.
+- **Native contextual output.** `aide_session_context` evaluates the current
+  `workInstruction` override and `projectFeatures(context.projectPath)` live on
+  every call and returns Codex's native `SessionStart` JSON envelope
+  (`{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}`)
+  containing full `serverInstructions(workInstruction, features)` plus a short
+  Codex-specific cue to discover `mcp__aide` and the relevant named tool through
+  Codex's tool-discovery interface.
+- **Tab and project isolation.** Because the `aide` MCP server is launched per
+  tab with `AIDE_TAB_ID` and `AIDE_PROJECT` in `mcp_servers.aide.env`, each
+  tab receives only its own project's feature switches and live work
+  instruction, including after `/compact` while the tab stays open. When
+  `AIDE_PROJECT` is set, the shim (`resources/mcp/aide-mcp.cjs`) requires an
+  exact project registration match (never falling back to an open ancestor
+  project if a child project closes) and base64-encodes the UTF-8 project path
+  in `x-aide-project-b64` so non-Latin-1 paths (Cyrillic, CJK, etc.) work over
+  HTTP headers without `ERR_INVALID_CHAR`. Standalone
+  Codex sessions and AIDE tabs with AIDE MCP disabled (or failed to wire) never
+  receive the `-c hooks.SessionStart=…` flag, so no hook is registered or run
+  and the launch has no access to AIDE's MCP server or previous tab/project
+  state (no new hook output is generated). Note that Codex persists earlier
+  `SessionStart` context in conversation rollout history and replays it when a
+  previously AIDE-used thread is later resumed elsewhere (see
+  [Limitations and verification](#limitations-and-verification)).
+- **Existing user hooks preserved.** Codex's hook discovery iterates every
+  configuration layer (`System`, `User` `hooks.json`/`config.toml`, `Project`,
+  `SessionFlags`) independently and appends matching handlers. AIDE never writes
+  to `~/.codex/hooks.json` or `~/.codex/config.toml`; any user- or
+  project-defined `SessionStart` hooks stay untouched and run alongside AIDE's
+  hook.
+
+### One-time `/hooks` trust workflow
+
+Codex requires explicit user trust before running non-managed hooks, storing the
+approval hash in `<CODEX_HOME>/config.toml` under `[hooks.state."<key>"]`.
+
+- Because AIDE's `-c hooks.SessionStart=…` definition is completely constant (no
+  tab id, project path, AIDE install path, or dynamic description), Codex
+  assigns it a fixed synthetic `SessionFlags` key
+  (`C:\<session-flags>\config.toml:session_start:0:0` on Windows,
+  `/<session-flags>/config.toml:session_start:0:0` on POSIX) and a constant
+  declaration hash across every tab, project, and AIDE update.
+- On the first AIDE Codex launch for a given effective `CODEX_HOME`, Codex shows
+  the hook as untrusted in its startup hook review prompt and in `/hooks`
+  (listed as `Load AIDE MCP guidance` → `mcpTool` `aide` /
+  `aide_session_context`).
+- Trusting it once via normal Codex `/hooks` (or the startup prompt) persists
+  its `trusted_hash` into `<CODEX_HOME>/config.toml`. Subsequent AIDE Codex
+  tabs in any project using that `CODEX_HOME` load it as trusted automatically,
+  while standalone Codex launches ignore the stored trust entry because no
+  `SessionFlags` hook is passed.
+- AIDE never bypasses hook trust (`--dangerously-bypass-hook-trust` is never
+  used).
+
+### Shared daemon, `--no-daemon`, and MCP readiness (`0.175.0`)
+
+Verified against Codex `0.175.0` source (`codex-rs`) and isolated local runs
+(disposable `CODEX_HOME`, no changes to `~/.codex`, no GUI Electron launch):
+
+- **Why a command hook via PTY env was avoided.** In Codex `0.175.0`,
+  `build_hooks_config` does not forward per-launch `shell_environment_policy`
+  into host command hooks, so PTY environment variables do not reliably reach
+  command hooks running under a preexisting shared daemon.
+- **Shared daemon vs `--no-daemon`.** AIDE does not force `--no-daemon`. In
+  Codex `0.175.0`, both `-c mcp_servers.aide.*` and `-c hooks.SessionStart=…`
+  lie outside the small daemon-compatible `-c` allowlist (`daemon_startup.rs`
+  `config_exclusion`), so AIDE's existing `-c mcp_servers.aide.*` overrides
+  already cause Codex TUI to select its embedded in-process app-server with
+  the launch's `cli_kv_overrides`. Both default launches and explicit
+  `--no-daemon` launches therefore deliver the exact same `SessionFlags` hook
+  and tab-scoped `aide` MCP server.
+- **MCP readiness on startup, resume, and compact.** Codex runs
+  `SessionStart` hooks inside `run_turn` (`run_pending_session_start_hooks`)
+  after `capture_step_context_with_required_mcp_servers`. `CoreHookMcpExecutor`
+  invokes `McpRuntime::latest_call_tool` with `McpToolStartup::Wait`, which
+  triggers startup (even with `mcp_lazy_stdio_startup = true`, the `0.175.0`
+  default) and awaits the ready client before `tools/call`. Verified end-to-end
+  against `codex-cli 0.175.0` on `startup`, `resume` (resuming a session created
+  outside AIDE), reverse `resume` (resuming an AIDE-used thread standalone: zero
+  hooks run and zero AIDE MCP requests arrive), `compact`, slow (300 ms) MCP
+  initialization, long (~24,000-char) overrides unspilled at the model request
+  boundary with `additionalContextLimit=10000`, concurrent tabs with distinct
+  projects/UTF-8 paths, and PowerShell `-EncodedCommand` quoting.
+
+### Limitations and verification
+
+- **Upstream MCP hook context limit (10,000 tokens).** Codex `0.175.0` defaults
+  `additionalContextLimit` to ~2,500 tokens when unset and enforces a hard MCP
+  hook ceiling of `MAX_MCP_HOOK_CONTEXT_TOKENS = 10_000` (`0` or values above
+  `10,000` trigger a warning and are clamped to `10,000`). AIDE sets
+  `additionalContextLimit=10000` (the highest warning-free native MCP-hook
+  limit) so realistic long `workInstructionOverride` texts arrive unspilled. If
+  an override pushes total `SessionStart` context past ~10,000 tokens, Codex
+  spills the full text to a temp file and gives the model a head/tail preview
+  with the file path.
+- **Historical context replay on reverse resume.** Codex records native
+  `SessionStart` `additionalContext` in conversation rollout history and replays
+  it on resume. If a thread that already ran a turn under enabled AIDE MCP is
+  later resumed in standalone Codex or with AIDE MCP disabled, no hook runs and
+  no new AIDE context or MCP connection is created, but Codex still replays the
+  earlier historical guidance from the saved transcript. AIDE does not strip or
+  rewrite Codex rollout transcripts; historical guidance in replayed turns is
+  not proof of live `aide` MCP availability in the resumed session.
+- Until the user trusts the hook once per `CODEX_HOME`, Codex skips it and falls
+  back to the ~250-char leading summary line in `serverInstructions()`.
+- If `codexMcpArgs` cannot pass a path (contains a single quote), AIDE skips
+  both the MCP server and the `SessionStart` hook.
+- If a user explicitly disables the `hooks` feature in Codex or sets
+  `allow_managed_hooks_only = true`, Codex will not run non-managed hooks.
+- **Verification**: automated Vitest suites cover hook generation, gating,
+  feature-aware response formatting, hidden tool listing, and `tabActivity`;
+  isolated `codex-cli 0.175.0` runs (disposable `CODEX_HOME`, real
+  `resources/mcp/aide-mcp.cjs` shim) verified discovery, one-time `/hooks`
+  trust persistence, `startup`/`resume`/reverse-`resume`/`compact`, long
+  overrides with `additionalContextLimit=10000`, concurrent UTF-8 tabs, and
+  existing `hooks.json` preservation; live interactive confirmation in an AIDE
+  Codex tab also confirmed full developer context arrival (re-trust once in
+  `/hooks` after the `additionalContextLimit=10000` hash update).
+
 ## Technical debt: Codex deferred MCP & domain split
 
 Codex CLI (`0.171.0+`) always defers MCP tools behind `tool_search`
@@ -182,11 +326,13 @@ namespaces` listing from the prompt altogether instead of making tools eager).
 In the `Deferred tool namespaces` section, Codex truncates each MCP server's
 `instructions` string to ~250 characters.
 
-- **Current mitigation**: `serverInstructions()` in
-  `src/main/pipeline/mcp/tools.ts` opens with a compact summary line (≤240
-  chars) listing every enabled domain (`task_*`, `plan_*`, `pipeline_*`,
-  `view_show`, `agent_*`), followed by the full detailed instructions for
-  clients that read them in full.
+- **Current mitigations**:
+  1. `serverInstructions()` in `src/main/pipeline/mcp/tools.ts` opens with a
+     compact summary line (≤240 chars) listing every enabled domain so even
+     untrusted/unhooked Codex launches see every domain before truncation.
+  2. Interactive Codex launches also pass the constant `SessionStart` MCP-tool
+     hook described above so trusted sessions receive the full feature-aware
+     instructions and `mcp__aide` discovery cue without truncation.
 - **Planned refactor (debt)**: Split AIDE's MCP server into separate
   domain-scoped servers/namespaces (e.g. `aide-tasks`, `aide-plans`,
   `aide-pipelines`, `aide-editor`) so that:

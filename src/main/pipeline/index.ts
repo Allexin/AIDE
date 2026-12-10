@@ -275,7 +275,7 @@ export async function startPipelineServer(): Promise<void> {
         aideVersion: app.getVersion(),
         launcherPath,
         features: projectFeatures(projectPath)
-      })).map((t) => t.name)
+      })).filter((t) => !t.hidden).map((t) => t.name)
       return aideMcpServers(tool, tabId, projectPath, launch, eagerTools)
     })
   } catch (err) {

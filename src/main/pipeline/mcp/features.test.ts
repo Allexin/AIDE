@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { AIDE_WORK_INSTRUCTION, AIDE_WORK_INSTRUCTION_WITHOUT_PLANS, buildPipelineTools, serverInstructions, workInstructionFor } from './tools'
+import { AIDE_WORK_INSTRUCTION, AIDE_WORK_INSTRUCTION_WITHOUT_PLANS, CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, serverInstructions, workInstructionFor } from './tools'
 import { McpServer, type RequestContext } from './protocol'
 import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureName, type FeatureSet } from '../../../shared/features'
 import type { PlanService } from '../plan/planService'
@@ -138,5 +138,34 @@ describe('feature switches in the MCP server', () => {
     expect((await session(mcp)).tools).toContain('plan_list')
     features = off('plans')
     expect((await session(mcp)).tools).not.toContain('plan_list')
+  })
+
+  it('aide_session_context follows per-project feature switches and stays unlisted', async () => {
+    const mcp = server((projectPath) => projectPath === 'no-plans'
+      ? off('plans')
+      : projectPath === 'minimal'
+        ? { pipelines: false, plans: false, agents: false }
+        : ALL_FEATURES_ON)
+
+    expect((await session(mcp, 'all')).tools).not.toContain(CODEX_SESSION_CONTEXT_TOOL)
+
+    const allOut = JSON.parse((await call(mcp, CODEX_SESSION_CONTEXT_TOOL, 'all')).text) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } }
+    expect(allOut.hookSpecificOutput.hookEventName).toBe('SessionStart')
+    expect(allOut.hookSpecificOutput.additionalContext).toContain(serverInstructions(AIDE_WORK_INSTRUCTION, ALL_FEATURES_ON))
+    expect(allOut.hookSpecificOutput.additionalContext).toContain('`pipeline_hello`')
+    expect(allOut.hookSpecificOutput.additionalContext).toContain('`plan_guide`')
+    expect(allOut.hookSpecificOutput.additionalContext).toContain('`agent_list`')
+
+    const noPlansOut = JSON.parse((await call(mcp, CODEX_SESSION_CONTEXT_TOOL, 'no-plans')).text) as { hookSpecificOutput: { additionalContext: string } }
+    expect(noPlansOut.hookSpecificOutput.additionalContext).not.toMatch(/\bplans?\b/i)
+    expect(noPlansOut.hookSpecificOutput.additionalContext).not.toContain('plan_guide')
+    expect(noPlansOut.hookSpecificOutput.additionalContext).toContain('`pipeline_hello`')
+
+    const minimalOut = JSON.parse((await call(mcp, CODEX_SESSION_CONTEXT_TOOL, 'minimal')).text) as { hookSpecificOutput: { additionalContext: string } }
+    expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('pipeline_')
+    expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('plan_')
+    expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('agent_')
+    expect(minimalOut.hookSpecificOutput.additionalContext).toContain('mcp__aide')
+    expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`view_show`')
   })
 })

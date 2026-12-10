@@ -51,7 +51,8 @@ function isAlive(pid) {
 /** Locate the AIDE instance serving the current project, or null. Re-read on every call. */
 function discover() {
   const dir = path.join(process.env.AIDE_RUNTIME_DIR || defaultRuntimeDir(), 'projects')
-  const target = normalize(process.env.AIDE_PROJECT || process.cwd())
+  const explicitProject = process.env.AIDE_PROJECT
+  const target = normalize(explicitProject || process.cwd())
   let best = null
   let entries = []
   try { entries = fs.readdirSync(dir) } catch { return null }
@@ -62,7 +63,11 @@ function discover() {
     if (!info || typeof info.projectPath !== 'string' || !info.port || !info.token) continue
     if (info.pid && !isAlive(info.pid)) continue
     const root = normalize(info.projectPath)
-    const inside = target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)
+    // When AIDE_PROJECT is explicitly set for a tab launch, require an exact project match
+    // so an unregistered child project never falls back to an open ancestor project.
+    const inside = explicitProject
+      ? target === root
+      : (target === root || target.startsWith(root.endsWith(path.sep) ? root : root + path.sep))
     if (inside && (!best || root.length > normalize(best.projectPath).length)) best = info
   }
   return best
@@ -70,8 +75,24 @@ function discover() {
 
 const connectionId = crypto.randomUUID()
 
+/** Whether Node's HTTP client accepts `value` as a raw legacy HTTP header value (ASCII + Latin-1). */
+function isHeaderSafeValue(value) {
+  if (typeof http.validateHeaderValue === 'function') {
+    try { http.validateHeaderValue('x-aide-project', value); return true } catch { return false }
+  }
+  return /^[\t\x20-\x7e\x80-\xff]*$/.test(value)
+}
+
 function headers(info) {
-  const h = { 'x-aide-token': info.token, 'x-aide-project': info.projectPath, 'x-aide-conn': connectionId }
+  // Always send UTF-8 base64 `x-aide-project-b64` so non-Latin-1 paths (Cyrillic, CJK, etc.)
+  // stay valid HTTP header values; also include legacy `x-aide-project` whenever Node accepts
+  // the raw value (including Latin-1) so an updated shim stays compatible with older AIDE servers.
+  const h = {
+    'x-aide-token': info.token,
+    'x-aide-project-b64': Buffer.from(info.projectPath, 'utf8').toString('base64'),
+    'x-aide-conn': connectionId
+  }
+  if (isHeaderSafeValue(info.projectPath)) h['x-aide-project'] = info.projectPath
   if (process.env.AIDE_TAB_ID) h['x-aide-tab'] = process.env.AIDE_TAB_ID
   return h
 }
@@ -117,47 +138,58 @@ function writeLine(line) {
 
 let notificationStream = null
 let notificationPort = 0
+let notificationProject = ''
 
 /** Open a background NDJSON stream for server-initiated MCP notifications (notifications/message, etc.). */
 function ensureNotificationStream(info) {
   if (!process.env.AIDE_TAB_ID) return
-  if (notificationStream && notificationPort === info.port) return
+  if (notificationStream && notificationPort === info.port && notificationProject === info.projectPath) return
   if (notificationStream) {
     try { notificationStream.destroy() } catch {}
     notificationStream = null
     notificationPort = 0
+    notificationProject = ''
   }
   notificationPort = info.port
-  const req = http.request({
-    host: '127.0.0.1',
-    port: info.port,
-    path: '/mcp/notifications',
-    method: 'GET',
-    headers: { ...headers(info), connection: 'close' }
-  }, (res) => {
-    if (res.statusCode !== 200) {
-      res.resume()
-      if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
-      return
-    }
-    res.setEncoding('utf8')
-    let buffer = ''
-    res.on('data', (chunk) => {
-      buffer += chunk
-      const lines = buffer.split('\n')
-      buffer = lines.pop()
-      for (const line of lines) if (line.trim()) writeLine(line.trim())
+  notificationProject = info.projectPath
+  let req
+  try {
+    req = http.request({
+      host: '127.0.0.1',
+      port: info.port,
+      path: '/mcp/notifications',
+      method: 'GET',
+      headers: { ...headers(info), connection: 'close' }
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume()
+        if (notificationStream === req) { notificationStream = null; notificationPort = 0; notificationProject = '' }
+        return
+      }
+      res.setEncoding('utf8')
+      let buffer = ''
+      res.on('data', (chunk) => {
+        buffer += chunk
+        const lines = buffer.split('\n')
+        buffer = lines.pop()
+        for (const line of lines) if (line.trim()) writeLine(line.trim())
+      })
+      res.on('end', () => {
+        if (buffer.trim()) writeLine(buffer.trim())
+        if (notificationStream === req) { notificationStream = null; notificationPort = 0; notificationProject = '' }
+      })
+      res.on('error', () => {
+        if (notificationStream === req) { notificationStream = null; notificationPort = 0; notificationProject = '' }
+      })
     })
-    res.on('end', () => {
-      if (buffer.trim()) writeLine(buffer.trim())
-      if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
-    })
-    res.on('error', () => {
-      if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
-    })
-  })
+  } catch {
+    notificationStream = null
+    notificationPort = 0
+    notificationProject = ''
+    return
+  }
   req.on('error', () => {
-    if (notificationStream === req) { notificationStream = null; notificationPort = 0 }
+    if (notificationStream === req) { notificationStream = null; notificationPort = 0; notificationProject = '' }
   })
   req.end()
   notificationStream = req
