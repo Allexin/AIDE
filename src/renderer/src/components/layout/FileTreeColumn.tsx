@@ -28,7 +28,10 @@ function FileTreeToolbar(): React.ReactElement {
     refresh,
     gitStatus,
     filterQuery,
-    setFilterQuery
+    setFilterQuery,
+    highlightedPaths,
+    clearHighlight,
+    scrollToHighlight
   } = useFileTreeStore()
   const { galleryMode, setGalleryMode } = usePanelStore()
   const [commitOpen, setCommitOpen] = useState(false)
@@ -154,6 +157,58 @@ function FileTreeToolbar(): React.ReactElement {
             </button>
           )}
         </div>
+
+        {highlightedPaths.size > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              padding: '2px 6px',
+              borderRadius: 3,
+              background: 'rgba(240, 165, 0, 0.14)',
+              border: '1px solid rgba(240, 165, 0, 0.35)',
+              color: '#f5c25b',
+              fontSize: 11
+            }}
+          >
+            <button
+              title="Scroll to highlighted items"
+              onClick={scrollToHighlight}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'inherit',
+                cursor: 'pointer',
+                padding: 0,
+                fontSize: 11,
+                textAlign: 'left',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                flex: 1
+              }}
+            >
+              ● {highlightedPaths.size === 1 ? '1 item highlighted' : `${highlightedPaths.size} items highlighted`}
+            </button>
+            <button
+              title="Clear highlight"
+              aria-label="Clear highlight"
+              onClick={clearHighlight}
+              style={{
+                ...toolbarBtnStyle,
+                width: 16,
+                height: 16,
+                padding: 0,
+                fontSize: 13,
+                color: '#f5c25b'
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
       </div>
 
       {commitOpen && <CommitDialog onClose={() => setCommitOpen(false)} />}

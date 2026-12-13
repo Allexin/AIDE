@@ -211,6 +211,7 @@ interface EditorAPI {
   onFileIndexUpdated: (cb: () => void) => () => void
   onGitStatusUpdated: (cb: (status: GitStatusResult) => void) => () => void
   onFsChanged: (cb: (event: { path: string }) => void) => () => void
+  onFileTreeHighlight: (cb: (payload: { relPaths: string[]; seq: number }) => void) => () => void
   onViewerOpenFile: (cb: (file: { absolute: string; relPath: string }) => void) => () => void
 
   // Editor file operations

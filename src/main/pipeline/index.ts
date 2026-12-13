@@ -35,6 +35,7 @@ import { AppEndpointService } from '../apps/appEndpoints'
 import type { TabSubagentsState } from '../../shared/subagentTypes'
 import { PeerStore, REMOTE_PEERS_FILENAME } from '../remote/peerStore'
 import { addFsChangeObserver } from '../filetree/watcher'
+import { fileTreeHighlightService } from '../filetree/highlight'
 import { projectFeatures } from '../config/features'
 import { featureBusyReason } from './featureBusy'
 import { PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureName } from '../../shared/features'
@@ -238,6 +239,9 @@ export async function startPipelineServer(): Promise<void> {
           cacheTtl: tabCacheTtl,
           features,
           viewShow: (projectPath, tabId, args) => viewerService.show(projectPath, tabId, args),
+          fileTree: {
+            highlight: (projectPath, paths) => fileTreeHighlightService.highlight(projectPath, paths)
+          },
           agents: {
             list: (projectPath, tabId, scope) => agentMessaging.listAgentsWithPeers(projectPath, tabId, scope),
             send: (projectPath, tabId, to, message) => agentMessaging.sendMessage(projectPath, tabId, to, message)
@@ -305,6 +309,7 @@ export async function stopPipelineServer(): Promise<void> {
 /** Wire a newly opened project: discovery file, run notifications to its window. */
 export function attachPipelineProject(projectPath: string, win: BrowserWindow): () => void {
   pipelineServer.registerProject(projectPath)
+  const detachHighlight = fileTreeHighlightService.attachProject(projectPath, win)
   const send = (channel: string, payload: unknown): void => { if (!win.isDestroyed()) win.webContents.send(channel, payload) }
   const unsubscribe = pipelineView.subscribe(projectPath, {
     onState: (snapshot) => send('pipeline:run-state', snapshot),
@@ -331,6 +336,7 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
   }
 
   return () => {
+    detachHighlight()
     unsubscribe()
     planService.off('changed', onPlanChanged)
     planService.off('decision-entry', onDecisionEntry)

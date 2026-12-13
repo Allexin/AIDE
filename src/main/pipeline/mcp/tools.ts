@@ -9,6 +9,7 @@ import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compa
 import type { PlanService } from '../plan/planService'
 import { buildPlanTools } from './planTools'
 import { buildViewTools, type ViewToolEnvironment } from './viewTools'
+import { buildFileTreeTools, type FileTreeToolEnvironment } from './fileTreeTools'
 import { buildAgentTools, type AgentToolEnvironment } from './agentTools'
 import { buildSubagentTools, type SubagentToolEnvironment } from './subagentTools'
 import { buildAppTools, type AppToolEnvironment } from './appTools'
@@ -54,6 +55,8 @@ export interface ToolEnvironment {
   features?: FeatureSet
   /** The file viewer (`view_show`). */
   viewShow?: ViewToolEnvironment['show']
+  /** File tree visual highlighting (`filetree_highlight`). */
+  fileTree?: FileTreeToolEnvironment
   /** Inter-agent messaging (`agent_list`, `agent_send`). */
   agents?: AgentToolEnvironment
   subagents?: SubagentToolEnvironment
@@ -111,6 +114,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.plans ? ['plans (plan_*)'] : []),
     ...(features.pipelines ? ['pipelines (pipeline_*)'] : []),
     'file viewer (view_show)',
+    'file tree (filetree_highlight)',
     'external apps (app_*)',
     ...(features.agents ? ['agent tabs (agent_list, agent_send)', 'subagents (agent_spawn)'] : [])
   ]
@@ -121,6 +125,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
     ...(features.agents ? ['Subagents (agent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use agent_wait for results.'] : []),
     'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.',
+    'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
     'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
   ].join(' ')
   const guides = [
@@ -147,6 +152,7 @@ export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): strin
     ...(features.pipelines ? ['`pipeline_hello`'] : []),
     ...(features.plans ? ['`plan_guide`'] : []),
     '`view_show`',
+    '`filetree_highlight`',
     ...(features.agents ? ['`agent_list`'] : []),
     '`app_list`'
   ]
@@ -614,6 +620,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       }
     })),
     ...buildViewTools(() => ({ show: env().viewShow })),
+    ...buildFileTreeTools(() => env().fileTree ?? {}),
     ...buildAgentTools(() => env().agents ?? {}),
     ...buildSubagentTools(() => env().subagents),
     ...buildAppTools(() => env().apps ?? {})

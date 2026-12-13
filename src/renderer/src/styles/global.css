@@ -31,3 +31,13 @@ body {
   50% { opacity: 0.35; }
 }
 .pipeline-pulse { animation: pipeline-pulse-fade 1.2s ease-in-out infinite; }
+
+/* File tree: agent-triggered visual highlight pulse (alternating names replay on repeat calls). */
+@keyframes filetree-highlight-pulse-a {
+  0% { background-color: rgba(240, 165, 0, 0.55); }
+  100% { background-color: rgba(240, 165, 0, 0.20); }
+}
+@keyframes filetree-highlight-pulse-b {
+  0% { background-color: rgba(240, 165, 0, 0.55); }
+  100% { background-color: rgba(240, 165, 0, 0.20); }
+}

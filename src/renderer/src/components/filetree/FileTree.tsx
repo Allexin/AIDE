@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { useFileTreeStore } from '../../store/useFileTreeStore'
+import { isPathHighlighted, useFileTreeStore } from '../../store/useFileTreeStore'
 import { useEditorStore } from '../../store/useEditorStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import { usePanelStore } from '../../store/usePanelStore'
@@ -652,14 +652,18 @@ function NodeItem({
   const [hovered, setHovered] = useState(false)
 
   const {
+    projectPath,
     expandedDirs,
     selectedDir,
     dirContents,
+    highlightedPaths,
+    highlightSeq,
     gitStatus,
     expandDir,
     collapseDir,
     selectDir,
     selectFile,
+    clearHighlightedPath,
     setContextMenu
   } = useFileTreeStore()
   const { openFile } = useEditorStore()
@@ -670,6 +674,7 @@ function NodeItem({
     preloadedChildren ?? (isExpanded ? ((dirContents.get(node.path) as AnyNode[]) ?? []) : [])
 
   const isSelected = isDir ? selectedDir === node.path : openFile === node.path
+  const isHighlighted = isPathHighlighted(highlightedPaths, node.relativePath, projectPath)
   const allChanged = gitStatus ? [...gitStatus.changed, ...gitStatus.untracked] : []
   const isChanged = isDir
     ? allChanged.some((p) => p.startsWith(node.relativePath + '/'))
@@ -678,9 +683,22 @@ function NodeItem({
         (p) => p.endsWith('/') && node.relativePath.startsWith(p)
       ) ?? false)
 
-  const bgColor = isSelected ? (isDir ? '#2d333b' : '#37373d') : hovered ? '#2a2d2e' : 'transparent'
+  const bgColor = isHighlighted
+    ? hovered
+      ? 'rgba(240, 165, 0, 0.30)'
+      : 'rgba(240, 165, 0, 0.20)'
+    : isSelected
+      ? isDir
+        ? '#2d333b'
+        : '#37373d'
+      : hovered
+        ? '#2a2d2e'
+        : 'transparent'
 
   const handleClick = (): void => {
+    if (isHighlighted) {
+      clearHighlightedPath(node.relativePath)
+    }
     if (isDir) {
       void selectDir(node.path)
       if (isModifiedOnly) return
@@ -705,6 +723,7 @@ function NodeItem({
   return (
     <div>
       <div
+        data-filetree-highlighted={isHighlighted ? 'true' : undefined}
         style={{
           paddingLeft: depth * 16 + 8,
           paddingRight: 8,
@@ -713,9 +732,13 @@ function NodeItem({
           alignItems: 'center',
           cursor: 'pointer',
           background: bgColor,
+          boxShadow: isHighlighted ? 'inset 3px 0 0 #f0a500' : undefined,
+          animation: isHighlighted
+            ? `${highlightSeq % 2 === 0 ? 'filetree-highlight-pulse-a' : 'filetree-highlight-pulse-b'} 900ms ease-out`
+            : undefined,
           userSelect: 'none',
           fontSize: 13,
-          color: '#cccccc',
+          color: isHighlighted ? '#fff3d6' : '#cccccc',
           overflow: 'hidden'
         }}
         draggable
@@ -808,10 +831,11 @@ type DialogState =
 
 export default function FileTree(): React.ReactElement {
   const {
-    projectPath, selectedDir, dirContents, gitStatus, modifiedOnly, filterQuery, fileIndexRevision,
+    projectPath, selectedDir, dirContents, highlightSeq, gitStatus, modifiedOnly, filterQuery, fileIndexRevision,
     contextMenu, loading,
     setContextMenu, newFileDraft, setNewFileDraft, expandDir, selectDir
   } = useFileTreeStore()
+  const treeContainerRef = useRef<HTMLDivElement>(null)
   const [rootHovered, setRootHovered] = useState(false)
   const [dialogState, setDialogState] = useState<DialogState>(null)
   const [emptySpaceMenu, setEmptySpaceMenu] = useState<{ x: number; y: number } | null>(null)
@@ -821,6 +845,14 @@ export default function FileTree(): React.ReactElement {
   const closeDialog = (): void => setDialogState(null)
   const normalizedFilter = filterQuery.trim()
   const filterActive = normalizedFilter.length >= 2
+
+  useEffect(() => {
+    if (loading || highlightSeq === 0 || useFileTreeStore.getState().highlightedPaths.size === 0) return
+    const container = treeContainerRef.current
+    if (!container) return
+    const first = container.querySelector<HTMLElement>('[data-filetree-highlighted="true"]')
+    first?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }, [highlightSeq, loading])
 
   useEffect(() => {
     if (!filterActive || modifiedOnly) {
@@ -980,7 +1012,7 @@ export default function FileTree(): React.ReactElement {
         projectPath
       )
       treeContent = (
-        <div style={{ overflowY: 'auto', flex: 1 }}>
+        <div ref={treeContainerRef} style={{ overflowY: 'auto', flex: 1 }}>
           {virtualTree.map((vnode) => (
             <NodeItem
               key={vnode.path}
@@ -1028,7 +1060,7 @@ export default function FileTree(): React.ReactElement {
       } else {
         const virtualTree = buildModifiedTree(filteredPaths, projectPath)
         treeContent = (
-          <div style={{ overflowY: 'auto', flex: 1 }}>
+          <div ref={treeContainerRef} style={{ overflowY: 'auto', flex: 1 }}>
             {virtualTree.map((vnode) => (
               <NodeItem
                 key={vnode.path}
@@ -1049,6 +1081,7 @@ export default function FileTree(): React.ReactElement {
     const isRootSelected = selectedDir === projectPath
     treeContent = (
       <div
+        ref={treeContainerRef}
         style={{ overflowY: 'auto', flex: 1 }}
         onContextMenu={handleEmptySpaceContextMenu}
       >

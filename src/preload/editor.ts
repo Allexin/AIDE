@@ -118,6 +118,7 @@ export interface EditorAPI {
   onFileIndexUpdated: (cb: () => void) => () => void
   onGitStatusUpdated: (cb: (status: GitStatusResult) => void) => () => void
   onFsChanged: (cb: (event: { path: string }) => void) => () => void
+  onFileTreeHighlight: (cb: (payload: { relPaths: string[]; seq: number }) => void) => () => void
   /** The file viewer asks to open a file in the editor. */
   onViewerOpenFile: (cb: (file: { absolute: string; relPath: string }) => void) => () => void
 
@@ -341,6 +342,12 @@ const editorApi: EditorAPI = {
     }
     ipcRenderer.on('filetree:fs-changed', handler)
     return () => ipcRenderer.removeListener('filetree:fs-changed', handler)
+  },
+
+  onFileTreeHighlight: (cb: (payload: { relPaths: string[]; seq: number }) => void) => {
+    const handler = (_: unknown, payload: { relPaths: string[]; seq: number }): void => cb(payload)
+    ipcRenderer.on('filetree:highlight', handler)
+    return () => ipcRenderer.removeListener('filetree:highlight', handler)
   },
 
   onViewerOpenFile: (cb: (file: { absolute: string; relPath: string }) => void) => {
