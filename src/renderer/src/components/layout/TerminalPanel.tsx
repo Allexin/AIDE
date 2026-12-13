@@ -832,11 +832,12 @@ interface TabButtonProps {
   isActive: boolean
   isLocked: boolean
   canClose: boolean
+  tabRef?: (el: HTMLDivElement | null) => void
   onSelect: () => void
   onClose: () => void
 }
 
-function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: TabButtonProps): React.ReactElement {
+function TabButton({ tab, isActive, isLocked, canClose, tabRef, onSelect, onClose }: TabButtonProps): React.ReactElement {
   const [dim, setDim] = useState(false)
   const [hovered, setHovered] = useState(false)
   const subagentState = useSubagentStore((s) => s.byTab[tab.tabId])
@@ -863,7 +864,20 @@ function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: Tab
 
   return (
     <div
+      ref={tabRef}
       onClick={onSelect}
+      onMouseDown={(e) => {
+        if (e.button === 1 && canClose) {
+          e.preventDefault()
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1 && canClose) {
+          e.preventDefault()
+          e.stopPropagation()
+          onClose()
+        }
+      }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       title={tooltip}
@@ -943,53 +957,173 @@ function TabButton({ tab, isActive, isLocked, canClose, onSelect, onClose }: Tab
 
 // ── TabStrip ─────────────────────────────────────────────────────────────────
 
+interface TabStripItem {
+  tabId: string
+  sessionId: string | null
+  slug: string
+  exited: boolean
+  attention: boolean
+}
+
 interface TabStripProps {
-  tabs: Array<{ tabId: string; sessionId: string | null; slug: string; exited: boolean; attention: boolean }>
+  tabs: TabStripItem[]
   activeTabId: string | null
   remoteLockedTabs: Set<string>
   onSelectTab: (tabId: string) => void
   onCloseTab: (tabId: string) => void
 }
 
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const v of a) {
+    if (!b.has(v)) return false
+  }
+  return true
+}
+
+function getTabStripFadeMask(canScrollLeft: boolean, canScrollRight: boolean): string | undefined {
+  if (canScrollLeft && canScrollRight) {
+    return 'linear-gradient(to right, transparent 0, black 20px, black calc(100% - 20px), transparent 100%)'
+  }
+  if (canScrollLeft) {
+    return 'linear-gradient(to right, transparent 0, black 20px, black 100%)'
+  }
+  if (canScrollRight) {
+    return 'linear-gradient(to right, black 0, black calc(100% - 20px), transparent 100%)'
+  }
+  return undefined
+}
+
 function TabStrip({ tabs, activeTabId, remoteLockedTabs, onSelectTab, onCloseTab }: TabStripProps): React.ReactElement {
   const stripRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const tabElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const [canScrollLeft, setCanScrollLeft] = useState(false)
   const [canScrollRight, setCanScrollRight] = useState(false)
+  const [hiddenTabIds, setHiddenTabIds] = useState<Set<string>>(() => new Set())
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuBtnHovered, setMenuBtnHovered] = useState(false)
+  const [attentionDim, setAttentionDim] = useState(false)
+  const subagentsByTab = useSubagentStore((s) => s.byTab)
+
+  const hasOverflow = canScrollLeft || canScrollRight
+
+  const hiddenHasAttention = tabs.some(
+    (tab) =>
+      hiddenTabIds.has(tab.tabId) &&
+      (tab.attention || (subagentsByTab[tab.tabId]?.pendingFinished.length ?? 0) > 0)
+  )
 
   const updateScrollState = useCallback(() => {
     const el = stripRef.current
     if (!el) return
-    setCanScrollLeft(el.scrollLeft > 0)
+    setCanScrollLeft(el.scrollLeft > 1)
     setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 1)
+
+    const stripRect = el.getBoundingClientRect()
+    const nextHidden = new Set<string>()
+    for (const [id, tabEl] of tabElsRef.current) {
+      const r = tabEl.getBoundingClientRect()
+      if (r.left < stripRect.left - 4 || r.right > stripRect.right + 4) {
+        nextHidden.add(id)
+      }
+    }
+    setHiddenTabIds((prev) => (setsEqual(prev, nextHidden) ? prev : nextHidden))
   }, [])
 
-  useEffect(() => {
+  // Recompute overflow when tabs or subagent badges change layout
+  useLayoutEffect(() => {
     updateScrollState()
-  }, [tabs, updateScrollState])
+  }, [tabs, subagentsByTab, updateScrollState])
 
-  // The strip's onScroll keeps the arrows in sync while the smooth scroll runs.
-  const scroll = (dir: 'left' | 'right') => {
-    stripRef.current?.scrollBy({ left: dir === 'left' ? -120 : 120, behavior: 'smooth' })
-  }
+  // Recompute overflow when the strip resizes (window resize, 25%/75% panel swap)
+  useEffect(() => {
+    const el = stripRef.current
+    if (!el) return
+    const ro = new ResizeObserver(updateScrollState)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [updateScrollState])
+
+  // Translate vertical mouse wheel into horizontal scroll over the tab strip
+  useEffect(() => {
+    const el = stripRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent): void => {
+      if (el.scrollWidth <= el.clientWidth) return
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+      e.preventDefault()
+      let delta = e.deltaY
+      if (e.deltaMode === 1) delta *= 32
+      else if (e.deltaMode === 2) delta *= el.clientWidth
+      el.scrollLeft += delta
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
+
+  // Keep the active tab scrolled into view when switched or created
+  useEffect(() => {
+    if (!activeTabId) return
+    tabElsRef.current.get(activeTabId)?.scrollIntoView({
+      inline: 'nearest',
+      block: 'nearest',
+      behavior: 'smooth'
+    })
+  }, [activeTabId])
+
+  // Close the overflow dropdown once all tabs fit again
+  useEffect(() => {
+    if (!hasOverflow && menuOpen) setMenuOpen(false)
+  }, [hasOverflow, menuOpen])
+
+  // Close the overflow dropdown on outside click or Escape
+  useEffect(() => {
+    if (!menuOpen) return
+    const onDown = (e: MouseEvent): void => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
+
+  // Blink the overflow button when an off-screen tab requires attention
+  useEffect(() => {
+    if (!hiddenHasAttention) {
+      setAttentionDim(false)
+      return
+    }
+    const id = setInterval(() => setAttentionDim((d) => !d), 500)
+    return () => clearInterval(id)
+  }, [hiddenHasAttention])
+
+  const fadeMask = getTabStripFadeMask(canScrollLeft, canScrollRight)
 
   return (
     <>
-      {canScrollLeft && (
-        <button style={headerBtnStyle} onClick={() => scroll('left')} title="Scroll tabs left">
-          ‹
-        </button>
-      )}
       <div
         ref={stripRef}
         onScroll={updateScrollState}
         style={{
           flex: 1,
+          minWidth: 0,
           display: 'flex',
           alignItems: 'flex-end',
           overflowX: 'auto',
           overflowY: 'hidden',
           gap: 2,
-          scrollbarWidth: 'none'
+          scrollbarWidth: 'none',
+          maskImage: fadeMask,
+          WebkitMaskImage: fadeMask
         }}
       >
         {tabs.map((tab) => (
@@ -999,17 +1133,252 @@ function TabStrip({ tabs, activeTabId, remoteLockedTabs, onSelectTab, onCloseTab
             isActive={tab.tabId === activeTabId}
             isLocked={remoteLockedTabs.has(tab.tabId)}
             canClose={tabs.length > 1}
+            tabRef={(el) => {
+              if (el) tabElsRef.current.set(tab.tabId, el)
+              else tabElsRef.current.delete(tab.tabId)
+            }}
             onSelect={() => onSelectTab(tab.tabId)}
             onClose={() => onCloseTab(tab.tabId)}
           />
         ))}
       </div>
-      {canScrollRight && (
-        <button style={headerBtnStyle} onClick={() => scroll('right')} title="Scroll tabs right">
-          ›
-        </button>
+
+      {hasOverflow && (
+        <div ref={menuRef} style={{ position: 'relative', flexShrink: 0 }}>
+          <button
+            title={hiddenHasAttention ? 'All tabs (hidden tab needs attention)' : 'All open tabs'}
+            onMouseDown={(e) => e.stopPropagation()}
+            onMouseEnter={() => setMenuBtnHovered(true)}
+            onMouseLeave={() => setMenuBtnHovered(false)}
+            onClick={(e) => {
+              e.stopPropagation()
+              setMenuOpen((o) => !o)
+            }}
+            style={{
+              background: menuOpen ? '#3d3d3d' : menuBtnHovered ? '#363636' : 'transparent',
+              border: 'none',
+              borderRadius: 3,
+              color: hiddenHasAttention
+                ? attentionDim ? '#6b5218' : '#f0a500'
+                : menuOpen || menuBtnHovered ? '#d4d4d4' : '#9a9a9a',
+              cursor: 'pointer',
+              fontSize: 11,
+              padding: '3px 6px',
+              lineHeight: 1,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 3,
+              fontVariantNumeric: 'tabular-nums',
+              userSelect: 'none'
+            }}
+          >
+            {hiddenHasAttention && (
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: attentionDim ? '#6b5218' : '#f0a500',
+                  flexShrink: 0
+                }}
+              />
+            )}
+            <span style={{ fontSize: 10 }}>▾</span>
+            <span>{tabs.length}</span>
+          </button>
+
+          {menuOpen && (
+            <div
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'absolute',
+                top: '100%',
+                right: 0,
+                marginTop: 2,
+                zIndex: 100,
+                minWidth: 220,
+                maxWidth: 320,
+                maxHeight: 360,
+                overflowY: 'auto',
+                background: '#252526',
+                border: '1px solid #454545',
+                borderRadius: 4,
+                boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+                padding: '4px 0',
+                fontFamily: 'Segoe UI, sans-serif',
+                fontSize: 12
+              }}
+            >
+              {tabs.map((tab) => (
+                <TabOverflowMenuItem
+                  key={tab.tabId}
+                  tab={tab}
+                  isActive={tab.tabId === activeTabId}
+                  isLocked={remoteLockedTabs.has(tab.tabId)}
+                  canClose={tabs.length > 1}
+                  onSelect={() => {
+                    setMenuOpen(false)
+                    onSelectTab(tab.tabId)
+                    tabElsRef.current.get(tab.tabId)?.scrollIntoView({
+                      inline: 'nearest',
+                      block: 'nearest',
+                      behavior: 'smooth'
+                    })
+                  }}
+                  onClose={() => onCloseTab(tab.tabId)}
+                />
+              ))}
+            </div>
+          )}
+        </div>
       )}
     </>
+  )
+}
+
+interface TabOverflowMenuItemProps {
+  tab: TabStripItem
+  isActive: boolean
+  isLocked: boolean
+  canClose: boolean
+  onSelect: () => void
+  onClose: () => void
+}
+
+function TabOverflowMenuItem({
+  tab,
+  isActive,
+  isLocked,
+  canClose,
+  onSelect,
+  onClose
+}: TabOverflowMenuItemProps): React.ReactElement {
+  const [hovered, setHovered] = useState(false)
+  const [closeHovered, setCloseHovered] = useState(false)
+  const [dim, setDim] = useState(false)
+  const subagentState = useSubagentStore((s) => s.byTab[tab.tabId])
+  const runningSubagents = subagentState?.running.length ?? 0
+  const pendingFinishedSubagents = subagentState?.pendingFinished.length ?? 0
+  const tooltip = [tab.slug, ...(tab.sessionId ? [`[${tab.sessionId}]`] : [])].join('\n')
+
+  useEffect(() => {
+    if (!tab.attention && pendingFinishedSubagents === 0) {
+      setDim(false)
+      return
+    }
+    const id = setInterval(() => setDim((d) => !d), 500)
+    return () => clearInterval(id)
+  }, [tab.attention, pendingFinishedSubagents])
+
+  const textColor = tab.attention
+    ? dim ? '#8a6820' : '#f0a500'
+    : tab.exited
+      ? '#666'
+      : hovered || isActive
+        ? '#ffffff'
+        : '#cccccc'
+
+  return (
+    <div
+      role="menuitem"
+      title={tooltip}
+      onClick={onSelect}
+      onMouseDown={(e) => {
+        if (e.button === 1 && canClose) {
+          e.preventDefault()
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1 && canClose) {
+          e.preventDefault()
+          e.stopPropagation()
+          onClose()
+        }
+      }}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        padding: '6px 8px 6px 10px',
+        background: hovered ? '#094771' : isActive ? '#2a2d2e' : 'transparent',
+        borderLeft: `2px solid ${isActive ? '#0e639c' : 'transparent'}`,
+        color: textColor,
+        fontWeight: isActive ? 600 : 400,
+        cursor: 'pointer',
+        userSelect: 'none'
+      }}
+    >
+      {isLocked && <span title="Remotely controlled" style={{ flexShrink: 0, fontSize: 12 }}>📱</span>}
+      <span
+        style={{
+          flex: 1,
+          minWidth: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap'
+        }}
+      >
+        {tab.slug}
+      </span>
+      {runningSubagents > 0 && (
+        <span
+          title={`${runningSubagents} running subagent${runningSubagents === 1 ? '' : 's'}`}
+          style={{
+            flexShrink: 0,
+            fontSize: 10,
+            padding: '0 4px',
+            borderRadius: 3,
+            background: '#22303c',
+            color: '#4fc3f7',
+            fontVariantNumeric: 'tabular-nums',
+            fontWeight: 400
+          }}
+        >
+          {runningSubagents}
+        </span>
+      )}
+      {pendingFinishedSubagents > 0 && (
+        <span
+          title={`${pendingFinishedSubagents} finished subagent${pendingFinishedSubagents === 1 ? '' : 's'} waiting to notify`}
+          style={{
+            flexShrink: 0,
+            fontSize: 10,
+            color: dim ? '#6b5218' : '#ffd866',
+            fontWeight: 400
+          }}
+        >
+          ✓
+        </span>
+      )}
+      {canClose && (
+        <button
+          type="button"
+          title="Close tab"
+          onClick={(e) => {
+            e.stopPropagation()
+            onClose()
+          }}
+          onMouseEnter={() => setCloseHovered(true)}
+          onMouseLeave={() => setCloseHovered(false)}
+          style={{
+            background: closeHovered ? 'rgba(255,255,255,0.15)' : 'none',
+            border: 'none',
+            borderRadius: 3,
+            color: closeHovered ? '#ffffff' : hovered ? '#cccccc' : '#6e6e6e',
+            cursor: 'pointer',
+            fontSize: 14,
+            lineHeight: 1,
+            padding: '0 3px',
+            flexShrink: 0
+          }}
+        >
+          ×
+        </button>
+      )}
+    </div>
   )
 }
 
