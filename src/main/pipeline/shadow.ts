@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { lstat, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -165,7 +165,13 @@ async function withWorkIndex<T>(ctx: ScopeGit, state: WorkTreeState, read: (env:
   const temp = join(tmpdir(), `aide-shadow-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
   const index = join(ctx.gitDir, 'index')
   try {
-    if (existsSync(index)) copyFileSync(index, temp)
+    if (existsSync(index)) {
+      const st = statSync(index)
+      copyFileSync(index, temp)
+      // Preserve the original index mtime so Git's racy-git check still catches
+      // same-second same-size edits when the copy happens in a later second.
+      utimesSync(temp, st.atime, st.mtime)
+    }
     const env = { ...process.env, GIT_INDEX_FILE: temp }
     await addAll(ctx, state, env)
     return await read(env)

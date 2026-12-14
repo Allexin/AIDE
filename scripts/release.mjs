@@ -289,6 +289,58 @@ export function resolveReleaseAction({
 }
 
 /**
+ * Decide what the full multi-platform release orchestrator (`release-all.mjs`) should do:
+ * - `error`: conflicting tag state, detached HEAD on a new release, or an incomplete tag
+ *   whose local binaries are not all present (refuses to silently re-publish a broken tag).
+ * - `noop`: detached HEAD at a tag whose Windows + Linux releases are already complete.
+ * - `resume-publish`: HEAD matches `headTag`, remote release is incomplete, AND every
+ *   Windows + Linux artifact is already built locally in `release/` → skip builds/VM and
+ *   finish pushing + uploading.
+ * - `build-and-publish`: run full build-all-first flow (Win + Linux builds/tests/packs
+ *   first; commit, tag, push, and publish once every binary is verified).
+ */
+export function resolveFullReleasePlan({
+  tagState,
+  isCompleteForAll,
+  hasAllLocalAssets,
+  onBranch,
+  headTag
+}) {
+  if (tagState.status === 'conflict') {
+    return { action: 'error', message: tagState.message }
+  }
+  if (tagState.status === 'match') {
+    if (!isCompleteForAll) {
+      if (hasAllLocalAssets) {
+        return {
+          action: 'resume-publish',
+          message: `All Windows and Linux binaries for ${headTag} are already built locally — resuming publish.`
+        }
+      }
+      return {
+        action: 'error',
+        message:
+          `Tag ${headTag} points to HEAD, its GitHub release is incomplete, and not all local binaries are present in release/. ` +
+          `Delete the incomplete release/tag ${headTag} before starting a fresh release.`
+      }
+    }
+    if (!onBranch) {
+      return {
+        action: 'noop',
+        message: `Release ${headTag} is already complete for both Windows and Linux (detached HEAD at ${headTag}) — nothing to do.`
+      }
+    }
+  }
+  if (!onBranch) {
+    return {
+      action: 'error',
+      message: 'Full release must be run from a branch (HEAD is detached).'
+    }
+  }
+  return { action: 'build-and-publish' }
+}
+
+/**
  * True only when `release` is published, carries every expected package + SHA256SUMS
  * in `uploaded` state, AND the remote `SHA256SUMS` manifest has no conflicting duplicate
  * hashes, lists every expected package with a matching digest (when available), and has
@@ -450,7 +502,8 @@ function fail(message) {
   process.exit(1)
 }
 
-function fetchPrevVersion(excludeVersion) {
+/** Fetch the previous stable release version from GitHub; throws on error. */
+export function fetchPreviousReleaseVersion(excludeVersion) {
   console.log('🌐 Fetching previous stable release from GitHub...')
   const prevResult = spawnSync(process.execPath, [
     'scripts/get-prev-release.mjs',
@@ -461,13 +514,165 @@ function fetchPrevVersion(excludeVersion) {
   })
   if (prevResult.status !== 0) {
     process.stderr.write(prevResult.stderr || '')
-    console.error('\n❌ Cannot generate release notes without the previous release version.')
-    console.error('   Fix the issue above and re-run, or create release notes manually.')
-    process.exit(1)
+    throw new Error(
+      'Cannot generate release notes without the previous release version. ' +
+      'Fix the issue above and re-run, or create release notes manually.'
+    )
   }
   const prevVersion = prevResult.stdout.trim()
   console.log(`✓ Previous stable release: v${prevVersion}`)
   return prevVersion
+}
+
+function fetchPrevVersion(excludeVersion) {
+  try {
+    return fetchPreviousReleaseVersion(excludeVersion)
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err))
+  }
+}
+
+/** Copy any compatibility alias files (e.g. legacy Windows filename) in `release/`. */
+export function applyPlatformAliases(platformConfig, releaseDir = resolve(ROOT, 'release')) {
+  for (const [source, alias] of platformConfig.aliases) {
+    const sourcePath = resolve(releaseDir, source)
+    if (existsSync(sourcePath)) copyFileSync(sourcePath, resolve(releaseDir, alias))
+  }
+}
+
+/** Return asset filenames from `assetNames` that are missing in `release/`. */
+export function listMissingAssets(assetNames, releaseDir = resolve(ROOT, 'release')) {
+  return assetNames.filter((name) => !existsSync(resolve(releaseDir, name)))
+}
+
+/**
+ * Generate (or reuse) release notes for `version` using Google Antigravity (`agy`).
+ * Validates the generated text and saves it to `release/AIDE-<version>-release-notes.txt`.
+ */
+export function generateReleaseNotes({ version, prevVersion, logEnd = 'HEAD', existingBody = '' }) {
+  const notesPath = resolve(ROOT, `release/AIDE-${version}-release-notes.txt`)
+  let notes = ''
+  let generatedNotes = false
+
+  if (existingBody && existingBody.trim()) {
+    notes = existingBody.trim()
+    console.log(`✓ Reusing release notes from existing GitHub release v${version}`)
+  } else if (existsSync(notesPath)) {
+    notes = readFileSync(notesPath, 'utf8').trim()
+    if (notes) console.log(`✓ Reusing release/AIDE-${version}-release-notes.txt`)
+  }
+
+  if (!notes) {
+    const commitLog = runGitCapture([
+      'log',
+      `v${prevVersion}..${logEnd}`,
+      '--no-merges',
+      '--format=--- %h %s%n%b'
+    ])
+    if (!commitLog) {
+      throw new Error(
+        `No commits found since v${prevVersion}. Write a description to release/AIDE-${version}-release-notes.txt and rerun to publish v${version}.`
+      )
+    }
+
+    console.log('\n🤖 Generating release notes via Google Antigravity...')
+    const today = new Date().toISOString().slice(0, 10)
+    const prompt = `You are generating release notes for AIDE (a desktop code editor).
+
+Version: ${version}
+Date: ${today}
+Previous release: ${prevVersion}
+
+Commits since previous release:
+${commitLog || '(none)'}
+
+Output ONLY the release description text, nothing else — no explanation, no markdown fences.
+Use this exact format:
+
+AIDE Stable Release ${version}
+
+## What's new
+
+- <key changes, one per line>
+
+## Fixes
+
+- <bug fixes, one per line>
+
+AIDE Release Date ${today}
+
+Rules:
+- Write in English
+- Omit "chore: release" commits
+- Group changes into "What's new" and "Fixes" sections; omit a section if empty
+- Be concise — one line per change
+- Use the commit messages as source material; rephrase for clarity
+- Do NOT call any tools; use only the commit list provided above`
+
+    const agyExe = resolveAgyExecutable()
+    // Proxy is required for Antigravity to reach Google APIs in restricted networks.
+    // Set HTTPS_PROXY in your environment to override the default.
+    const proxyEnv = (process.env.HTTPS_PROXY || process.env.https_proxy) ? {} : {
+      HTTPS_PROXY: 'http://192.168.1.99:7897',
+      HTTP_PROXY:  'http://192.168.1.99:7897',
+      NO_PROXY:    'localhost,127.0.0.1,::1'
+    }
+    const agySettings = JSON.stringify({
+      agentMode: '',
+      toolPermission: 'request-review',
+      enableTerminalSandbox: false,
+      permissions: {
+        deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)']
+      }
+    })
+    const agyInput = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n'
+    const agyResult = spawnSync(
+      agyExe,
+      [
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--disable-slash-commands',
+        '--settings', agySettings
+      ],
+      {
+        cwd: ROOT,
+        encoding: 'utf8',
+        input: agyInput,
+        maxBuffer: 10 * 1024 * 1024,
+        env: { ...process.env, ...proxyEnv, PWD: ROOT }
+      }
+    )
+    const parsedResult = parseAgyResult(agyResult.stdout || '')
+    const responseText = typeof parsedResult?.response === 'string' ? parsedResult.response.trim() : ''
+    const isOk = agyResult.status === 0 && parsedResult?.status === 'SUCCESS' && Boolean(responseText)
+    if (!isOk) {
+      const err =
+        (typeof parsedResult?.error === 'string' && parsedResult.error.trim()) ||
+        agyResult.stderr?.trim() ||
+        agyResult.error?.message ||
+        (parsedResult?.status && parsedResult.status !== 'SUCCESS' ? `status=${parsedResult.status}` : '') ||
+        'unknown error'
+      throw new Error(
+        `Google Antigravity failed: ${err}\n` +
+        `   ${formatAgyInstallHint()}\n` +
+        '   You can create release notes manually using docs/release-format.md'
+      )
+    }
+
+    notes = responseText
+    generatedNotes = true
+  }
+
+  if (!hasValidReleaseNotes(notes, version)) {
+    throw new Error(
+      `Invalid release description for v${version}. Use the version header, non-empty changelog and date footer from docs/release-format.md.`
+    )
+  }
+  if (generatedNotes) {
+    writeFileSync(notesPath, notes, 'utf8')
+    console.log(`✓ Release notes written to release/AIDE-${version}-release-notes.txt`)
+  }
+  return notes
 }
 
 async function main() {
@@ -602,136 +807,24 @@ async function main() {
     console.log(`✓ Tag v${version} created`)
   }
 
-  for (const [source, alias] of platformConfig.aliases) {
-    const sourcePath = resolve(ROOT, 'release', source)
-    if (existsSync(sourcePath)) copyFileSync(sourcePath, resolve(ROOT, 'release', alias))
-  }
-  const assetPaths = platformConfig.assets.map((name) => resolve(ROOT, 'release', name))
-  const missingAssets = assetPaths.filter((p) => !existsSync(p))
+  applyPlatformAliases(platformConfig)
+  const missingAssets = listMissingAssets(platformConfig.assets)
   if (missingAssets.length > 0) {
-    const list = missingAssets.map((p) => `release/${basename(p)}`).join(', ')
+    const list = missingAssets.map((name) => `release/${name}`).join(', ')
     fail(`Release artifact(s) not found: ${list}\n   Run "${platformConfig.packCommand}" (no version bump) and retry.`)
   }
+  const assetPaths = platformConfig.assets.map((name) => resolve(ROOT, 'release', name))
 
-  const notesPath = resolve(ROOT, `release/AIDE-${version}-release-notes.txt`)
-  let notes = ''
-  let generatedNotes = false
-  if (resume && existingRelease?.body?.trim()) {
-    notes = existingRelease.body.trim()
-    console.log(`✓ Reusing release notes from existing GitHub release v${version}`)
-  } else if (existsSync(notesPath)) {
-    notes = readFileSync(notesPath, 'utf8').trim()
-    if (notes) console.log(`✓ Reusing release/AIDE-${version}-release-notes.txt`)
-  }
-
-  if (!notes) {
-    // Step 5: collect commit log since previous stable release (exclude script-generated release commit)
-    const prevVersion = fetchPrevVersion(resume ? version : undefined)
+  let notes
+  try {
+    const existingBody = resume && existingRelease?.body?.trim() ? existingRelease.body.trim() : ''
+    const notesPath = resolve(ROOT, `release/AIDE-${version}-release-notes.txt`)
+    const hasLocalNotes = existsSync(notesPath) && Boolean(readFileSync(notesPath, 'utf8').trim())
+    const prevVersion = existingBody || hasLocalNotes ? '' : fetchPrevVersion(resume ? version : undefined)
     const logEnd = !resume || headSubject === `chore: release v${version}` ? 'HEAD~1' : 'HEAD'
-    const commitLog = runGitCapture([
-      'log',
-      `v${prevVersion}..${logEnd}`,
-      '--no-merges',
-      '--format=--- %h %s%n%b'
-    ])
-    if (!commitLog) {
-      fail(`No commits found since v${prevVersion}. Write a description to release/AIDE-${version}-release-notes.txt and rerun to publish v${version}.`)
-    }
-
-    // Step 6: generate release notes via Google Antigravity
-    console.log('\n🤖 Generating release notes via Google Antigravity...')
-    const today = new Date().toISOString().slice(0, 10)
-    const prompt = `You are generating release notes for AIDE (a desktop code editor).
-
-Version: ${version}
-Date: ${today}
-Previous release: ${prevVersion}
-
-Commits since previous release:
-${commitLog || '(none)'}
-
-Output ONLY the release description text, nothing else — no explanation, no markdown fences.
-Use this exact format:
-
-AIDE Stable Release ${version}
-
-## What's new
-
-- <key changes, one per line>
-
-## Fixes
-
-- <bug fixes, one per line>
-
-AIDE Release Date ${today}
-
-Rules:
-- Write in English
-- Omit "chore: release" commits
-- Group changes into "What's new" and "Fixes" sections; omit a section if empty
-- Be concise — one line per change
-- Use the commit messages as source material; rephrase for clarity
-- Do NOT call any tools; use only the commit list provided above`
-
-    const agyExe = resolveAgyExecutable()
-    // Proxy is required for Antigravity to reach Google APIs in restricted networks.
-    // Set HTTPS_PROXY in your environment to override the default.
-    const proxyEnv = (process.env.HTTPS_PROXY || process.env.https_proxy) ? {} : {
-      HTTPS_PROXY: 'http://192.168.1.99:7897',
-      HTTP_PROXY:  'http://192.168.1.99:7897',
-      NO_PROXY:    'localhost,127.0.0.1,::1'
-    }
-    const agySettings = JSON.stringify({
-      agentMode: '',
-      toolPermission: 'request-review',
-      enableTerminalSandbox: false,
-      permissions: {
-        deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)']
-      }
-    })
-    const agyInput = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n'
-    const agyResult = spawnSync(
-      agyExe,
-      [
-        '--input-format', 'stream-json',
-        '--output-format', 'stream-json',
-        '--disable-slash-commands',
-        '--settings', agySettings
-      ],
-      {
-        cwd: ROOT,
-        encoding: 'utf8',
-        input: agyInput,
-        maxBuffer: 10 * 1024 * 1024,
-        env: { ...process.env, ...proxyEnv, PWD: ROOT }
-      }
-    )
-    const parsedResult = parseAgyResult(agyResult.stdout || '')
-    const responseText = typeof parsedResult?.response === 'string' ? parsedResult.response.trim() : ''
-    const isOk = agyResult.status === 0 && parsedResult?.status === 'SUCCESS' && Boolean(responseText)
-    if (!isOk) {
-      const err =
-        (typeof parsedResult?.error === 'string' && parsedResult.error.trim()) ||
-        agyResult.stderr?.trim() ||
-        agyResult.error?.message ||
-        (parsedResult?.status && parsedResult.status !== 'SUCCESS' ? `status=${parsedResult.status}` : '') ||
-        'unknown error'
-      console.error(`\n❌ Google Antigravity failed: ${err}`)
-      console.error(`   ${formatAgyInstallHint()}`)
-      console.error('   You can create release notes manually using docs/release-format.md')
-      process.exit(1)
-    }
-
-    notes = responseText
-    generatedNotes = true
-  }
-
-  if (!hasValidReleaseNotes(notes, version)) {
-    fail(`Invalid release description for v${version}. Use the version header, non-empty changelog and date footer from docs/release-format.md.`)
-  }
-  if (generatedNotes) {
-    writeFileSync(notesPath, notes, 'utf8')
-    console.log(`✓ Release notes written to release/AIDE-${version}-release-notes.txt`)
+    notes = generateReleaseNotes({ version, prevVersion, logEnd, existingBody })
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err))
   }
 
   // Step 7: push commit + tag (skip when attaching artifacts to an already-published release)

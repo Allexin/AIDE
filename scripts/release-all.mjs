@@ -2,35 +2,58 @@
 /**
  * Full AIDE Release Orchestrator (Windows + Linux via Hyper-V VM `aide-linux`).
  *
+ * Build-everything-first, publish-once architecture:
+ *   0. Preflight: verify GitHub token/access, git cleanliness, commit log since previous
+ *      release, and `winserver` / `aide-linux` reachability BEFORE touching anything.
+ *      If HEAD already matches a local release tag with ALL Windows + Linux binaries
+ *      present in `release/`, skips straight to Stage 4 (resume publish).
+ *   1. Windows: run typecheck + unit tests, bump patch version in package.json/package-lock.json
+ *      (rolled back automatically if any build stage fails), build and pack portable .7z.
+ *   2. Linux (Hyper-V VM `aide-linux`): start VM (if off), transfer HEAD bundle + bumped
+ *      package files, run `npm ci`, `npm run rebuild`, `typecheck`, `npm test`, build, and
+ *      `pack:linux`, pull AppImage + deb into local `release/`, then stop VM.
+ *   3. Finalize metadata (still before any git commit/tag/push/GitHub mutation):
+ *      generate/validate release notes via `agy` and compute one unified `SHA256SUMS`
+ *      covering every Windows + Linux binary.
+ *   4. Commit, tag, push, and publish ONE complete GitHub release (draft → upload all
+ *      Windows + Linux binaries + `SHA256SUMS` → publish atomically).
+ *
  * Usage:
  *   node scripts/release-all.mjs --token-file "<path>"
- *
- * Flow:
- *   1. Preflight: verify GitHub token exists and `winserver` / `aide-linux` VM is reachable
- *      BEFORE touching package.json or creating any git commit/tag.
- *   2. Windows release: runs `scripts/release.mjs --platform win --full-release`.
- *   3. Linux release:
- *      - Starts `aide-linux` on `winserver` (if off)
- *      - Waits for SSH (`aide-linux`)
- *      - Transfers the release tag as a Git bundle and checks it out on Debian 12
- *      - Installs dependencies, rebuilds native modules and runs typecheck and tests
- *      - Runs `scripts/release.mjs --platform linux` with a temporary 0600 token file
- *        (reuses existing GitHub release notes & tag, merges SHA256SUMS, uploads AppImage + deb)
- *   4. Always stops `aide-linux` in `finally` if this script started it.
- *
- * Any failure writes a clear banner to stderr (triggering AIDE's Release Errors attention tab)
- * and exits with code 1. Re-running resumes only the incomplete platform without bumping version.
+ *   node scripts/release-all.mjs --token-file "<path>" --preflight-only
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'fs'
-import { spawnSync } from 'child_process'
+import { createHash } from 'crypto'
+import { execFileSync, execSync, spawnSync } from 'child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { GITHUB_REPOSITORY_URL } from './github-release.mjs'
+import {
+  GITHUB_REPOSITORY_URL,
+  checkAccess,
+  downloadReleaseAssetText,
+  findRelease,
+  publishRelease,
+  resolveToken
+} from './github-release.mjs'
+import {
+  applyPlatformAliases,
+  classifyHeadTag,
+  fetchPreviousReleaseVersion,
+  generateReleaseNotes,
+  getPlatformConfig,
+  isPlatformReleaseComplete,
+  listMissingAssets,
+  mergeChecksums,
+  resolveFullReleasePlan,
+  sha256File
+} from './release.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
+const PKG_PATH = resolve(ROOT, 'package.json')
+const RELEASE_DIR = resolve(ROOT, 'release')
 
 const VM_HOST = process.env.AIDE_VM_HOST || 'winserver'
 const VM_NAME = process.env.AIDE_VM_NAME || 'aide-linux'
@@ -46,21 +69,8 @@ function failBanner(stage, detail, hint) {
   process.exit(1)
 }
 
-function parseTokenFile(argv) {
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--token-file' && argv[i + 1]) return argv[i + 1]
-    if (argv[i].startsWith('--token-file=')) return argv[i].slice('--token-file='.length)
-  }
-  return null
-}
-
-function resolveGithubToken(tokenFile) {
-  if (process.env.GITHUB_TOKEN?.trim()) return process.env.GITHUB_TOKEN.trim()
-  if (tokenFile && existsSync(tokenFile)) {
-    const t = readFileSync(tokenFile, 'utf8').trim()
-    if (t) return t
-  }
-  return null
+function runShell(cmd) {
+  execSync(cmd, { cwd: ROOT, stdio: 'inherit' })
 }
 
 function runInherit(cmd, args, opts = {}) {
@@ -83,6 +93,49 @@ function runCapture(cmd, args, opts = {}) {
   return res
 }
 
+function runGit(args) {
+  execFileSync('git', args, { cwd: ROOT, stdio: 'inherit' })
+}
+
+function runGitCapture(args) {
+  return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
+}
+
+function isOnBranch() {
+  const res = spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: ROOT, encoding: 'utf8' })
+  return res.status === 0
+}
+
+function resolveCommitSha(ref) {
+  const res = spawnSync('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], {
+    cwd: ROOT,
+    encoding: 'utf8'
+  })
+  return res.status === 0 ? res.stdout.trim() : null
+}
+
+function isAncestorCommit(ancestorSha, descendantSha) {
+  const res = spawnSync('git', ['merge-base', '--is-ancestor', ancestorSha, descendantSha], {
+    cwd: ROOT,
+    encoding: 'utf8'
+  })
+  return res.status === 0
+}
+
+function readVersion() {
+  return JSON.parse(readFileSync(PKG_PATH, 'utf8')).version
+}
+
+function rollbackVersionBump() {
+  console.log('\n↩️  Rolling back package.json and package-lock.json...')
+  const res = runCapture('git', ['checkout', '--', 'package.json', 'package-lock.json'])
+  if (res.status !== 0) {
+    console.error(`⚠  Could not restore package files: ${(res.stderr || res.stdout || '').trim()}`)
+  } else {
+    console.log('✓ Working tree restored (no commit, tag, or GitHub release was created)')
+  }
+}
+
 function runWinserverPs(psScript) {
   const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
   return runCapture('ssh', [
@@ -99,7 +152,6 @@ function getVmState() {
     throw new Error(`Cannot query VM "${VM_NAME}" on ${VM_HOST}: ${(res.stderr || res.stdout || '').trim()}`)
   }
   const lines = (res.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-  // Ignore CLIXML preamble if present; take last plain state line
   const state = [...lines].reverse().find((l) => /^[A-Za-z]+$/.test(l))
   if (!state) throw new Error(`Unexpected Get-VM output: ${res.stdout}`)
   return state
@@ -146,55 +198,75 @@ function waitForLinuxSsh() {
   throw new Error(`Timed out after ${SSH_WAIT_SECONDS}s waiting for SSH on ${LINUX_SSH}`)
 }
 
-function releaseLinux(version, token) {
-  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`Invalid stable release version: ${version}`)
-  const tag = `v${version}`
+/**
+ * Build, test, and package Linux binaries on the Hyper-V VM using a bundle of `HEAD`
+ * plus the locally bumped `package.json` / `package-lock.json`, then copy the built
+ * AppImage + deb back into Windows `release/`. Never touches git tags or GitHub.
+ */
+function buildAndFetchLinuxArtifacts(version, expectedHeadSha, linuxConfig) {
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`Invalid release version: ${version}`)
   const sshArgs = ['-o', 'BatchMode=yes', LINUX_SSH]
   const localDir = mkdtempSync(join(tmpdir(), 'aide-release-'))
   const bundle = join(localDir, 'source.bundle')
   let remoteDir
   try {
-    console.log(`\n📦 Transferring Git tag ${tag} to ${LINUX_SSH}...`)
-    // Keep earlier tags available to the release-notes fallback.
-    runInherit('git', ['bundle', 'create', bundle, '--tags', `refs/tags/${tag}`])
+    console.log(`\n📦 Transferring HEAD (${expectedHeadSha.slice(0, 10)}) + bumped package files to ${LINUX_SSH}...`)
+    runInherit('git', ['bundle', 'create', bundle, 'HEAD'])
+
     const temp = runCapture('ssh', [...sshArgs, 'mktemp -d /tmp/aide-release.XXXXXXXX'])
     const remotePath = temp.stdout.trim()
     if (temp.status !== 0 || !/^\/tmp\/aide-release\.[A-Za-z0-9]{8}$/.test(remotePath)) {
-      throw new Error(`Cannot create Linux release directory: ${temp.stderr.trim()}`)
+      throw new Error(`Cannot create Linux build directory: ${temp.stderr.trim()}`)
     }
     remoteDir = remotePath
-    runInherit('scp', ['-q', '-o', 'BatchMode=yes', bundle, `${LINUX_SSH}:${remoteDir}/source.bundle`])
 
-    // Clone committed objects, not the Windows working tree or its Git config.
-    // The detached checkout also makes an already-published Linux retry a no-op.
-    const remoteReleaseCmd = [
+    runInherit('scp', [
+      '-q', '-o', 'BatchMode=yes',
+      bundle,
+      PKG_PATH,
+      resolve(ROOT, 'package-lock.json'),
+      `${LINUX_SSH}:${remoteDir}/`
+    ])
+
+    const remoteBuildCmd = [
       'set -euo pipefail',
       `cd ${remoteDir}`,
-      'IFS= read -r release_token',
-      `git -c advice.detachedHead=false clone --quiet -c core.autocrlf=false --branch ${tag} source.bundle source`,
+      'git -c advice.detachedHead=false clone --quiet -c core.autocrlf=false source.bundle source',
       'cd source',
+      `test "$(git rev-parse HEAD)" = "${expectedHeadSha}"`,
+      'cp ../package.json ../package-lock.json .',
       // electron-builder derives the required Debian package homepage from origin.
       `git remote set-url origin ${GITHUB_REPOSITORY_URL}`,
-      `test "$(git rev-parse HEAD)" = "$(git rev-parse refs/tags/${tag}^{commit})"`,
       'export NODE_OPTIONS="--max-old-space-size=3072"',
       'npm ci',
       'npm run rebuild',
       'npm run typecheck',
       'npm test',
-      `trap 'rm -f -- ${remoteDir}/github-token' EXIT`,
-      'umask 077',
-      'printf "%s\\n" "$release_token" > ../github-token',
-      'unset release_token',
-      'umask 022',
-      'node scripts/release.mjs --platform linux --token-file ../github-token'
+      'npx --no-install electron-vite build',
+      linuxConfig.packCommand
     ].join('; ')
-    const res = spawnSync('ssh', [...sshArgs, remoteReleaseCmd], {
+
+    const res = spawnSync('ssh', [...sshArgs, remoteBuildCmd], {
       cwd: ROOT,
-      input: `${token}\n`,
-      stdio: ['pipe', 'inherit', 'inherit']
+      stdio: 'inherit'
     })
     if (res.error) throw new Error(`ssh failed to start: ${res.error.message}`)
-    if (res.status !== 0) throw new Error(`Linux release command failed (${res.signal || `exit code ${res.status}`})`)
+    if (res.status !== 0) throw new Error(`Linux build/test/pack failed (${res.signal || `exit code ${res.status}`})`)
+
+    mkdirSync(RELEASE_DIR, { recursive: true })
+    console.log(`\n📥 Downloading Linux artifacts for v${version} into release/...`)
+    for (const assetName of linuxConfig.assets) {
+      runInherit('scp', [
+        '-q', '-o', 'BatchMode=yes',
+        `${LINUX_SSH}:${remoteDir}/source/release/${assetName}`,
+        resolve(RELEASE_DIR, assetName)
+      ])
+    }
+    const missing = listMissingAssets(linuxConfig.assets, RELEASE_DIR)
+    if (missing.length > 0) {
+      throw new Error(`Linux artifact(s) missing after download: ${missing.join(', ')}`)
+    }
+    console.log(`✓ Linux artifacts ready in release/: ${linuxConfig.assets.join(', ')}`)
   } finally {
     if (remoteDir) {
       const cleanup = spawnSync('ssh', [...sshArgs, `rm -rf -- ${remoteDir}`], {
@@ -210,85 +282,279 @@ function releaseLinux(version, token) {
 
 async function main() {
   const argv = process.argv.slice(2)
-  const tokenFile = parseTokenFile(argv)
-  const token = resolveGithubToken(tokenFile)
+  const preflightOnly = argv.includes('--preflight-only')
 
-  if (!token) {
-    failBanner(
-      'Preflight (GitHub token)',
-      'GitHub token not found (set GITHUB_TOKEN or pass --token-file <path>).'
-    )
-  }
-
-  // ── 1. Preflight: verify Hyper-V host + Linux VM before bumping version ──
-  console.log(`🔍 Preflight: checking ${VM_HOST} / VM "${VM_NAME}"...`)
+  // ── Stage 0: Preflight (zero mutations) ───────────────────────────────────
+  console.log('🔍 Stage 0/4: Preflight checks...')
+  let token
   try {
-    const initialVmState = getVmState()
-    console.log(`✓ ${VM_HOST} reachable; VM "${VM_NAME}" state: ${initialVmState}`)
+    token = resolveToken(argv)
+    await checkAccess(token)
+    console.log('✓ GitHub token accepted')
   } catch (err) {
-    failBanner(
-      'Preflight (Linux VM host)',
-      err.message,
-      'Nothing was bumped or pushed. Fix connectivity to winserver/aide-linux and retry.'
-    )
+    failBanner('Preflight (GitHub)', err instanceof Error ? err.message : String(err))
   }
 
-  if (argv.includes('--preflight-only')) {
-    console.log('✓ Preflight OK (--preflight-only)')
+  const headVersion = readVersion()
+  const headTag = `v${headVersion}`
+  const headSha = resolveCommitSha('HEAD')
+  const headSubject = runGitCapture(['log', '-1', '--format=%s'])
+  const tagCommitSha = resolveCommitSha(`refs/tags/${headTag}`)
+  const isTagAncestorOfHead = Boolean(
+    tagCommitSha && headSha && tagCommitSha !== headSha && isAncestorCommit(tagCommitSha, headSha)
+  )
+  const tagState = classifyHeadTag({
+    headSha,
+    headSubject,
+    tagName: headTag,
+    tagCommitSha,
+    isTagAncestorOfHead
+  })
+  const onBranch = isOnBranch()
+
+  const headWinConfig = getPlatformConfig('win', headVersion)
+  const headLinuxConfig = getPlatformConfig('linux', headVersion)
+  const headAllAssets = [...headWinConfig.assets, ...headLinuxConfig.assets]
+
+  let existingRelease = null
+  let isCompleteForAll = false
+  if (tagState.status === 'match') {
+    try {
+      existingRelease = await findRelease(token, headTag)
+      const remoteChecksumsText = existingRelease
+        ? await downloadReleaseAssetText(token, existingRelease, 'SHA256SUMS')
+        : null
+      const winComplete = isPlatformReleaseComplete(existingRelease, headWinConfig.assets, remoteChecksumsText)
+      const linuxComplete = isPlatformReleaseComplete(existingRelease, headLinuxConfig.assets, remoteChecksumsText)
+      isCompleteForAll = winComplete && linuxComplete
+    } catch (err) {
+      failBanner('Preflight (GitHub releases)', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const hasAllLocalAssets = listMissingAssets(headAllAssets, RELEASE_DIR).length === 0
+  const plan = resolveFullReleasePlan({
+    tagState,
+    isCompleteForAll,
+    hasAllLocalAssets,
+    onBranch,
+    headTag
+  })
+
+  if (plan.action === 'error') {
+    failBanner('Preflight (git/release state)', plan.message)
+  }
+  if (plan.action === 'noop') {
+    console.log(`\n✓ ${plan.message}`)
+    if (existingRelease?.html_url) console.log(`🔗 ${existingRelease.html_url}`)
     return
   }
 
-  // ── 2. Windows release (bumps version, builds, packs, commits, tags, pushes, uploads win) ──
-  console.log('\n==================== STAGE 1/2: WINDOWS RELEASE ====================')
-  const winArgs = [resolve(ROOT, 'scripts/release.mjs'), '--platform', 'win', '--full-release']
-  if (tokenFile) winArgs.push('--token-file', tokenFile)
+  const resume = plan.action === 'resume-publish'
+  let version = headVersion
+  let winConfig = headWinConfig
+  let linuxConfig = headLinuxConfig
+  let prevVersion = ''
+  let notes = ''
+  let versionBumped = false
+
+  if (resume) {
+    console.log(`\n↻ ${plan.message}`)
+    if (preflightOnly) {
+      console.log('✓ Preflight OK (--preflight-only, resume-publish ready)')
+      return
+    }
+  } else {
+    const dirty = runGitCapture(['status', '--porcelain'])
+    if (dirty) {
+      failBanner(
+        'Preflight (working tree)',
+        'Working tree has uncommitted changes. Commit or stash them before releasing.'
+      )
+    }
+
+    try {
+      const initialVmState = getVmState()
+      console.log(`✓ ${VM_HOST} reachable; VM "${VM_NAME}" state: ${initialVmState}`)
+    } catch (err) {
+      failBanner(
+        'Preflight (Linux VM host)',
+        err instanceof Error ? err.message : String(err),
+        'Nothing was bumped or pushed. Fix connectivity to winserver/aide-linux and retry.'
+      )
+    }
+
+    try {
+      prevVersion = fetchPreviousReleaseVersion()
+      const commitLog = runGitCapture(['log', `v${prevVersion}..HEAD`, '--no-merges', '--oneline'])
+      if (!commitLog) {
+        throw new Error(`No commits found since v${prevVersion}. Nothing to release.`)
+      }
+      console.log(`✓ Commits ready since v${prevVersion}`)
+    } catch (err) {
+      failBanner('Preflight (release log)', err instanceof Error ? err.message : String(err))
+    }
+
+    if (preflightOnly) {
+      console.log('✓ Preflight OK (--preflight-only)')
+      return
+    }
+
+    // Everything in Stages 1–3 runs BEFORE any git commit, tag, push, or GitHub release.
+    // On any failure here, package.json & package-lock.json are restored automatically.
+    try {
+      // ── Stage 1: Windows tests, version bump, build & pack ────────────────
+      console.log('\n==================== STAGE 1/4: WINDOWS TEST, BUILD & PACK ====================')
+      runShell('npm run typecheck')
+      runShell('npm test')
+
+      console.log('\n🔢 Bumping patch version (local only until all binaries succeed)...')
+      runShell('npm version patch --no-git-tag-version')
+      versionBumped = true
+      version = readVersion()
+      winConfig = getPlatformConfig('win', version)
+      linuxConfig = getPlatformConfig('linux', version)
+      console.log(`✓ Target version: v${version}`)
+
+      console.log('\n🔨 Building Windows app...')
+      runShell('npx --no-install electron-vite build')
+      console.log(`\n📦 Packaging ${winConfig.packLabel}...`)
+      runShell(winConfig.packCommand)
+      applyPlatformAliases(winConfig, RELEASE_DIR)
+
+      const missingWin = listMissingAssets(winConfig.assets, RELEASE_DIR)
+      if (missingWin.length > 0) {
+        throw new Error(`Windows artifact(s) not found after pack: ${missingWin.join(', ')}`)
+      }
+      console.log(`✓ Windows artifacts ready in release/: ${winConfig.assets.join(', ')}`)
+
+      // ── Stage 2: Linux VM tests, build, pack & download ───────────────────
+      console.log('\n==================== STAGE 2/4: LINUX VM TEST, BUILD & PACK ====================')
+      let startedVm = false
+      try {
+        const currentState = getVmState()
+        if (currentState !== 'Running') {
+          startVm()
+          startedVm = true
+        } else {
+          console.log(`✓ VM "${VM_NAME}" is already running`)
+        }
+        waitForLinuxSsh()
+        buildAndFetchLinuxArtifacts(version, headSha, linuxConfig)
+      } finally {
+        if (startedVm) stopVm()
+      }
+
+      // ── Stage 3: Release notes (still before commit/tag/push) ─────────────
+      console.log('\n==================== STAGE 3/4: RELEASE NOTES & CHECKSUMS ====================')
+      notes = generateReleaseNotes({ version, prevVersion, logEnd: 'HEAD' })
+    } catch (err) {
+      if (versionBumped) rollbackVersionBump()
+      failBanner(
+        `Build & Verify (v${version})`,
+        err instanceof Error ? err.message : String(err),
+        'No git commit, tag, push, or GitHub release was created. Fix the error and press Release again.'
+      )
+    }
+  }
+
+  // ── Stage 4: Unified SHA256SUMS, commit, tag, push & atomic GitHub publish ─
+  console.log('\n==================== STAGE 4/4: COMMIT, TAG & PUBLISH ====================')
+  const allAssets = [...winConfig.assets, ...linuxConfig.assets]
+  const missingAll = listMissingAssets(allAssets, RELEASE_DIR)
+  if (missingAll.length > 0) {
+    if (versionBumped) rollbackVersionBump()
+    failBanner('Publish (missing binaries)', `Missing release artifact(s): ${missingAll.join(', ')}`)
+  }
+  const allAssetPaths = allAssets.map((name) => resolve(RELEASE_DIR, name))
+
+  if (resume) {
+    try {
+      const existingBody = existingRelease?.body?.trim() || ''
+      const notesPath = resolve(RELEASE_DIR, `AIDE-${version}-release-notes.txt`)
+      const hasLocalNotes = existsSync(notesPath) && Boolean(readFileSync(notesPath, 'utf8').trim())
+      const resumePrev = existingBody || hasLocalNotes ? '' : fetchPreviousReleaseVersion(version)
+      const logEnd = headSubject === `chore: release v${version}` ? 'HEAD~1' : 'HEAD'
+      notes = generateReleaseNotes({ version, prevVersion: resumePrev, logEnd, existingBody })
+    } catch (err) {
+      failBanner(`Release notes (v${version})`, err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const checksumsPath = resolve(RELEASE_DIR, 'SHA256SUMS')
+  const entries = []
+  const assetDigests = {}
   try {
-    runInherit(process.execPath, winArgs)
+    for (const assetPath of allAssetPaths) {
+      const name = assetPath.split(/[\\/]/).pop()
+      const sha256 = await sha256File(assetPath)
+      entries.push({ name, sha256 })
+      assetDigests[name] = sha256
+    }
+    const checksumsText = mergeChecksums([], entries, version)
+    writeFileSync(checksumsPath, checksumsText, 'utf8')
+    assetDigests['SHA256SUMS'] = createHash('sha256').update(checksumsText, 'utf8').digest('hex')
+    console.log(`✓ Generated unified release/SHA256SUMS (${entries.map((e) => e.name).join(', ')})`)
+  } catch (err) {
+    if (versionBumped) rollbackVersionBump()
+    failBanner(`Checksums (v${version})`, err instanceof Error ? err.message : String(err))
+  }
+
+  if (!resume) {
+    try {
+      console.log('\n🔖 Committing and tagging...')
+      runGit(['add', 'package.json', 'package-lock.json'])
+      runGit(['commit', '-m', `chore: release v${version}`])
+      runGit(['tag', `v${version}`])
+      versionBumped = false
+      console.log(`✓ Tag v${version} created`)
+    } catch (err) {
+      if (versionBumped) rollbackVersionBump()
+      failBanner(`Git commit/tag (v${version})`, err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  if (!(resume && existingRelease && !existingRelease.draft)) {
+    try {
+      console.log('\n🏷️  Pushing commit and tag to origin...')
+      if (onBranch) runGit(['push', 'origin', 'HEAD'])
+      runGit(['push', 'origin', `v${version}`])
+      console.log('✓ Pushed')
+    } catch (err) {
+      failBanner(
+        `Git push (v${version})`,
+        err instanceof Error ? err.message : String(err),
+        'All Windows and Linux binaries are already built in release/. Press Release again to resume publishing without rebuilding.'
+      )
+    }
+  }
+
+  let releaseUrl
+  try {
+    console.log('\n🚀 Publishing complete GitHub release (Windows + Linux + SHA256SUMS)...')
+    releaseUrl = await publishRelease(token, {
+      tag: `v${version}`,
+      name: `AIDE Stable ${version}`,
+      body: notes,
+      assetPaths: [...allAssetPaths, checksumsPath],
+      assetDigests
+    })
   } catch (err) {
     failBanner(
-      'Windows release',
-      err.message,
-      'Fix the Windows release error and press Release again to resume.'
+      `GitHub publish (v${version})`,
+      err instanceof Error ? err.message : String(err),
+      'All Windows and Linux binaries are already built in release/. Press Release again to resume uploading without rebuilding.'
     )
   }
 
-  const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'))
-  const version = pkg.version
-  console.log(`\n✓ Windows release v${version} complete. Proceeding to Linux VM release...`)
+  console.log(`
+╔══════════════════════════════════════════╗
+║   Released v${version.padEnd(29)}║
+║   Windows + Linux + unified SHA256SUMS   ║
+╚══════════════════════════════════════════╝
 
-  // ── 3. Linux release on Hyper-V VM ──
-  console.log('\n==================== STAGE 2/2: LINUX RELEASE ====================')
-  let startedVm = false
-  let linuxErr = null
-  try {
-    const currentState = getVmState()
-    if (currentState !== 'Running') {
-      startVm()
-      startedVm = true
-    } else {
-      console.log(`✓ VM "${VM_NAME}" is already running`)
-    }
-
-    waitForLinuxSsh()
-
-    releaseLinux(version, token)
-
-    console.log(`\n✅ FULL RELEASE v${version} COMPLETE (Windows + Linux AppImage/deb + merged SHA256SUMS)!`)
-  } catch (err) {
-    linuxErr = err
-  } finally {
-    if (startedVm) {
-      stopVm()
-    }
-  }
-
-  if (linuxErr) {
-    failBanner(
-      `Linux release (v${version})`,
-      linuxErr.message,
-      `Windows v${version} is already published. Fix the Linux issue and press Release again — it will resume ONLY the Linux part without bumping version.`
-    )
-  }
+🔗 ${releaseUrl}
+`)
 }
 
-main()
+main().catch((err) => failBanner('Unexpected error', err instanceof Error ? err.message : String(err)))

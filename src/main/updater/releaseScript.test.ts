@@ -51,6 +51,13 @@ interface ReleaseModule {
     headTag: string
     targetPlatform: string
   }) => { action: 'error' | 'resume' | 'noop' | 'new'; message?: string }
+  resolveFullReleasePlan: (opts: {
+    tagState: { status: 'none' | 'match' | 'ancestor' | 'conflict'; message?: string }
+    isCompleteForAll: boolean
+    hasAllLocalAssets: boolean
+    onBranch: boolean
+    headTag: string
+  }) => { action: 'error' | 'noop' | 'resume-publish' | 'build-and-publish'; message?: string }
   verifiedRemoteChecksumNames: (
     release: ReleaseStub | null,
     version: string,
@@ -661,5 +668,70 @@ describe('scripts/release.mjs cross-platform support', () => {
         targetPlatform: 'linux'
       })
     ).toEqual({ action: 'error', message: 'conflict!' })
+  })
+
+  it('plans full multi-platform releases as build-all-first and resumes only when all local binaries exist', () => {
+    // Fresh commits on a branch → build Windows + Linux first, then commit/tag/publish once.
+    expect(
+      releaseMod.resolveFullReleasePlan({
+        tagState: { status: 'none' },
+        isCompleteForAll: false,
+        hasAllLocalAssets: false,
+        onBranch: true,
+        headTag: 'v0.1.544'
+      })
+    ).toEqual({ action: 'build-and-publish' })
+
+    expect(
+      releaseMod.resolveFullReleasePlan({
+        tagState: { status: 'ancestor' },
+        isCompleteForAll: false,
+        hasAllLocalAssets: false,
+        onBranch: true,
+        headTag: 'v0.1.543'
+      })
+    ).toEqual({ action: 'build-and-publish' })
+
+    // Local tag exists with all Win + Linux binaries in release/ and incomplete GitHub release → resume publish.
+    expect(
+      releaseMod.resolveFullReleasePlan({
+        tagState: { status: 'match' },
+        isCompleteForAll: false,
+        hasAllLocalAssets: true,
+        onBranch: true,
+        headTag: 'v0.1.544'
+      }).action
+    ).toBe('resume-publish')
+
+    // Local tag exists, GitHub release incomplete, local binaries missing → error (refuses to re-publish broken tag).
+    expect(
+      releaseMod.resolveFullReleasePlan({
+        tagState: { status: 'match' },
+        isCompleteForAll: false,
+        hasAllLocalAssets: false,
+        onBranch: true,
+        headTag: 'v0.1.543'
+      }).action
+    ).toBe('error')
+
+    // Detached HEAD at complete release → noop; detached HEAD on new work → error.
+    expect(
+      releaseMod.resolveFullReleasePlan({
+        tagState: { status: 'match' },
+        isCompleteForAll: true,
+        hasAllLocalAssets: false,
+        onBranch: false,
+        headTag: 'v0.1.544'
+      }).action
+    ).toBe('noop')
+    expect(
+      releaseMod.resolveFullReleasePlan({
+        tagState: { status: 'none' },
+        isCompleteForAll: false,
+        hasAllLocalAssets: false,
+        onBranch: false,
+        headTag: 'v0.1.544'
+      }).action
+    ).toBe('error')
   })
 })

@@ -1,19 +1,23 @@
 import { describe, it, expect } from 'vitest'
 import { resolve } from 'path'
+import { pathToFileURL } from 'url'
 import { resolveTerminalTarget, type TerminalTargetFs } from './openTerminalTarget'
 
+const isWin = process.platform === 'win32'
+
 function makeFs(files: string[], dirs: string[] = []): TerminalTargetFs {
-  const fileSet = new Set(files.map((p) => p.toLowerCase()))
-  const dirSet = new Set(dirs.map((p) => p.toLowerCase()))
+  const norm = (p: string): string => (isWin ? p.toLowerCase() : p)
+  const fileSet = new Set(files.map(norm))
+  const dirSet = new Set(dirs.map(norm))
   return {
-    existsSync: (p: string) => fileSet.has(p.toLowerCase()) || dirSet.has(p.toLowerCase()),
-    isDirectory: (p: string) => dirSet.has(p.toLowerCase()),
-    homedir: () => 'C:\\Users\\test'
+    existsSync: (p: string) => fileSet.has(norm(p)) || dirSet.has(norm(p)),
+    isDirectory: (p: string) => dirSet.has(norm(p)),
+    homedir: () => (isWin ? 'C:\\Users\\test' : '/home/test')
   }
 }
 
 describe('resolveTerminalTarget', () => {
-  const projectPath = 'E:\\Projects\\demo'
+  const projectPath = isWin ? 'E:\\Projects\\demo' : '/projects/demo'
 
   it('opens http, https, and mailto URLs externally', () => {
     const fs = makeFs([])
@@ -132,10 +136,10 @@ describe('resolveTerminalTarget', () => {
   })
 
   it('opens outside-project files via OS and blocks outside-project executables', () => {
-    const absDoc = 'D:\\docs\\notes.md'
-    const absExe = 'C:\\tools\\app.exe'
-    const absBat = 'D:\\scripts\\run.bat'
-    const absDir = 'D:\\tools.cmd'
+    const absDoc = isWin ? 'D:\\docs\\notes.md' : '/outside/docs/notes.md'
+    const absExe = isWin ? 'C:\\tools\\app.exe' : '/outside/tools/app.exe'
+    const absBat = isWin ? 'D:\\scripts\\run.bat' : '/outside/scripts/run.bat'
+    const absDir = isWin ? 'D:\\tools.cmd' : '/outside/tools.cmd'
     const fs = makeFs([absDoc, absExe, absBat], [absDir])
 
     expect(resolveTerminalTarget(absDoc, projectPath, fs)).toEqual({
@@ -159,24 +163,27 @@ describe('resolveTerminalTarget', () => {
   })
 
   it('handles file:// URLs both inside and outside the project', () => {
-    const docInProject = 'E:\\Projects\\demo\\README.md'
-    const batOutside = 'D:\\outside\\run.bat'
+    const docInProject = resolve(projectPath, 'README.md')
+    const batOutside = isWin ? 'D:\\outside\\run.bat' : '/outside/run.bat'
     const fs = makeFs([docInProject, batOutside])
 
-    expect(resolveTerminalTarget('file:///E:/Projects/demo/README.md', projectPath, fs)).toEqual({
+    const docUrl = pathToFileURL(docInProject).href
+    const batUrl = pathToFileURL(batOutside).href
+
+    expect(resolveTerminalTarget(docUrl, projectPath, fs)).toEqual({
       action: 'open-in-aide',
       target: docInProject,
       relativePath: 'README.md',
       isDirectory: false
     })
-    expect(resolveTerminalTarget('file:///E:/Projects/demo/README.md#L75-L80', projectPath, fs)).toEqual({
+    expect(resolveTerminalTarget(`${docUrl}#L75-L80`, projectPath, fs)).toEqual({
       action: 'open-in-aide',
       target: docInProject,
       relativePath: 'README.md',
       isDirectory: false,
       line: 75
     })
-    expect(resolveTerminalTarget('file:///D:/outside/run.bat', projectPath, fs)).toEqual({
+    expect(resolveTerminalTarget(batUrl, projectPath, fs)).toEqual({
       action: 'blocked',
       target: batOutside,
       reason: 'blocked-executable'
