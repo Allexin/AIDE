@@ -1,6 +1,21 @@
 import { create } from 'zustand'
 import { usePanelStore } from './usePanelStore'
 
+export interface OpenFileOptions {
+  line?: number
+  column?: number
+  preserveFocus?: boolean
+}
+
+interface PendingRevealLocation {
+  file: string
+  line: number
+  column: number
+  seq: number
+}
+
+let revealLocationSeq = 0
+
 interface EditorState {
   openFile: string | null // absolute OS path
   openRelativePath: string | null // forward-slash relative path (for display)
@@ -12,8 +27,10 @@ interface EditorState {
   triggerDiffNow: boolean // if true, trigger diff on the already-open file
   cursorPosition: { line: number; column: number } | null // for status bar
   currentLanguage: string | null // Monaco language ID of the open file
+  pendingRevealLocation: PendingRevealLocation | null
 
-  openFileInEditor: (absolutePath: string, relativePath: string) => void
+  openFileInEditor: (absolutePath: string, relativePath: string, options?: OpenFileOptions) => void
+  clearPendingRevealLocation: () => void
   closeEditor: () => void
   setPreviewBaseUrl: (url: string | null) => void
   setEditorConfig: (config: EditorConfig) => void
@@ -35,11 +52,23 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   triggerDiffNow: false,
   cursorPosition: null,
   currentLanguage: null,
+  pendingRevealLocation: null,
 
-  openFileInEditor: (absolutePath: string, relativePath: string) => {
-    set({ openFile: absolutePath, openRelativePath: relativePath })
-    usePanelStore.getState().setEditorVisible(true)
+  openFileInEditor: (absolutePath: string, relativePath: string, options?: OpenFileOptions) => {
+    const pendingRevealLocation =
+      options?.line !== undefined
+        ? {
+            file: absolutePath,
+            line: options.line,
+            column: options.column ?? 1,
+            seq: ++revealLocationSeq
+          }
+        : null
+    set({ openFile: absolutePath, openRelativePath: relativePath, pendingRevealLocation })
+    usePanelStore.getState().setEditorVisible(true, !options?.preserveFocus)
   },
+
+  clearPendingRevealLocation: () => set({ pendingRevealLocation: null }),
 
   closeEditor: () => {
     set({
@@ -48,7 +77,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       openDiffOnLoad: false,
       triggerDiffNow: false,
       cursorPosition: null,
-      currentLanguage: null
+      currentLanguage: null,
+      pendingRevealLocation: null
     })
     usePanelStore.getState().setEditorVisible(false)
   },

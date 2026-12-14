@@ -89,6 +89,18 @@ interface ToolbarInfo {
   suggestedType: string | null
 }
 
+export type OpenTerminalLinkResult =
+  | { opened: true; kind: 'external' | 'path' }
+  | {
+      opened: true
+      kind: 'project-file' | 'project-dir'
+      path: string
+      relativePath: string
+      line?: number
+      column?: number
+    }
+  | { opened: false; reason?: string }
+
 export interface EditorAPI {
   // Menu: notify main when a file is opened/closed (enables/disables Edit menu)
   notifyEditorFileChanged: (hasFile: boolean) => void
@@ -135,6 +147,7 @@ export interface EditorAPI {
   terminalWrite: (tabId: string, data: string) => void
   terminalResize: (tabId: string, cols: number, rows: number) => void
   terminalCloseTab: (tabId: string) => void
+  terminalOpenLink: (target: string) => Promise<OpenTerminalLinkResult>
   terminalOpenSessionPicker: () => void
   terminalOpenHistory: (sessionId: string, toolId: string, sessionTitle: string) => void
   onTerminalData: (cb: (tabId: string, data: string) => void) => () => void
@@ -371,6 +384,7 @@ const editorApi: EditorAPI = {
   terminalWrite: (tabId, data) => ipcRenderer.send('terminal:write', tabId, data),
   terminalResize: (tabId, cols, rows) => ipcRenderer.send('terminal:resize', tabId, cols, rows),
   terminalCloseTab: (tabId) => ipcRenderer.send('terminal:close-tab', tabId),
+  terminalOpenLink: (target) => ipcRenderer.invoke('terminal:open-link', target),
   terminalOpenSessionPicker: () => ipcRenderer.send('terminal:open-session-picker'),
   terminalOpenHistory: (sessionId: string, toolId: string, sessionTitle: string) =>
     ipcRenderer.send('terminal:open-history', sessionId, toolId, sessionTitle),

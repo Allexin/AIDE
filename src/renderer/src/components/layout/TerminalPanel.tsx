@@ -1,11 +1,18 @@
 import React, { useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { Terminal } from '@xterm/xterm'
+import { Terminal, type IBufferRange } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
+import {
+  extractTerminalToken,
+  isSameToken,
+  oscRangeToToken,
+  type TerminalToken
+} from './terminalToken'
 import { usePanelStore } from '../../store/usePanelStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
+import { useEditorStore } from '../../store/useEditorStore'
 import RunStateBanner from '../pipeline/RunStateBanner'
 import SubagentBanner from './SubagentBanner'
 import PipelineView, { PipelineTabButton } from '../pipeline/PipelineView'
@@ -124,6 +131,21 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
   // Tracks the foreground app's mouse-tracking state so the wheel can be forwarded
   // as scroll reports (e.g. to Claude Code) instead of xterm's arrow-key emulation.
   const mouseTrackingRef = useRef<MouseTrackingState>({ enabled: false, sgr: false })
+  const ctrlHoverRef = useRef<{
+    token: TerminalToken | null
+    oscLink: { uri: string; range: IBufferRange } | null
+    lastX: number
+    lastY: number
+    pointerInside: boolean
+    active: boolean
+  }>({
+    token: null,
+    oscLink: null,
+    lastX: 0,
+    lastY: 0,
+    pointerInside: false,
+    active: false
+  })
   // Ref so OSC handler can read current isActive without stale closure
   const isActiveRef = useRef(isActive)
   const onAttentionRef = useRef(onAttention)
@@ -149,7 +171,19 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
       fontSize: 14,
       cursorBlink: true,
       allowTransparency: false,
-      scrollback: 10000
+      scrollback: 10000,
+      linkHandler: {
+        // Opening is handled uniformly by Ctrl+click in onMouseDownCapture so OSC 8
+        // links never open without Ctrl or trigger twice.
+        activate: () => {},
+        hover: (_event, text, range) => {
+          ctrlHoverRef.current.oscLink = { uri: text, range }
+        },
+        leave: () => {
+          ctrlHoverRef.current.oscLink = null
+        },
+        allowNonHttpProtocols: true
+      }
     })
 
     const fitAddon = new FitAddon()
@@ -158,6 +192,151 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
 
     terminalRef.current = terminal
     fitAddonRef.current = fitAddon
+
+    // Ctrl+hover highlights the token under the cursor using terminal selection;
+    // Ctrl+click opens that token via the OS (URL or local path).
+    const setPointerCursor = (enabled: boolean): void => {
+      terminal.element?.classList.toggle('xterm-cursor-pointer', enabled)
+    }
+
+    const clearCtrlHover = (): void => {
+      const state = ctrlHoverRef.current
+      if (state.active) {
+        terminal.clearSelection()
+        state.active = false
+        state.token = null
+      }
+      setPointerCursor(false)
+    }
+
+    const resolveTokenAtPoint = (clientX: number, clientY: number): TerminalToken | null => {
+      const screenEl = container.querySelector('.xterm-screen') as HTMLElement | null
+      if (!screenEl) return null
+      const rect = screenEl.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return null
+      const x = clientX - rect.left
+      const y = clientY - rect.top
+      if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) return null
+
+      const cols = terminal.cols
+      const rows = terminal.rows
+      if (cols <= 0 || rows <= 0) return null
+      const col = Math.min(cols - 1, Math.floor((x / rect.width) * cols))
+      const viewportRow = Math.min(rows - 1, Math.floor((y / rect.height) * rows))
+      const bufferRow = terminal.buffer.active.viewportY + viewportRow
+
+      // Prefer an active OSC 8 hyperlink when the cursor cell is within its range.
+      const oscLink = ctrlHoverRef.current.oscLink
+      if (oscLink) {
+        const oscToken = oscRangeToToken(oscLink.uri, oscLink.range, cols)
+        if (oscToken) {
+          const cursorLinear = bufferRow * cols + col
+          const startLinear = oscToken.row * cols + oscToken.col
+          if (cursorLinear >= startLinear && cursorLinear < startLinear + oscToken.length) {
+            return oscToken
+          }
+        }
+      }
+
+      return extractTerminalToken(terminal.buffer.active, col, bufferRow, cols)
+    }
+
+    const updateCtrlHover = (clientX: number, clientY: number): void => {
+      const state = ctrlHoverRef.current
+      const next = resolveTokenAtPoint(clientX, clientY)
+      if (next) {
+        if (!state.active || !isSameToken(state.token, next)) {
+          terminal.select(next.col, next.row, next.length)
+          state.token = next
+          state.active = true
+        }
+        setPointerCursor(true)
+      } else {
+        terminal.clearSelection()
+        state.token = null
+        state.active = false
+        setPointerCursor(false)
+      }
+    }
+
+    const onMouseMove = (e: MouseEvent): void => {
+      const state = ctrlHoverRef.current
+      state.lastX = e.clientX
+      state.lastY = e.clientY
+      state.pointerInside = true
+      if (e.ctrlKey && e.buttons === 0) {
+        updateCtrlHover(e.clientX, e.clientY)
+      } else if (!e.ctrlKey && state.active) {
+        clearCtrlHover()
+      }
+    }
+
+    const onMouseLeave = (): void => {
+      ctrlHoverRef.current.pointerInside = false
+      clearCtrlHover()
+    }
+
+    const openTerminalLinkTarget = async (target: string): Promise<void> => {
+      try {
+        const res = await window.editorApi.terminalOpenLink(target)
+        if (!res.opened) return
+        if (res.kind === 'project-file') {
+          const fileTree = useFileTreeStore.getState()
+          const node = await fileTree.revealPath(res.relativePath, 'file')
+          const absPath = node?.path ?? res.path
+          const relPath = node?.relativePath ?? res.relativePath
+          useEditorStore.getState().openFileInEditor(absPath, relPath, {
+            line: res.line,
+            column: res.column,
+            preserveFocus: true
+          })
+          if (node) fileTree.scrollToPath(node.path)
+        } else if (res.kind === 'project-dir') {
+          const fileTree = useFileTreeStore.getState()
+          const node = await fileTree.revealPath(res.relativePath, 'directory')
+          if (node) fileTree.scrollToPath(node.path)
+        }
+      } catch {
+        // Ignore IPC errors on link open
+      }
+    }
+
+    const onMouseDownCapture = (e: MouseEvent): void => {
+      if (!e.ctrlKey || e.button !== 0) return
+      const token = resolveTokenAtPoint(e.clientX, e.clientY)
+      e.preventDefault()
+      e.stopPropagation()
+      clearCtrlHover()
+      terminal.clearSelection()
+      if (token) {
+        void openTerminalLinkTarget(token.text)
+      }
+    }
+
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (!isActiveRef.current) return
+      const state = ctrlHoverRef.current
+      if (e.key === 'Control' && !e.repeat && state.pointerInside) {
+        updateCtrlHover(state.lastX, state.lastY)
+      }
+    }
+
+    const onKeyUp = (e: KeyboardEvent): void => {
+      if (e.key === 'Control') {
+        clearCtrlHover()
+      }
+    }
+
+    const onWindowBlur = (): void => {
+      clearCtrlHover()
+    }
+
+    container.addEventListener('mousemove', onMouseMove)
+    container.addEventListener('mouseleave', onMouseLeave)
+    container.addEventListener('mousedown', onMouseDownCapture, true)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onWindowBlur)
 
     // Mouse wheel handling. When the foreground app (e.g. Claude Code) has mouse
     // tracking on, it lives on the alternate screen buffer where xterm has no
@@ -247,6 +426,12 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
     }
 
     return () => {
+      container.removeEventListener('mousemove', onMouseMove)
+      container.removeEventListener('mouseleave', onMouseLeave)
+      container.removeEventListener('mousedown', onMouseDownCapture, true)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onWindowBlur)
       oscDisposable.dispose()
       removeData()
       onUnmount(tabId)
@@ -282,6 +467,9 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
     if (terminal.hasSelection()) {
       navigator.clipboard.writeText(terminal.getSelection()).catch(() => {})
       terminal.clearSelection()
+      ctrlHoverRef.current.active = false
+      ctrlHoverRef.current.token = null
+      terminal.element?.classList.remove('xterm-cursor-pointer')
     } else {
       navigator.clipboard.readText().then((text) => {
         if (text) terminal.paste(text)

@@ -29,6 +29,10 @@ interface FileTreeState {
   highlightedPaths: Set<string>
   /** Monotonic sequence incremented on each highlight/jump to trigger scroll & pulse animation. */
   highlightSeq: number
+  /** Absolute OS path to scroll into view in the tree (e.g. after Ctrl+clicking a path in terminal). */
+  revealTargetPath: string | null
+  /** Monotonic sequence incremented to trigger scrolling `revealTargetPath` into view. */
+  revealSeq: number
   gitStatus: GitStatusResult | null
   modifiedOnly: boolean
   filterQuery: string
@@ -48,6 +52,8 @@ interface FileTreeState {
   clearHighlight: () => void
   clearHighlightedPath: (relPath: string) => void
   scrollToHighlight: () => void
+  revealPath: (relPath: string, kind: 'file' | 'directory') => Promise<TreeNode | null>
+  scrollToPath: (absPath: string) => void
   toggleModifiedOnly: () => void
   setFilterQuery: (query: string) => void
   refresh: () => Promise<void>
@@ -64,6 +70,8 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
   expandedDirs: new Set(),
   highlightedPaths: new Set(),
   highlightSeq: 0,
+  revealTargetPath: null,
+  revealSeq: 0,
   gitStatus: null,
   modifiedOnly: false,
   filterQuery: '',
@@ -82,7 +90,9 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
       dirContents: new Map(),
       expandedDirs: new Set(),
       highlightedPaths: new Set(),
-      highlightSeq: 0
+      highlightSeq: 0,
+      revealTargetPath: null,
+      revealSeq: 0
     })
 
     const [rootNodes, gitStatus] = await Promise.all([
@@ -254,6 +264,117 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
 
   scrollToHighlight: () => {
     set((s) => (s.highlightedPaths.size > 0 ? { highlightSeq: s.highlightSeq + 1 } : s))
+  },
+
+  scrollToPath: (absPath: string) => {
+    set((s) => ({ revealTargetPath: absPath, revealSeq: s.revealSeq + 1 }))
+  },
+
+  revealPath: async (relPath: string, kind: 'file' | 'directory') => {
+    const initial = get()
+    const { projectPath } = initial
+    if (!projectPath) return null
+
+    const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!normalizedRel) {
+      if (kind === 'directory') {
+        await get().selectDir(projectPath)
+        set((s) => ({ revealTargetPath: projectPath, revealSeq: s.revealSeq + 1 }))
+      }
+      return null
+    }
+
+    const segments = normalizedRel.split('/').filter(Boolean)
+    // Dot-prefixed entries are hidden in the file tree
+    if (segments.some((seg) => seg.startsWith('.'))) return null
+
+    const loaded = new Map<string, TreeNode[]>()
+    const isWindows = projectPath.includes('\\')
+
+    const readChildren = async (dir: string, forceRefresh = false): Promise<TreeNode[]> => {
+      if (!forceRefresh) {
+        const cached = loaded.get(dir) ?? get().dirContents.get(dir)
+        if (cached) return cached
+      }
+      try {
+        const children = await window.editorApi.readDir(dir)
+        loaded.set(dir, children)
+        return children
+      } catch {
+        return []
+      }
+    }
+
+    const matchSegment = (children: TreeNode[], seg: string): TreeNode | undefined => {
+      const exact = children.find((n) => n.name === seg)
+      if (exact) return exact
+      if (isWindows) {
+        const lower = seg.toLowerCase()
+        return children.find((n) => n.name.toLowerCase() === lower)
+      }
+      return undefined
+    }
+
+    let curDir = projectPath
+    const ancestorDirs: string[] = []
+    let targetNode: TreeNode | null = null
+
+    for (let i = 0; i < segments.length; i++) {
+      let children = await readChildren(curDir)
+      let matched = matchSegment(children, segments[i])
+      if (!matched) {
+        children = await readChildren(curDir, true)
+        matched = matchSegment(children, segments[i])
+      }
+      if (!matched) return null
+
+      if (i < segments.length - 1) {
+        ancestorDirs.push(matched.path)
+        curDir = matched.path
+      } else {
+        targetNode = matched
+      }
+    }
+
+    if (!targetNode) return null
+
+    if (kind === 'directory') {
+      await readChildren(targetNode.path)
+    }
+
+    const state = get()
+    const newContents = new Map(state.dirContents)
+    for (const [dir, nodes] of loaded) {
+      newContents.set(dir, nodes)
+    }
+    const newExpanded = new Set(state.expandedDirs)
+    for (const dir of ancestorDirs) {
+      newExpanded.add(dir)
+    }
+
+    const clearFilter = state.filterQuery.trim().length >= 2
+
+    let disableModifiedOnly = false
+    if (state.modifiedOnly) {
+      const rel = targetNode.relativePath
+      const allChanged = state.gitStatus ? [...state.gitStatus.changed, ...state.gitStatus.untracked] : []
+      const visible =
+        Boolean(state.gitStatus?.available) &&
+        (allChanged.includes(rel) ||
+          allChanged.some((p) => p.startsWith(rel + '/')) ||
+          (state.gitStatus?.untracked.some((p) => p.endsWith('/') && rel.startsWith(p)) ?? false))
+      disableModifiedOnly = !visible
+    }
+
+    set({
+      dirContents: newContents,
+      expandedDirs: newExpanded,
+      ...(kind === 'directory' ? { selectedDir: targetNode.path } : {}),
+      ...(clearFilter ? { filterQuery: '' } : {}),
+      ...(disableModifiedOnly ? { modifiedOnly: false } : {})
+    })
+
+    return targetNode
   },
 
   toggleModifiedOnly: () => set((s) => ({ modifiedOnly: !s.modifiedOnly })),

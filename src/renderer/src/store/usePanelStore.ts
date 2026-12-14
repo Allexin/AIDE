@@ -29,7 +29,7 @@ interface PanelState {
 
   // Actions
   initFromConfig: (config: PanelConfig) => void
-  setEditorVisible: (visible: boolean) => void
+  setEditorVisible: (visible: boolean, focus?: boolean) => void
   toggleTerminalCollapse: () => void
   focusEditor: () => void
   focusTerminal: () => void
@@ -72,11 +72,11 @@ export const usePanelStore = create<PanelState>((set) => ({
       logPanelExpandedHeightPx: config.logPanelExpandedHeightPx
     }),
 
-  setEditorVisible: (visible: boolean) =>
+  setEditorVisible: (visible: boolean, focus = true) =>
     set((state) => ({
       editorVisible: visible,
-      // Opening a file: focus switches to editor automatically
-      focusedPanel: visible ? 'editor' : state.focusedPanel
+      // Opening a file: focus switches to editor automatically unless caller preserves focus
+      focusedPanel: visible && focus ? 'editor' : state.focusedPanel
     })),
 
   toggleTerminalCollapse: () =>

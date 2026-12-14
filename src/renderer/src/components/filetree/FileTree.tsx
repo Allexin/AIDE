@@ -723,6 +723,7 @@ function NodeItem({
   return (
     <div>
       <div
+        data-filetree-path={node.path}
         data-filetree-highlighted={isHighlighted ? 'true' : undefined}
         style={{
           paddingLeft: depth * 16 + 8,
@@ -831,7 +832,7 @@ type DialogState =
 
 export default function FileTree(): React.ReactElement {
   const {
-    projectPath, selectedDir, dirContents, highlightSeq, gitStatus, modifiedOnly, filterQuery, fileIndexRevision,
+    projectPath, selectedDir, dirContents, highlightSeq, revealSeq, gitStatus, modifiedOnly, filterQuery, fileIndexRevision,
     contextMenu, loading,
     setContextMenu, newFileDraft, setNewFileDraft, expandDir, selectDir
   } = useFileTreeStore()
@@ -853,6 +854,21 @@ export default function FileTree(): React.ReactElement {
     const first = container.querySelector<HTMLElement>('[data-filetree-highlighted="true"]')
     first?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }, [highlightSeq, loading])
+
+  useEffect(() => {
+    if (loading || revealSeq === 0) return
+    const targetPath = useFileTreeStore.getState().revealTargetPath
+    if (!targetPath) return
+    const container = treeContainerRef.current
+    if (!container) return
+    const rows = container.querySelectorAll<HTMLElement>('[data-filetree-path]')
+    for (const el of rows) {
+      if (el.dataset.filetreePath === targetPath) {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        break
+      }
+    }
+  }, [revealSeq, loading])
 
   useEffect(() => {
     if (!filterActive || modifiedOnly) {
@@ -1087,6 +1103,7 @@ export default function FileTree(): React.ReactElement {
       >
         {/* Non-collapsible project root row (click selects root in Gallery; right-click opens root menu without Delete/Rename) */}
         <div
+          data-filetree-path={projectPath}
           title={projectPath}
           onClick={() => void selectDir(projectPath)}
           onDoubleClick={() => void window.editorApi.shellOpenPath(projectPath)}

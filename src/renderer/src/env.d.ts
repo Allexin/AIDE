@@ -183,6 +183,18 @@ interface PipelineRunSnapshot {
   state: PipelineRunState
 }
 
+type OpenTerminalLinkResult =
+  | { opened: true; kind: 'external' | 'path' }
+  | {
+      opened: true
+      kind: 'project-file' | 'project-dir'
+      path: string
+      relativePath: string
+      line?: number
+      column?: number
+    }
+  | { opened: false; reason?: string }
+
 interface EditorAPI {
   // Menu
   notifyEditorFileChanged: (hasFile: boolean) => void
@@ -227,6 +239,7 @@ interface EditorAPI {
   terminalWrite: (tabId: string, data: string) => void
   terminalResize: (tabId: string, cols: number, rows: number) => void
   terminalCloseTab: (tabId: string) => void
+  terminalOpenLink: (target: string) => Promise<OpenTerminalLinkResult>
   terminalOpenSessionPicker: () => void
   terminalOpenHistory: (sessionId: string, toolId: string, sessionTitle: string) => void
   onTerminalData: (cb: (tabId: string, data: string) => void) => () => void

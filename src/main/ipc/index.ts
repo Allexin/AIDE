@@ -6,6 +6,7 @@ import { join } from 'path'
 import { spawn } from 'child_process'
 import { getMediaKind, isBinaryMediaKind, type GalleryMode } from '../../shared/mediaTypes'
 import { getAssociatedApps, openFileWithApp } from '../shell/associatedApps'
+import { openTerminalTarget } from '../shell/openTerminalTarget'
 import { removeRecentProject, getAppState, loadOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
 import { getAppConfig, getToolConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
 import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, UpdatesConfig } from '../config/appConfig'
@@ -523,6 +524,13 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     // A tab taken by a remote client keeps the client's size; the desktop fits it again when the tab is given back.
     if (remoteServer?.isTabLocked?.(tabId)) return
     ptyRegistry.get(senderWin)?.resize(tabId, cols, rows)
+  })
+
+  // ── Terminal: open link/path clicked with Ctrl ────────────────────────────────
+  ipcMain.handle('terminal:open-link', async (event, target: string) => {
+    if (typeof target !== 'string') return { opened: false, reason: 'invalid' }
+    const projectPath = projectOf(event.sender) ?? null
+    return openTerminalTarget(target, projectPath)
   })
 
   // ── Terminal: close a single tab (kill PTY) ──────────────────────────────────

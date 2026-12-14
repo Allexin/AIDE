@@ -328,6 +328,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     projectSaveMode,
     openDiffOnLoad,
     triggerDiffNow,
+    pendingRevealLocation,
     setOpenDiffOnLoad,
     setTriggerDiffNow,
     setProjectSaveMode,
@@ -460,6 +461,20 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
 
   // ── Apply loaded content to Monaco ─────────────────────────────────────────
 
+  const applyPendingReveal = useCallback((editor: MonacoNS.editor.IStandaloneCodeEditor): boolean => {
+    const pending = useEditorStore.getState().pendingRevealLocation
+    if (!pending || pending.file !== loadedFileRef.current) return false
+    const model = editor.getModel()
+    if (!model) return false
+    const line = Math.min(Math.max(1, pending.line), model.getLineCount())
+    const maxCol = model.getLineMaxColumn(line)
+    const column = Math.min(Math.max(1, pending.column), maxCol)
+    editor.setPosition({ lineNumber: line, column })
+    editor.revealLineInCenter(line)
+    useEditorStore.getState().clearPendingRevealLocation()
+    return true
+  }, [])
+
   const applyFileToEditor = useCallback(
     (filePath: string, content: string, mtime: number) => {
       const currentOpenFile = useEditorStore.getState().openFile
@@ -479,18 +494,21 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
 
       if (editorRef.current && monacoRef.current) {
         const current = editorRef.current.getValue()
-        if (current !== content) {
+        const contentChanged = current !== content
+        if (contentChanged) {
           editorLog(`setValue len=${content.length} (was ${current.length})`)
           editorRef.current.setValue(content)
           // setValue fires onDidChangeModelContent synchronously → dirtyRef becomes true.
           // Reset it here since this change came from disk, not the user.
           setDirty(false)
-          editorRef.current.setScrollPosition({ scrollTop: 0 })
         } else {
           editorLog(`setValue skipped — content identical`)
         }
         const model = editorRef.current.getModel()
         if (model) monacoRef.current.editor.setModelLanguage(model, lang)
+        if (!applyPendingReveal(editorRef.current) && contentChanged) {
+          editorRef.current.setScrollPosition({ scrollTop: 0 })
+        }
       } else {
         // Monaco not mounted yet; content applied in onMount
         pendingContentRef.current = content
@@ -498,7 +516,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         editorLog(`Monaco not mounted, stored as pending`)
       }
     },
-    [setDirty]
+    [setDirty, applyPendingReveal]
   )
 
   // ── Diff loading ────────────────────────────────────────────────────────────
@@ -701,6 +719,12 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       loadDiff(filePath, diskContentRef.current, 'context')
     }
   }, [triggerDiffNow, setTriggerDiffNow, loadDiff])
+
+  // ── React to pendingRevealLocation when the target file is already loaded
+  useEffect(() => {
+    if (!pendingRevealLocation || !editorRef.current) return
+    applyPendingReveal(editorRef.current)
+  }, [pendingRevealLocation, applyPendingReveal])
 
   // Blur handler stored in ref so the onMount registration always calls the latest version
   const handleBlurRef = useRef<() => void>(() => {})
@@ -980,7 +1004,9 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         const model = editor.getModel()
         if (model) monacoInstance.editor.setModelLanguage(model, pendingLangRef.current)
       }
-      editor.setScrollPosition({ scrollTop: 0 })
+      if (!applyPendingReveal(editor)) {
+        editor.setScrollPosition({ scrollTop: 0 })
+      }
       pendingContentRef.current = null
       pendingLangRef.current = null
     }
