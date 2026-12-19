@@ -33,6 +33,7 @@ import { cliLog } from './cliLogger'
 import {
   getAntigravityUsageInfo,
   getCachedAntigravityEmail,
+  normalizeGoProxy,
   recordAntigravityEmail,
   recordAntigravityHookQuota
 } from './antigravityUsage'
@@ -481,7 +482,7 @@ export const antigravityTool: CliTool = {
       {
         key: 'proxy',
         label: 'Proxy address',
-        description: 'HTTP proxy for new Antigravity tabs and headless runs (e.g. http://127.0.0.1:1080). Leave empty to inherit the environment.',
+        description: 'HTTP or SOCKS5 proxy for new Antigravity tabs, usage checks, and headless runs (e.g. http://127.0.0.1:1080 or socks5://127.0.0.1:1080). Leave empty to inherit the environment.',
         type: 'string',
         default: ''
       },
@@ -527,8 +528,9 @@ export const antigravityTool: CliTool = {
 
   getEnvOverrides(): Record<string, string> {
     const value = getToolConfig(TOOL_ID).proxy
-    const proxy = typeof value === 'string' ? value.trim() : ''
-    if (!proxy) return {}
+    const rawProxy = typeof value === 'string' ? value.trim() : ''
+    if (!rawProxy) return {}
+    const proxy = normalizeGoProxy(rawProxy)
     const bypass = 'localhost,127.0.0.1,::1'
     return {
       HTTP_PROXY: proxy,

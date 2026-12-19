@@ -15,8 +15,10 @@ import {
 import { antigravityTool, formatAntigravityTitle, preloadAntigravityMcp } from './antigravity'
 import { tabActivity } from '../tabActivity'
 import {
+  buildUsageEnv,
   formatAntigravityUsage,
   hasElapsedReset,
+  normalizeGoProxy,
   parseHookQuotaPayload,
   parseUsageCommandJson
 } from './antigravityUsage'
@@ -99,7 +101,7 @@ describe('antigravityScanner', () => {
 })
 
 describe('antigravityTool helpers', () => {
-  it('parses agy -p /usage JSON, merges hook updates, computes live countdowns, and detects elapsed resets', () => {
+  it('parses agy usage JSON, merges hook updates, computes live countdowns, and detects elapsed resets', () => {
     const now = Date.parse('2026-11-22T02:00:00Z')
     const raw = JSON.stringify({
       conversation_id: '',
@@ -119,7 +121,7 @@ describe('antigravityTool helpers', () => {
               name: 'Claude and GPT models',
               buckets: [
                 { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1, reset_time: '2026-11-28T22:00:00Z' },
-                { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '2026-11-22T07:00:00Z' }
+                { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1 }
               ]
             }
           ]
@@ -134,6 +136,9 @@ describe('antigravityTool helpers', () => {
     expect(info?.tooltip).toContain('Plan: Pro')
     expect(info?.tooltip).toContain('Gemini Models (5h): 52%')
     expect(info?.tooltip).toContain('resets in 1h 30m')
+    // Inactive 0%-used buckets omit reset countdown even if a synthetic reset_time was returned
+    expect(info?.tooltip).toContain('Claude and GPT models (weekly): 0%\n')
+    expect(info?.tooltip).not.toContain('Claude and GPT models (weekly): 0% — resets')
     expect(hasElapsedReset(snap, now)).toBe(false)
 
     // 91 minutes later, the 5h reset timestamp has elapsed -> cache must invalidate
@@ -150,6 +155,73 @@ describe('antigravityTool helpers', () => {
     expect(updatedInfo).toMatchObject({ summary: '95% / 15%', level: 'critical', hasLimit: true })
     expect(updatedInfo?.tooltip).toContain('Gemini Models (5h): 95%')
     expect(updatedInfo?.tooltip).toContain('resets in 1h 29m')
+
+    // Hook payload resetting bucket to remaining_fraction=1 without reset_time clears stale resetTime
+    const resetSnap = parseHookQuotaPayload(
+      { 'gemini-5h': { remaining_fraction: 1 } },
+      'Pro',
+      now + 120_000,
+      updated
+    )!
+    expect(resetSnap.buckets.find((b) => b.id === 'gemini-5h')?.resetTime).toBeUndefined()
+  })
+
+  it('handles proto3 zero-omission exhausted buckets and leading stdout noise', () => {
+    const now = Date.parse('2026-12-19T17:00:00Z')
+    const jsonLine = JSON.stringify({
+      conversation_id: '',
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.6, reset_time: '2026-12-25T08:20:10Z' },
+                // Exhausted bucket: proto3 omits remaining_fraction=0, keeps valid reset_time
+                { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', reset_time: '2026-12-19T21:12:55Z' },
+                // Malformed bucket with neither remaining_fraction nor reset_time is skipped
+                { id: 'empty-bucket', name: 'Empty', window: '5h' }
+              ]
+            }
+          ]
+        }
+      }
+    })
+
+    const snap = parseUsageCommandJson(`Notice: checking quota\n${jsonLine}\n`, now)!
+    expect(snap.buckets).toHaveLength(2)
+    expect(snap.buckets.find((b) => b.id === 'gemini-5h')?.remainingFraction).toBe(0)
+    const info = formatAntigravityUsage(snap, now)
+    expect(info).toMatchObject({ summary: '100% / 40%', level: 'critical', hasLimit: true })
+    expect(info?.tooltip).toContain('Gemini Models (5h): 100% — resets in 4h 13m')
+    expect(hasElapsedReset(snap, Date.parse('2026-12-19T21:13:00Z'))).toBe(true)
+
+    // Hook payload with proto3 zero omission also marks 100% used
+    const hookExhausted = parseHookQuotaPayload(
+      { 'gemini-weekly': { reset_time: '2026-12-25T08:20:10Z' } },
+      null,
+      now + 1000,
+      snap
+    )!
+    expect(hookExhausted.buckets.find((b) => b.id === 'gemini-weekly')?.remainingFraction).toBe(0)
+    expect(formatAntigravityUsage(hookExhausted, now + 1000)).toMatchObject({ summary: '100% / 100%', level: 'critical' })
+  })
+
+  it('normalizes socks5h proxy URLs to socks5 for Go net/http', () => {
+    expect(normalizeGoProxy('socks5h://127.0.0.1:1080')).toBe('socks5://127.0.0.1:1080')
+    expect(normalizeGoProxy('SOCKS5H://user:pass@127.0.0.1:1080')).toBe('socks5://user:pass@127.0.0.1:1080')
+    expect(normalizeGoProxy('socks5://127.0.0.1:1080')).toBe('socks5://127.0.0.1:1080')
+    expect(normalizeGoProxy('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080')
+
+    const env = buildUsageEnv(
+      { HTTPS_PROXY: 'socks5h://127.0.0.1:1080' },
+      { HTTP_PROXY: 'socks5h://127.0.0.1:9050', PATH: 'C:\\bin' }
+    )
+    expect(env.HTTP_PROXY).toBe('socks5://127.0.0.1:9050')
+    expect(env.HTTPS_PROXY).toBe('socks5://127.0.0.1:1080')
+    expect(env.PATH).toBe('C:\\bin')
   })
 
   it('formats window titles and emits completeAndWait on working -> idle hook transitions', async () => {

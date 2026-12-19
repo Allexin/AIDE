@@ -1,10 +1,11 @@
 /**
  * Active quota / usage fetching and caching for Google Antigravity CLI.
  *
- * `agy -p /usage --output-format json` fetches fresh backend quota across all
- * model groups (5h and weekly buckets) without starting a model turn or
- * creating a conversation. That keeps the status bar accurate even when no
- * session is active or a session is paused on a limit.
+ * `agy --no-server usage --json` fetches fresh backend quota across all
+ * model groups (5h and weekly buckets) standalone without attaching to a
+ * shared local server or creating a conversation. That keeps the status bar
+ * accurate even when no session is active or a session is paused on a limit,
+ * and ensures per-process proxy env vars are respected.
  *
  * Live `title.command` hook payloads also update matching bucket fractions in
  * place during active sessions so usage reflects each turn immediately.
@@ -23,6 +24,29 @@ const DEFAULT_CACHE_MAX_AGE_MS = 20 * 60_000
 const FETCH_TIMEOUT_MS = 25_000
 const BACKOFF_BASE_MS = 60_000
 const BACKOFF_MAX_MS = 30 * 60_000
+const PRIMARY_USAGE_ARGS = ['--no-server', 'usage', '--json']
+const LEGACY_USAGE_ARGS = ['-p', '/usage', '--output-format', 'json']
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'] as const
+
+/** Translate `socks5h://` to `socks5://` for Go's `net/http` used by `agy`. */
+export function normalizeGoProxy(proxy: string): string {
+  return proxy.replace(/^socks5h:\/\//i, 'socks5://')
+}
+
+/** Build the child environment for `agy usage`, normalizing `socks5h://` proxy URLs. */
+export function buildUsageEnv(
+  envOverrides: Record<string, string> = {},
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv, ...envOverrides }
+  for (const key of PROXY_ENV_KEYS) {
+    const val = env[key]
+    if (typeof val === 'string' && val) {
+      env[key] = normalizeGoProxy(val)
+    }
+  }
+  return env
+}
 
 export interface AntigravityQuotaBucket {
   id: string
@@ -84,15 +108,56 @@ function inferWindow(id: string, name: string): string | undefined {
   return undefined
 }
 
-/** Parse stdout of `agy -p /usage --output-format json`. */
-export function parseUsageCommandJson(stdout: string, fetchedAt = Date.now()): AntigravityQuotaSnapshot | null {
-  let parsed: Record<string, unknown>
+function parseJsonObject(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
   try {
-    parsed = JSON.parse(stdout.trim()) as Record<string, unknown>
+    const doc = JSON.parse(trimmed) as unknown
+    if (doc && typeof doc === 'object' && !Array.isArray(doc)) return doc as Record<string, unknown>
   } catch {
-    return null
+    // Fallback: scan lines from the end in case the CLI emitted a notice before the JSON payload.
+    const lines = trimmed.split(/\r?\n/)
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const candidate = lines[i].trim()
+      if (!candidate.startsWith('{')) continue
+      try {
+        const doc = JSON.parse(candidate) as unknown
+        if (doc && typeof doc === 'object' && !Array.isArray(doc)) return doc as Record<string, unknown>
+      } catch {
+        continue
+      }
+    }
   }
-  if (parsed.status !== 'SUCCESS') return null
+  return null
+}
+
+function parseResetTime(raw: unknown): { resetTime?: string; valid: boolean } {
+  if (typeof raw !== 'string') return { valid: false }
+  const trimmed = raw.trim()
+  if (!trimmed) return { valid: false }
+  return { resetTime: trimmed, valid: !Number.isNaN(Date.parse(trimmed)) }
+}
+
+/**
+ * Resolve `remaining_fraction` with proto3 zero-omission support:
+ * when a bucket is 100% exhausted (0.0 remaining), proto3 JSON may omit
+ * `remaining_fraction` while keeping a valid `reset_time`.
+ */
+function parseRemainingFraction(raw: unknown, hasValidReset: boolean): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0, Math.min(1, raw))
+  }
+  if ((raw === undefined || raw === null) && hasValidReset) {
+    return 0
+  }
+  return null
+}
+
+/** Parse stdout of `agy --no-server usage --json` (and legacy `agy -p /usage --output-format json`). */
+export function parseUsageCommandJson(stdout: string, fetchedAt = Date.now()): AntigravityQuotaSnapshot | null {
+  const parsed = parseJsonObject(stdout)
+  if (!parsed) return null
+  if (typeof parsed.status !== 'string' || parsed.status.trim().toUpperCase() !== 'SUCCESS') return null
   const command = parsed.command as { data?: { groups?: unknown } } | undefined
   const groups = command?.data?.groups
   if (!Array.isArray(groups)) return null
@@ -114,7 +179,9 @@ export function parseUsageCommandJson(stdout: string, fetchedAt = Date.now()): A
         disabled?: unknown
       }
       if (b.disabled === true) continue
-      if (typeof b.remaining_fraction !== 'number' || !Number.isFinite(b.remaining_fraction)) continue
+      const { resetTime, valid: hasValidReset } = parseResetTime(b.reset_time)
+      const remainingFraction = parseRemainingFraction(b.remaining_fraction, hasValidReset)
+      if (remainingFraction === null) continue
       const id = typeof b.id === 'string' && b.id ? b.id : `${groupName ?? 'quota'}-${buckets.length}`
       const name = typeof b.name === 'string' && b.name ? b.name : id
       const window = typeof b.window === 'string' && b.window ? b.window : inferWindow(id, name)
@@ -123,8 +190,8 @@ export function parseUsageCommandJson(stdout: string, fetchedAt = Date.now()): A
         group: groupName,
         name,
         window,
-        remainingFraction: Math.max(0, Math.min(1, b.remaining_fraction)),
-        resetTime: typeof b.reset_time === 'string' && b.reset_time ? b.reset_time : undefined
+        remainingFraction,
+        resetTime
       })
     }
   }
@@ -148,7 +215,9 @@ export function parseHookQuotaPayload(
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
     const b = raw as { remaining_fraction?: unknown; reset_time?: unknown; disabled?: unknown }
     if (b.disabled === true) continue
-    if (typeof b.remaining_fraction !== 'number' || !Number.isFinite(b.remaining_fraction)) continue
+    const { resetTime, valid: hasValidReset } = parseResetTime(b.reset_time)
+    const remainingFraction = parseRemainingFraction(b.remaining_fraction, hasValidReset)
+    if (remainingFraction === null) continue
     sawAny = true
     const prev = byId.get(id)
     byId.set(id, {
@@ -156,8 +225,8 @@ export function parseHookQuotaPayload(
       group: prev?.group,
       name: prev?.name ?? id,
       window: prev?.window ?? inferWindow(id, prev?.name ?? id),
-      remainingFraction: Math.max(0, Math.min(1, b.remaining_fraction)),
-      resetTime: typeof b.reset_time === 'string' && b.reset_time ? b.reset_time : prev?.resetTime
+      remainingFraction,
+      resetTime: resetTime ?? (remainingFraction < 1 ? prev?.resetTime : undefined)
     })
   }
 
@@ -216,7 +285,7 @@ export function formatAntigravityUsage(snapshot: AntigravityQuotaSnapshot, now =
   if (snapshot.planTier) lines.push(`Plan: ${snapshot.planTier}`)
   for (const b of snapshot.buckets) {
     const label = b.group ? `${b.group} (${b.window ?? b.name})` : b.name
-    const reset = formatReset(b.resetTime, now)
+    const reset = b.remainingFraction < 1 ? formatReset(b.resetTime, now) : null
     lines.push(`${label}: ${usedPct(b)}%${reset ? ` — resets ${reset}` : ''}`)
   }
 
@@ -274,53 +343,69 @@ export function getCachedAntigravityEmail(): string | null {
   return null
 }
 
-function runUsageCommand(envOverrides: Record<string, string>): Promise<AntigravityQuotaSnapshot | null> {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...envOverrides }
-  const exe = resolveAntigravityExecutable(env)
-  if (!exe) return Promise.resolve(null)
-
+function execUsageOnce(
+  exe: string,
+  args: string[],
+  env: NodeJS.ProcessEnv
+): Promise<{ err: Error | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       exe,
-      ['-p', '/usage', '--output-format', 'json'],
+      args,
       { timeout: FETCH_TIMEOUT_MS, windowsHide: true, env, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
-        if (err) {
-          const msg = (stderr || stdout || String(err)).trim().slice(0, 300)
-          backoff.until = Date.now() + backoff.delay
-          backoff.delay = Math.min(backoff.delay * 2, BACKOFF_MAX_MS)
-          cliLog(LOG_CH, `[usage] agy -p /usage failed, backing off ${Math.round((backoff.until - Date.now()) / 1000)}s: ${msg}`)
-          resolve(null)
-          return
-        }
-        const parsed = parseUsageCommandJson(stdout, Date.now())
-        if (!parsed) {
-          backoff.until = Date.now() + backoff.delay
-          backoff.delay = Math.min(backoff.delay * 2, BACKOFF_MAX_MS)
-          cliLog(LOG_CH, '[usage] could not parse JSON from agy -p /usage')
-          resolve(null)
-          return
-        }
-        backoff.delay = BACKOFF_BASE_MS
-        backoff.until = 0
-        const prev = memorySnapshot ?? readDiskCache()
-        const merged: AntigravityQuotaSnapshot = {
-          ...parsed,
-          planTier: prev?.planTier ?? null,
-          email: prev?.email ?? null
-        }
-        memorySnapshot = merged
-        writeDiskCache(merged)
-        resolve(merged)
+        resolve({ err, stdout, stderr })
       }
     )
+    child.stdin?.end()
   })
+}
+
+function isUnsupportedSubcommandError(output: string): boolean {
+  return /flag provided but not defined|unknown flag|unknown command|unknown subcommand/i.test(output)
+}
+
+async function runUsageCommand(envOverrides: Record<string, string>): Promise<AntigravityQuotaSnapshot | null> {
+  const env = buildUsageEnv(envOverrides)
+  const exe = resolveAntigravityExecutable(env)
+  if (!exe) return null
+
+  let result = await execUsageOnce(exe, PRIMARY_USAGE_ARGS, env)
+  if (result.err && isUnsupportedSubcommandError(`${result.stderr}\n${result.stdout}`)) {
+    result = await execUsageOnce(exe, LEGACY_USAGE_ARGS, env)
+  }
+
+  if (result.err) {
+    const msg = (result.stderr || result.stdout || String(result.err)).trim().slice(0, 300)
+    backoff.until = Date.now() + backoff.delay
+    backoff.delay = Math.min(backoff.delay * 2, BACKOFF_MAX_MS)
+    cliLog(LOG_CH, `[usage] agy usage failed, backing off ${Math.round((backoff.until - Date.now()) / 1000)}s: ${msg}`)
+    return null
+  }
+  const parsed = parseUsageCommandJson(result.stdout, Date.now())
+  if (!parsed) {
+    backoff.until = Date.now() + backoff.delay
+    backoff.delay = Math.min(backoff.delay * 2, BACKOFF_MAX_MS)
+    cliLog(LOG_CH, '[usage] could not parse JSON from agy usage')
+    return null
+  }
+  backoff.delay = BACKOFF_BASE_MS
+  backoff.until = 0
+  const prev = memorySnapshot ?? readDiskCache()
+  const merged: AntigravityQuotaSnapshot = {
+    ...parsed,
+    planTier: prev?.planTier ?? null,
+    email: prev?.email ?? null
+  }
+  memorySnapshot = merged
+  writeDiskCache(merged)
+  return merged
 }
 
 /**
  * Return current Antigravity quota for the status bar and Remote Access.
  * Serves from memory/disk cache while fresh (and no depleted bucket has reset);
- * otherwise runs `agy -p /usage --output-format json` in the background.
+ * otherwise runs `agy --no-server usage --json` in the background.
  */
 export async function getAntigravityUsageInfo(
   cacheMaxAgeMs = DEFAULT_CACHE_MAX_AGE_MS,
