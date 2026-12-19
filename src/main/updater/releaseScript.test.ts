@@ -1,6 +1,6 @@
-import { spawnSync } from 'child_process'
+import { execFileSync, spawnSync } from 'child_process'
 import { createHash } from 'crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { pathToFileURL } from 'url'
@@ -249,6 +249,44 @@ describe('scripts/release.mjs cross-platform support', () => {
       ['restore'],
       ['capture', 'status', '--porcelain']
     ])
+  })
+
+  it('restores package files cleanly under core.autocrlf=true without firing post-checkout hooks', () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'aide-release-restore-'))
+    const hookDir = mkdtempSync(join(tmpdir(), 'aide-release-hooks-'))
+    tempDirs.push(repoDir, hookDir)
+
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' })
+    const hookMarker = join(hookDir, 'post-checkout.ran')
+    const hookFile = join(hookDir, 'post-checkout')
+    writeFileSync(hookFile, `#!/bin/sh\necho ran > "${hookMarker.replace(/\\/g, '/')}"\n`, 'utf8')
+    chmodSync(hookFile, 0o755)
+
+    git(['init'])
+    git(['config', 'user.email', 'test@example.com'])
+    git(['config', 'user.name', 'Test'])
+    git(['config', 'core.autocrlf', 'true'])
+    git(['config', 'core.hooksPath', hookDir])
+
+    const pkgOriginal = '{\r\n  "name": "aide",\r\n  "version": "0.1.547"\r\n}\r\n'
+    const lockOriginal = '{\r\n  "name": "aide",\r\n  "version": "0.1.547"\r\n}\r\n'
+    writeFileSync(join(repoDir, 'package.json'), pkgOriginal, 'utf8')
+    writeFileSync(join(repoDir, 'package-lock.json'), lockOriginal, 'utf8')
+    git(['add', 'package.json', 'package-lock.json'])
+    git(['commit', '-m', 'init'])
+
+    // Dirty both files (including a staged change on package.json)
+    writeFileSync(join(repoDir, 'package.json'), pkgOriginal.replace('0.1.547', '0.1.548'), 'utf8')
+    git(['add', 'package.json'])
+    writeFileSync(join(repoDir, 'package.json'), pkgOriginal.replace('0.1.547', '0.1.549'), 'utf8')
+    writeFileSync(join(repoDir, 'package-lock.json'), lockOriginal.replace('0.1.547', '0.1.549'), 'utf8')
+
+    releaseMod.restoreVersionFilesFromHead(repoDir)
+
+    expect(git(['status', '--porcelain']).trim()).toBe('')
+    expect(readFileSync(join(repoDir, 'package.json'), 'utf8')).toBe(pkgOriginal)
+    expect(readFileSync(join(repoDir, 'package-lock.json'), 'utf8')).toBe(lockOriginal)
+    expect(existsSync(hookMarker)).toBe(false)
   })
 
   it('computes streaming SHA-256 digests with sha256File', async () => {

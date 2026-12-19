@@ -500,18 +500,15 @@ export function isOnlyVersionFilesDirty(statusOutput) {
  * Restore package.json / package-lock.json to their HEAD content without
  * `git checkout` or `git restore`. Those commands fire the post-checkout hook,
  * and a global agent-config guard hook may purge tracked files (e.g. AGENTS.md)
- * when it runs. `git show` + write touches only the two release files.
+ * when it runs. `git reset` + `git checkout-index` run no hooks while still
+ * applying Git's EOL/smudge filters (e.g. `core.autocrlf=true` on Windows),
+ * so `git status --porcelain` sees the working tree as clean.
  */
 export function restoreVersionFilesFromHead(root = ROOT) {
   // Clear any staged changes to these files first (git reset runs no hooks).
   execFileSync('git', ['reset', '-q', 'HEAD', '--', ...VERSION_FILES], { cwd: root })
-  for (const file of VERSION_FILES) {
-    const content = execFileSync('git', ['show', `HEAD:${file}`], {
-      cwd: root,
-      maxBuffer: 64 * 1024 * 1024
-    })
-    writeFileSync(resolve(root, file), content)
-  }
+  // Materialize the HEAD index entries without firing post-checkout hooks.
+  execFileSync('git', ['checkout-index', '-f', '--', ...VERSION_FILES], { cwd: root })
 }
 
 /**
