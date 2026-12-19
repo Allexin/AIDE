@@ -481,12 +481,17 @@ const VERSION_FILES = ['package.json', 'package-lock.json']
 export function isOnlyVersionFilesDirty(statusOutput) {
   const lines = String(statusOutput || '')
     .split(/\r?\n/)
-    .filter((line) => line.trim())
+    .map((line) => line.trim())
+    .filter(Boolean)
   if (lines.length === 0) return false
   return lines.every((line) => {
-    if (line.startsWith('??')) return false
-    const filePath = line.slice(3).trim()
-    if (!filePath || filePath.includes(' -> ')) return false
+    // runGitCapture trims the output, so the first line may have lost the
+    // leading space of its XY status columns (e.g. "M package.json" vs " M package.json").
+    const match = /^([ MADRCU?!]{1,2})\s+(.+)$/.exec(line)
+    if (!match) return false
+    const [, code, filePath] = match
+    if (code.includes('?')) return false
+    if (filePath.includes(' -> ')) return false
     return VERSION_FILES.includes(filePath)
   })
 }

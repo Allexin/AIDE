@@ -221,6 +221,9 @@ describe('scripts/release.mjs cross-platform support', () => {
     expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n M package-lock.json\n')).toBe(true)
     expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n')).toBe(true)
     expect(releaseMod.isOnlyVersionFilesDirty('MM package-lock.json')).toBe(true)
+    // runGitCapture trims output, dropping the leading status space on the first line.
+    expect(releaseMod.isOnlyVersionFilesDirty('M package.json\nM package-lock.json')).toBe(true)
+    expect(releaseMod.isOnlyVersionFilesDirty('M package.json\nM src/main/index.ts')).toBe(false)
     expect(releaseMod.isOnlyVersionFilesDirty('')).toBe(false)
     expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n M src/main/index.ts\n')).toBe(false)
     expect(releaseMod.isOnlyVersionFilesDirty('?? package.json')).toBe(false)
