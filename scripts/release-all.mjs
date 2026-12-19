@@ -43,6 +43,7 @@ import {
   fetchPreviousReleaseVersion,
   generateReleaseNotes,
   getPlatformConfig,
+  isOnlyVersionFilesDirty,
   isPlatformReleaseComplete,
   listMissingAssets,
   mergeChecksums,
@@ -367,10 +368,21 @@ async function main() {
   } else {
     const dirty = runGitCapture(['status', '--porcelain'])
     if (dirty) {
-      failBanner(
-        'Preflight (working tree)',
-        'Working tree has uncommitted changes. Commit or stash them before releasing.'
-      )
+      if (!isOnlyVersionFilesDirty(dirty)) {
+        failBanner(
+          'Preflight (working tree)',
+          'Working tree has uncommitted changes. Commit or stash them before releasing.'
+        )
+      }
+      console.log('↩️  Reverting package.json and package-lock.json changes...')
+      runGit(['checkout', 'HEAD', '--', 'package.json', 'package-lock.json'])
+      const remaining = runGitCapture(['status', '--porcelain'])
+      if (remaining) {
+        failBanner(
+          'Preflight (working tree)',
+          'Working tree has uncommitted changes. Commit or stash them before releasing.'
+        )
+      }
     }
 
     try {

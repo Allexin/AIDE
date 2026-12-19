@@ -472,6 +472,46 @@ function runGitCapture(args) {
   return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
 }
 
+const VERSION_FILES = ['package.json', 'package-lock.json']
+
+/**
+ * Return true when `git status --porcelain` output contains only changes to
+ * package.json / package-lock.json (typically left over from test builds).
+ */
+export function isOnlyVersionFilesDirty(statusOutput) {
+  const lines = String(statusOutput || '')
+    .split(/\r?\n/)
+    .filter((line) => line.trim())
+  if (lines.length === 0) return false
+  return lines.every((line) => {
+    if (line.startsWith('??')) return false
+    const filePath = line.slice(3).trim()
+    if (!filePath || filePath.includes(' -> ')) return false
+    return VERSION_FILES.includes(filePath)
+  })
+}
+
+/**
+ * Ensure the working tree is clean before releasing/building.
+ * package.json + package-lock.json changes from test builds are reverted automatically;
+ * any other uncommitted changes fail the release with `message`.
+ */
+export function ensureCleanWorkingTree(message, git = {}) {
+  const capture = git.capture || runGitCapture
+  const run = git.run || runGit
+  const status = capture(['status', '--porcelain'])
+  if (!status) return false
+  if (!isOnlyVersionFilesDirty(status)) {
+    fail(message)
+  }
+  console.log('↩️  Reverting package.json and package-lock.json changes...')
+  run(['checkout', 'HEAD', '--', ...VERSION_FILES])
+  if (capture(['status', '--porcelain'])) {
+    fail(message)
+  }
+  return true
+}
+
 function isOnBranch() {
   const res = spawnSync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: ROOT, encoding: 'utf8' })
   return res.status === 0
@@ -757,10 +797,7 @@ async function main() {
   const resume = releaseAction.action === 'resume'
 
   if (!resume) {
-    const dirty = runGitCapture(['status', '--porcelain'])
-    if (dirty) {
-      fail('Working tree has uncommitted changes. Commit or stash them before releasing.')
-    }
+    ensureCleanWorkingTree('Working tree has uncommitted changes. Commit or stash them before releasing.')
   }
 
   let version
@@ -775,10 +812,7 @@ async function main() {
     if (!missingLocal) {
       console.log(`\n↻ v${version} (${targetPlatform}) is built and tagged — resuming the publish`)
     } else {
-      const dirty = runGitCapture(['status', '--porcelain'])
-      if (dirty) {
-        fail('Working tree has uncommitted changes. Commit or stash them before building artifacts for an existing release tag.')
-      }
+      ensureCleanWorkingTree('Working tree has uncommitted changes. Commit or stash them before building artifacts for an existing release tag.')
       console.log(`\n↻ v${version} is already tagged — building ${platformConfig.packLabel} without bumping version...`)
       // Run electron-vite build directly so npm's prebuild script does not bump package.json.
       run('npx --no-install electron-vite build')

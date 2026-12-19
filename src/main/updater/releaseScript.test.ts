@@ -88,6 +88,14 @@ interface ReleaseModule {
     hashRemoteAsset: (asset: ReleaseAssetStub) => Promise<string>
   ) => Promise<Array<{ name: string; sha256: string }>>
   sha256File: (filePath: string) => Promise<string>
+  isOnlyVersionFilesDirty: (statusOutput: string) => boolean
+  ensureCleanWorkingTree: (
+    message: string,
+    git?: {
+      capture: (args: string[]) => string
+      run: (args: string[]) => void
+    }
+  ) => boolean
 }
 
 interface GithubReleaseModule {
@@ -207,6 +215,36 @@ describe('scripts/release.mjs cross-platform support', () => {
     expect(findChecksum(merged, 'AIDE-0.1.500-x86_64.AppImage')).toBe(appImageHash)
     expect(findChecksum(merged, 'AIDE-0.1.500-amd64.deb')).toBe(debHash.toLowerCase())
     expect(merged.trim().split('\n')).toHaveLength(3)
+  })
+
+  it('reverts only package.json/package-lock.json changes and rejects other dirty files', () => {
+    expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n M package-lock.json\n')).toBe(true)
+    expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n')).toBe(true)
+    expect(releaseMod.isOnlyVersionFilesDirty('MM package-lock.json')).toBe(true)
+    expect(releaseMod.isOnlyVersionFilesDirty('')).toBe(false)
+    expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n M src/main/index.ts\n')).toBe(false)
+    expect(releaseMod.isOnlyVersionFilesDirty('?? package.json')).toBe(false)
+    expect(releaseMod.isOnlyVersionFilesDirty(' M package.json\n?? tmp.txt\n')).toBe(false)
+    expect(releaseMod.isOnlyVersionFilesDirty('R  package.json -> other.json')).toBe(false)
+
+    const calls: string[][] = []
+    let status = ' M package.json\n M package-lock.json\n'
+    const result = releaseMod.ensureCleanWorkingTree('dirty', {
+      capture: (args) => {
+        calls.push(['capture', ...args])
+        return status
+      },
+      run: (args) => {
+        calls.push(['run', ...args])
+        if (args[0] === 'checkout') status = ''
+      }
+    })
+    expect(result).toBe(true)
+    expect(calls).toEqual([
+      ['capture', 'status', '--porcelain'],
+      ['run', 'checkout', 'HEAD', '--', 'package.json', 'package-lock.json'],
+      ['capture', 'status', '--porcelain']
+    ])
   })
 
   it('computes streaming SHA-256 digests with sha256File', async () => {
