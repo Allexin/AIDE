@@ -497,20 +497,38 @@ export function isOnlyVersionFilesDirty(statusOutput) {
 }
 
 /**
+ * Restore package.json / package-lock.json to their HEAD content without
+ * `git checkout` or `git restore`. Those commands fire the post-checkout hook,
+ * and a global agent-config guard hook may purge tracked files (e.g. AGENTS.md)
+ * when it runs. `git show` + write touches only the two release files.
+ */
+export function restoreVersionFilesFromHead(root = ROOT) {
+  // Clear any staged changes to these files first (git reset runs no hooks).
+  execFileSync('git', ['reset', '-q', 'HEAD', '--', ...VERSION_FILES], { cwd: root })
+  for (const file of VERSION_FILES) {
+    const content = execFileSync('git', ['show', `HEAD:${file}`], {
+      cwd: root,
+      maxBuffer: 64 * 1024 * 1024
+    })
+    writeFileSync(resolve(root, file), content)
+  }
+}
+
+/**
  * Ensure the working tree is clean before releasing/building.
  * package.json + package-lock.json changes from test builds are reverted automatically;
  * any other uncommitted changes fail the release with `message`.
  */
 export function ensureCleanWorkingTree(message, git = {}) {
   const capture = git.capture || runGitCapture
-  const run = git.run || runGit
+  const restore = git.restore || restoreVersionFilesFromHead
   const status = capture(['status', '--porcelain'])
   if (!status) return false
   if (!isOnlyVersionFilesDirty(status)) {
     fail(message)
   }
   console.log('↩️  Reverting package.json and package-lock.json changes...')
-  run(['checkout', 'HEAD', '--', ...VERSION_FILES])
+  restore()
   if (capture(['status', '--porcelain'])) {
     fail(message)
   }

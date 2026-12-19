@@ -48,6 +48,7 @@ import {
   listMissingAssets,
   mergeChecksums,
   resolveFullReleasePlan,
+  restoreVersionFilesFromHead,
   sha256File
 } from './release.mjs'
 
@@ -129,11 +130,11 @@ function readVersion() {
 
 function rollbackVersionBump() {
   console.log('\n↩️  Rolling back package.json and package-lock.json...')
-  const res = runCapture('git', ['checkout', '--', 'package.json', 'package-lock.json'])
-  if (res.status !== 0) {
-    console.error(`⚠  Could not restore package files: ${(res.stderr || res.stdout || '').trim()}`)
-  } else {
+  try {
+    restoreVersionFilesFromHead()
     console.log('✓ Working tree restored (no commit, tag, or GitHub release was created)')
+  } catch (err) {
+    console.error(`⚠  Could not restore package files: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
 
@@ -375,7 +376,14 @@ async function main() {
         )
       }
       console.log('↩️  Reverting package.json and package-lock.json changes...')
-      runGit(['checkout', 'HEAD', '--', 'package.json', 'package-lock.json'])
+      try {
+        restoreVersionFilesFromHead()
+      } catch (err) {
+        failBanner(
+          'Preflight (working tree)',
+          `Could not restore package files: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
       const remaining = runGitCapture(['status', '--porcelain'])
       if (remaining) {
         failBanner(

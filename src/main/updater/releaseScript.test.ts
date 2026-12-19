@@ -93,9 +93,10 @@ interface ReleaseModule {
     message: string,
     git?: {
       capture: (args: string[]) => string
-      run: (args: string[]) => void
+      restore?: () => void
     }
   ) => boolean
+  restoreVersionFilesFromHead: (root?: string) => void
 }
 
 interface GithubReleaseModule {
@@ -237,15 +238,15 @@ describe('scripts/release.mjs cross-platform support', () => {
         calls.push(['capture', ...args])
         return status
       },
-      run: (args) => {
-        calls.push(['run', ...args])
-        if (args[0] === 'checkout') status = ''
+      restore: () => {
+        calls.push(['restore'])
+        status = ''
       }
     })
     expect(result).toBe(true)
     expect(calls).toEqual([
       ['capture', 'status', '--porcelain'],
-      ['run', 'checkout', 'HEAD', '--', 'package.json', 'package-lock.json'],
+      ['restore'],
       ['capture', 'status', '--porcelain']
     ])
   })
