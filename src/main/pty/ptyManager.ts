@@ -478,6 +478,11 @@ export class PtyManager {
     const tabsArr = Array.from(this.tabs.values()).filter((t) => t.tool.id === tool.id)
     if (tabsArr.length === 0) return
 
+    // If a tab already owns this session (typically via fast hook binding before
+    // the filesystem/SQLite watcher catches up), never assign it a second time to
+    // another waiting tab.
+    if (tabsArr.some((t) => t.sessionId === sessionId)) return
+
     // Fast path: if exactly one tab has no session yet, assign to it directly.
     // This avoids relying on WMI process-tree queries which can lag by 1-2 s on
     // Windows, causing the new session to be misassigned to a tab that already

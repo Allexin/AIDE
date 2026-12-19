@@ -415,28 +415,42 @@ export function watchOpenCodeMessages(
   // Rows are rescanned from the latest update seen: an assistant row is updated in place.
   let since = 0
 
-  const scan = (emit: boolean): void => {
+  const scan = (emit: boolean): boolean => {
+    let hasPendingReady = false
     withDb('watchMessages', undefined, (db) => {
       const rows = db.prepare(`${MESSAGE_COLUMNS} AND time_updated >= ? ORDER BY seq ASC`).all(sessionId, since) as MessageRow[]
+      let maxUpdated = since
+      let minPendingUpdated = Infinity
       for (const row of rows) {
         if (stopped) return
-        since = Math.max(since, row.time_updated)
+        maxUpdated = Math.max(maxUpdated, row.time_updated)
         if (done.has(row.id)) continue
         const msg = messageParts(row)
-        if (!msg || msg.complete) done.add(row.id)
+        if (!msg || msg.complete) {
+          done.add(row.id)
+        } else {
+          minPendingUpdated = Math.min(minPendingUpdated, row.time_updated)
+        }
         // The first scan only settles completed messages, which history already
-        // shows; the finished parts of one still streaming are emitted later.
-        if (!msg || !emit) continue
+        // shows; the finished parts of one still streaming are emitted right away
+        // on the next tick.
+        if (!msg) continue
+        if (!emit) {
+          if (!msg.complete && msg.ready > 0) hasPendingReady = true
+          continue
+        }
         const from = emitted.get(row.id) ?? 0
         const blocks = msg.parts.slice(from, msg.ready).flat()
         if (msg.complete) emitted.delete(row.id)
         else if (msg.ready > from) emitted.set(row.id, msg.ready)
         if (blocks.length > 0) onEntry({ role: msg.role, blocks })
       }
+      since = minPendingUpdated < Infinity ? Math.min(maxUpdated, minPendingUpdated) : maxUpdated
     })
+    return hasPendingReady
   }
 
-  scan(false)
+  const hasPendingReady = scan(false)
 
   // Coalesce without postponing: a database written to continuously while a turn
   // streams must still be rescanned during the stream, not only after it.
@@ -447,6 +461,8 @@ export function watchOpenCodeMessages(
       if (!stopped) scan(true)
     }, 300)
   }
+
+  if (hasPendingReady) scheduleCheck()
 
   const unwatch = watchDb(scheduleCheck)
 

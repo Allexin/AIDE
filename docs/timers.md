@@ -92,9 +92,11 @@ How long something stays on screen is a design choice, not a synchronisation.
 
 ## Known heuristics, kept for lack of a signal
 
-- **Inactivity as "waiting for input"** — Qwen Code, OpenCode, Devin and Cursor Agent emit
+- **Inactivity as "waiting for input"** — Qwen Code, Devin and Cursor Agent emit
   `completeAndWait` after 5 s without PTY output. These CLIs give no other signal that a turn
-  has ended. Replace per CLI when it gains hooks (as Claude Code and Devin's session binding have).
+  has ended. OpenCode 2 uses its TUI plugin hook (`openCodeHooks.ts`) and keeps the 5 s timer
+  only as a fallback if hooks are unavailable. Replace per CLI when it gains hooks (as Claude
+  Code, Antigravity and OpenCode 2 have).
 - **Startup health markers** — `checkStartupHealth` in Cursor Agent accepts any ANSI escape
   (`\x1b[`) as "ready". ConPTY and PowerShell emit escape sequences before the CLI starts, so
   `ok` can come early. Not a timer, but the same kind of guess. Codex and OpenCode use the

@@ -49,20 +49,25 @@ export default function ThinkingPanel(): React.ReactElement {
       const currentActiveTabId = useSessionStore.getState().activeTabId
       if (tabId !== currentActiveTabId) return
 
+      if (newTotal === 0) {
+        reset()
+        return
+      }
+
       if (!state.isExpanded) {
         // Panel collapsed — just track total so ▶ lights up when expanded
         setTotal(newTotal)
         return
       }
 
-      const currentIsAtLast = state.total === 0 || state.index === state.total - 1
+      const currentIsAtLast = state.total === 0 || state.index === state.total - 1 || state.index >= newTotal
       if (currentIsAtLast) {
         fetchBlock(tabId, 'last')
       } else {
         setTotal(newTotal)
       }
     })
-  }, [fetchBlock, setTotal])
+  }, [fetchBlock, reset, setTotal])
 
   const [rawLog, setRawLog] = React.useState(false)
   const handleToggleRawLog = useCallback(() => {

@@ -34,7 +34,12 @@ export class ThinkingWatcher {
     tool: CliTool
   ): void {
     // Stop any existing watcher for this tab first
+    const hadPrevious = this.tabs.has(tabId)
     this.stopWatching(tabId)
+    if (hadPrevious) {
+      // Clear stale thinking blocks in the UI when a tab switches to another session
+      this.send('thinking:update', { tabId, total: 0 })
+    }
 
     // Tools without appendable JSONL session files (Cursor Agent stores reasoning
     // in store.db; Devin rewrites the whole ATIF transcript; OpenCode keeps its
@@ -186,6 +191,7 @@ export class ThinkingWatcher {
     const state = this.tabs.get(tabId)
     if (!state) return
     const history = await state.tool.getSessionHistory?.(projectPath, sessionId)
+    if (this.tabs.get(tabId) !== state) return
     if (!history || history.length === 0) return
     const thinkingBlocks = history
       .flatMap((entry) => entry.blocks)

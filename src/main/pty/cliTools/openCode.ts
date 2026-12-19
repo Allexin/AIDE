@@ -15,9 +15,12 @@ import { join } from 'path'
 import { listProcesses } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import type { CliTool, CliSession, UsageInfo, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
+import type { HookBinding } from '../../hooks/hookServer'
+import { tabActivity } from '../tabActivity'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { cliLog } from './cliLogger'
 import { tuiReadyForInput } from './startupHealth'
+import { buildOpenCodeHookUrl, ensureOpenCodeHookPlugin, openCodeLaunchConfigContent } from './openCodeHooks'
 import {
   scanOpenCodeSessions,
   readOpenCodeSessionHistory,
@@ -36,19 +39,37 @@ const LOG_CH = 'OpenCode'
 
 const INACTIVITY_THRESHOLD = 5 // seconds of silence → signal "waiting for input"
 
-// ── Inactivity-based completion signal ───────────────────────────────────────
-// OpenCode's TUI does not emit OSC title events when it finishes responding.
-// We use an inactivity timer: if the PTY produces no output for
-// INACTIVITY_THRESHOLD seconds we emit 'completeAndWait' (same as Qwen Code).
+// ── Hook-driven state + inactivity fallback ──────────────────────────────────
+// OpenCode 2 tabs load AIDE's TUI hook plugin (openCodeHooks.ts), which reports
+// authoritative session_id, running/idle status, and pending permission/form
+// prompts directly to HookServer. Tabs where the hook has fired disable the
+// 5-second PTY silence fallback; tabs without hooks (e.g. if plugin setup
+// failed) still fall back to inactivity-based 'completeAndWait'.
 
 interface InactivityState {
   counter: number
   interval: ReturnType<typeof setInterval>
 }
+interface OpenCodeHookState {
+  sessionId: string | null
+  busy: boolean
+  attention: boolean
+}
 const inactivityByTab = new Map<string, InactivityState>()
 const signalByTab = new Map<string, (event: string) => void>()
+const hookDrivenTabs = new Set<string>()
+const hookStateByTab = new Map<string, OpenCodeHookState>()
+
+function clearFallbackInactivity(tabId: string): void {
+  const state = inactivityByTab.get(tabId)
+  if (state) {
+    clearInterval(state.interval)
+    inactivityByTab.delete(tabId)
+  }
+}
 
 function ensureInactivityTimer(tabId: string): void {
+  if (hookDrivenTabs.has(tabId)) return
   const existing = inactivityByTab.get(tabId)
   if (existing) {
     existing.counter = INACTIVITY_THRESHOLD
@@ -57,6 +78,10 @@ function ensureInactivityTimer(tabId: string): void {
   const state: InactivityState = {
     counter: INACTIVITY_THRESHOLD,
     interval: setInterval(() => {
+      if (hookDrivenTabs.has(tabId)) {
+        clearFallbackInactivity(tabId)
+        return
+      }
       state.counter--
       if (state.counter === 0) {
         signalByTab.get(tabId)?.('completeAndWait')
@@ -67,12 +92,10 @@ function ensureInactivityTimer(tabId: string): void {
 }
 
 function cleanupTab(tabId: string): void {
-  const state = inactivityByTab.get(tabId)
-  if (state) {
-    clearInterval(state.interval)
-    inactivityByTab.delete(tabId)
-  }
+  clearFallbackInactivity(tabId)
   signalByTab.delete(tabId)
+  hookDrivenTabs.delete(tabId)
+  hookStateByTab.delete(tabId)
 }
 
 // ── Config helpers ────────────────────────────────────────────────────────────
@@ -116,13 +139,7 @@ async function installProblem(): Promise<string | null> {
 
 /** OPENCODE_CONFIG_CONTENT (merged over the user's and project's configs) adding MCP servers to one launch, over the user's own content. */
 export function openCodeMcpConfigContent(servers: LaunchMcpServer[], existing?: string): string {
-  let config: Record<string, unknown> = {}
-  try { if (existing) config = JSON.parse(existing) as Record<string, unknown> } catch { /* not JSON: replaced */ }
-  const mcp = { ...((config.mcp ?? {}) as Record<string, unknown>) }
-  for (const server of servers) {
-    mcp[server.name] = { type: 'local', command: [server.command, ...server.args], environment: { ...server.env, ...server.tabEnv }, enabled: true }
-  }
-  return JSON.stringify({ ...config, mcp })
+  return openCodeLaunchConfigContent({ mcpServers: servers, existing })
 }
 
 export const openCodeTool: CliTool = {
@@ -150,8 +167,63 @@ export const openCodeTool: CliTool = {
   aideMcp: { supported: true },
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
-    if (ctx.mcpServers.length === 0) return {}
-    return { env: { OPENCODE_CONFIG_CONTENT: openCodeMcpConfigContent(ctx.mcpServers, process.env.OPENCODE_CONFIG_CONTENT) } }
+    let pluginDir: string | null = null
+    let hookUrl: string | null = null
+    if (ctx.hook) {
+      try {
+        pluginDir = ensureOpenCodeHookPlugin()
+        hookUrl = buildOpenCodeHookUrl(ctx.tabId, ctx.hook)
+      } catch (err) {
+        cliLog(LOG_CH, `[hooks] failed to prepare hook plugin for ${ctx.tabId}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    if (ctx.mcpServers.length === 0 && !pluginDir) return {}
+
+    const env: Record<string, string> = {
+      OPENCODE_CONFIG_CONTENT: openCodeLaunchConfigContent({
+        mcpServers: ctx.mcpServers,
+        pluginDir,
+        existing: process.env.OPENCODE_CONFIG_CONTENT
+      })
+    }
+    if (hookUrl) env.AIDE_OPENCODE_HOOK_URL = hookUrl
+    return { env }
+  },
+
+  onHookEvent(binding: HookBinding): void {
+    hookDrivenTabs.add(binding.tabId)
+    clearFallbackInactivity(binding.tabId)
+
+    const payload = binding.payload
+    if (!payload) return
+
+    const busy =
+      payload.busy === true ||
+      (typeof payload.status === 'string' && payload.status.length > 0 && payload.status !== 'idle')
+    const attention = payload.attention === true
+
+    const prev = hookStateByTab.get(binding.tabId)
+    hookStateByTab.set(binding.tabId, {
+      sessionId: binding.sessionId,
+      busy,
+      attention
+    })
+
+    // Only signal completion when the same session finishes a turn (not when
+    // switching tabs from a busy session to a different idle session) or when
+    // OpenCode starts waiting on a permission / question prompt.
+    const becameIdle = !!prev && prev.busy && !busy && prev.sessionId === binding.sessionId
+    const becameAttention = !(prev?.attention ?? false) && attention
+    if (becameIdle || becameAttention) {
+      signalByTab.get(binding.tabId)?.('completeAndWait')
+    }
+
+    if (busy && !attention) {
+      tabActivity.markBusy(binding.tabId)
+    } else {
+      tabActivity.markIdle(binding.tabId)
+    }
   },
 
   newSessionCommand(): string {
