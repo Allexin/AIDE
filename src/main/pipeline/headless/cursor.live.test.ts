@@ -13,7 +13,7 @@ const live = process.env.AIDE_LIVE_CURSOR === '1'
 if (live) vi.setConfig({ testTimeout: 300_000 })
 
 const proxy = process.env.AIDE_LIVE_PROXY
-const env = proxy ? { ...process.env, HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: 'localhost,127.0.0.1,::1' } : process.env
+const env = proxy ? { ...process.env, HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1' } : process.env
 
 describe.skipIf(!live)('cursor headless (live)', () => {
   // Setup lives in beforeAll: the describe body also runs when the suite is skipped.

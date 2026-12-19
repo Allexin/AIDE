@@ -134,8 +134,26 @@ function cleanupInactivity(tabId: string): void {
 }
 
 function resolveProxyAddress(): string | null {
-  const addr = (getToolConfig(TOOL_ID).proxy as string) ?? ''
+  const raw = getToolConfig(TOOL_ID).proxy
+  const addr = typeof raw === 'string' ? raw.trim() : ''
   return addr || null
+}
+
+/** Build proxy env overrides for Cursor Agent (PTY + headless). */
+export function buildCursorProxyEnv(proxy: string | null | undefined): Record<string, string> {
+  const addr = typeof proxy === 'string' ? proxy.trim() : ''
+  if (!addr) return {}
+  return {
+    HTTP_PROXY: addr,
+    HTTPS_PROXY: addr,
+    http_proxy: addr,
+    https_proxy: addr,
+    NO_PROXY: 'localhost,127.0.0.1,::1',
+    no_proxy: 'localhost,127.0.0.1,::1',
+    // Cursor Agent runs on bundled Node 24; global-agent hooks node:http(s),
+    // while global fetch() (undici) ignores HTTP(S)_PROXY unless this flag is set.
+    NODE_USE_ENV_PROXY: '1'
+  }
 }
 
 function getCursorRootDir(): string {
@@ -884,16 +902,7 @@ export const cursorAgentTool: CliTool = {
   },
 
   getEnvOverrides(): Record<string, string> {
-    const addr = resolveProxyAddress()
-    if (!addr) return {}
-    return {
-      HTTP_PROXY: addr,
-      HTTPS_PROXY: addr,
-      http_proxy: addr,
-      https_proxy: addr,
-      NO_PROXY: 'localhost,127.0.0.1,::1',
-      no_proxy: 'localhost,127.0.0.1,::1'
-    }
+    return buildCursorProxyEnv(resolveProxyAddress())
   },
 
   hasAccountSystem(): boolean {
