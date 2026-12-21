@@ -66,6 +66,8 @@ export interface StartOptions {
   auto?: boolean
   /** Shown to every step of the run, as instructions added at its start. */
   instructions?: string[]
+  /** Final synchronous check right before PipelineRun.create(); returning a reason aborts the start. */
+  shouldStart?(): string | null
   /** Called with the run id before the run takes its first step. */
   onCreated?(runId: string): void
 }
@@ -253,6 +255,8 @@ export class PipelineManager extends EventEmitter {
     const raced = this.active.get(projectPath)
     if (raced && !raced.isFinal()) throw new Error(`Run ${raced.runId} is still ${raced.state.status}. Wait for it to finish, or abandon it first.`)
     if (!options.auto) this.planHooks?.onOutsideStart(projectPath)
+    const abortReason = options.shouldStart?.()
+    if (abortReason) throw new Error(abortReason)
     const store = this.store(projectPath)
     // Run ids have a resolution of a second; two runs of a machine in one second must not share a directory.
     let runId = newRunId(machineId)
