@@ -13,6 +13,13 @@ import { getDefaultToolId, type SavedSessionEntry } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
 import { logEvent, countPtyData } from '../diagnostics'
 import { getProjectUserPath } from '../config/projectUserData'
+import {
+  PASTE_ECHO_TIMEOUT_MS,
+  deliverBracketedPaste,
+  normalizeNewlines,
+  shouldSpillToFile,
+  spillTextToFile
+} from './pasteDelivery'
 
 
 export interface SessionTabInfo {
@@ -46,7 +53,6 @@ type StartupResult = 'ok' | 'dead' | 'unknown'
 
 /** Safety limits on event waits — never a guess that the event has happened. */
 const READY_TIMEOUT_MS = 15000
-const ECHO_TIMEOUT_MS = 2000
 const EXIT_TIMEOUT_MS = 5000
 
 let tabIdCounter = 0
@@ -99,6 +105,7 @@ export class PtyManager {
   private titleCache = new Map<string, string>()
   private prevTitleCache = new Map<string, string>()
   private outputListeners = new Map<string, Set<(data: string) => void>>()
+  private submitQueues = new Map<string, Promise<void>>()
   /** Last transcript_path a hook bound for a tab — used to rebind only on change. */
   private hookBoundPath = new Map<string, string>()
 
@@ -255,7 +262,7 @@ export class PtyManager {
     this.waitForReady(tabInfo.tabId).then((result) => {
       if (!this.tabs.has(tabInfo.tabId)) return
       if (result === 'ok') {
-        void this.submitPastedInput(tabInfo.tabId, prompt.replace(/\n+/g, ' ').trim())
+        void this.submitPastedInput(tabInfo.tabId, prompt, { flattenSingleLine: true })
       } else if (result === 'unknown') {
         cliLog('startup', `${tool.name} did not report ready within ${READY_TIMEOUT_MS / 1000}s; the prompt was not sent.`)
       }
@@ -293,55 +300,71 @@ export class PtyManager {
     } catch {}
   }
 
-  /** Bracketed-paste text into the CLI and submit it once the CLI has rendered the paste —
-   *  an Enter that arrives in the same read as the paste is taken as part of it. */
-  private async submitPastedInput(tabId: string, text: string): Promise<void> {
+  /** Bracketed-paste text into the CLI (spilling oversized payloads to a file first)
+   *  and submit once PTY output settles after `\x1b[201~`. Serialized per tab so
+   *  concurrent injections never interleave their paste frames. */
+  private async submitPastedInput(
+    tabId: string,
+    rawText: string,
+    options?: { flattenSingleLine?: boolean }
+  ): Promise<void> {
+    const prev = this.submitQueues.get(tabId) ?? Promise.resolve()
+    const run = prev.catch(() => {}).then(() => this.runPastedInput(tabId, rawText, options))
+    this.submitQueues.set(tabId, run)
+    try {
+      await run
+    } finally {
+      if (this.submitQueues.get(tabId) === run) {
+        this.submitQueues.delete(tabId)
+      }
+    }
+  }
+
+  private async runPastedInput(
+    tabId: string,
+    rawText: string,
+    options?: { flattenSingleLine?: boolean }
+  ): Promise<void> {
     const tab = this.tabs.get(tabId)
     if (!tab) return
-    tabActivity.markBusy(tabId)
-    const postPasteDelay = tab.tool.postPasteSubmitDelayMs?.() ?? 0
-    const settled = postPasteDelay > 0
-      ? this.waitForOutputSettle(tabId, postPasteDelay, ECHO_TIMEOUT_MS)
-      : this.nextOutput(tabId, ECHO_TIMEOUT_MS)
-    tab.pty.write(`\x1b[200~${text}\x1b[201~`)
-    if (!(await settled)) {
-      cliLog('startup', `${tab.toolName} did not render the pasted prompt within ${ECHO_TIMEOUT_MS / 1000}s; submitting anyway.`)
-    }
-    if (!this.tabs.has(tabId)) return
-    tab.pty.write(tab.tool.interactiveSubmitSequence?.() ?? '\r')
-  }
 
-  /** Resolves true on the tab's next output chunk, false if none arrives within timeoutMs. */
-  private nextOutput(tabId: string, timeoutMs: number): Promise<boolean> {
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => { unsubscribe(); resolve(false) }, timeoutMs)
-      const unsubscribe = this.subscribeToOutput(tabId, () => {
-        clearTimeout(timer)
-        unsubscribe()
-        resolve(true)
+    const normalized = normalizeNewlines(rawText).trim()
+    if (!normalized) return
+
+    let payload = normalized
+    if (shouldSpillToFile(normalized)) {
+      const spilled = spillTextToFile(this.projectPath, normalized, {
+        onError: (err) => {
+          logEvent(
+            'pty-paste-spill-failed',
+            { tabId, message: err instanceof Error ? err.message : String(err) },
+            'warn'
+          )
+        }
       })
-    })
-  }
-
-  /** Wait for PTY output to arrive and stay quiet for quietMs (bounded by maxWaitMs).
-   *  Resolves true if at least one output chunk arrived, false on total silence timeout. */
-  private waitForOutputSettle(tabId: string, quietMs: number, maxWaitMs: number): Promise<boolean> {
-    return new Promise((resolve) => {
-      let sawOutput = false
-      let settleTimer: ReturnType<typeof setTimeout> | null = null
-      const finish = (ok: boolean): void => {
-        clearTimeout(maxTimer)
-        if (settleTimer) clearTimeout(settleTimer)
-        unsubscribe()
-        resolve(ok)
+      if (spilled) {
+        payload = spilled.referenceText
       }
-      const maxTimer = setTimeout(() => finish(sawOutput), maxWaitMs)
-      const unsubscribe = this.subscribeToOutput(tabId, () => {
-        sawOutput = true
-        if (settleTimer) clearTimeout(settleTimer)
-        settleTimer = setTimeout(() => finish(true), quietMs)
-      })
-    })
+    } else if (options?.flattenSingleLine) {
+      payload = normalized.replace(/\n+/g, ' ').trim()
+    }
+
+    tabActivity.markBusy(tabId)
+    const res = await deliverBracketedPaste(
+      {
+        write: (chunk) => {
+          try { this.tabs.get(tabId)?.pty.write(chunk) } catch {}
+        },
+        subscribeOutput: (cb) => this.subscribeToOutput(tabId, cb),
+        isAlive: () => this.tabs.has(tabId),
+        submitSequence: tab.tool.interactiveSubmitSequence?.() ?? '\r',
+        postPasteSubmitDelayMs: tab.tool.postPasteSubmitDelayMs?.()
+      },
+      payload
+    )
+    if (res.timedOut) {
+      cliLog('startup', `${tab.toolName} did not render the pasted prompt within ${PASTE_ECHO_TIMEOUT_MS / 1000}s; submitting anyway.`)
+    }
   }
 
   resize(tabId: string, cols: number, rows: number): void {
@@ -362,6 +385,7 @@ export class PtyManager {
     this.prevTitleCache.delete(tabId)
     this.healthChecks.delete(tabId)
     this.outputListeners.delete(tabId)
+    this.submitQueues.delete(tabId)
     tabActivity.forget(tabId)
     try {
       tab.pty.kill()
@@ -412,14 +436,14 @@ export class PtyManager {
   /** Submit a message to a tab's CLI once it reports ready; false if it never did. */
   async submitWhenReady(tabId: string, text: string): Promise<boolean> {
     if ((await this.waitForReady(tabId)) !== 'ok' || !this.tabs.has(tabId)) return false
-    await this.submitPastedInput(tabId, text.replace(/\n+/g, ' ').trim())
-    return true
+    await this.submitPastedInput(tabId, text, { flattenSingleLine: true })
+    return this.tabs.has(tabId)
   }
 
   /** Paste a multi-line message into a tab's CLI and submit it (the file viewer's Send); false when the tab is gone. */
   async submitText(tabId: string, text: string): Promise<boolean> {
     if (!this.tabs.has(tabId)) return false
-    await this.submitPastedInput(tabId, text.replace(/\r\n?/g, '\n').trim())
+    await this.submitPastedInput(tabId, text)
     return this.tabs.has(tabId)
   }
 
@@ -452,6 +476,7 @@ export class PtyManager {
     this.tabs.clear()
     this.titleCache.clear()
     this.outputListeners.clear()
+    this.submitQueues.clear()
   }
 
   getActiveSessions(): { tabId: string; sessionId: string | null; title: string; toolId: string }[] {

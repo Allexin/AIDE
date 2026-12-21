@@ -1,10 +1,11 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { delimiter, join } from 'path'
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const spawnMock = vi.fn()
 vi.mock('node-pty', () => ({
-  spawn: vi.fn()
+  spawn: (...args: unknown[]) => spawnMock(...args)
 }))
 
 vi.mock('electron', () => ({
@@ -12,10 +13,14 @@ vi.mock('electron', () => ({
   BrowserWindow: class {}
 }))
 
-import { buildPtyLaunchEnv } from './ptyManager'
+import { PtyManager, buildPtyLaunchEnv } from './ptyManager'
 import { defaultShell, findExecutablePosix, isWindows } from '../platform'
+import type { CliTool } from './cliTools/types'
 
 const tempDirs: string[] = []
+beforeEach(() => {
+  spawnMock.mockReset()
+})
 afterAll(() => {
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
 })
@@ -65,5 +70,80 @@ describe('PTY launch environment and ~/.local/bin resolution', () => {
         pathDelimiter: delimiter
       })
     ).toBe(true)
+  })
+})
+
+function createMockPty() {
+  const writes: string[] = []
+  let onDataCb: ((data: string) => void) | null = null
+  const pty = {
+    pid: 4242,
+    write: (data: string) => {
+      writes.push(data)
+      // Echo back asynchronously like a real PTY so settle can observe output.
+      setTimeout(() => onDataCb?.(data), 1)
+    },
+    resize: vi.fn(),
+    kill: vi.fn(),
+    onData: (cb: (data: string) => void) => { onDataCb = cb },
+    onExit: vi.fn()
+  }
+  return { pty, writes }
+}
+
+function createMinimalTool(): CliTool {
+  return {
+    id: 'test-cli',
+    name: 'Test CLI',
+    newSessionCommand: () => 'test-cli',
+    resumeCommand: (id: string) => `test-cli --resume ${id}`,
+    scanSessions: async () => [],
+    watchForNewSessions: () => () => {},
+    interactiveSubmitSequence: () => '\r'
+  } as unknown as CliTool
+}
+
+describe('PtyManager.submitText delivery and spill-to-file', () => {
+  it('spills oversized messages to .aide/users/.../inbox and serializes concurrent submissions', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-submit-'))
+    tempDirs.push(project)
+    const { pty, writes } = createMockPty()
+    spawnMock.mockReturnValue(pty)
+
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() }
+    } as unknown as import('electron').BrowserWindow
+
+    const mgr = new PtyManager(fakeWin, project)
+    const tool = createMinimalTool()
+    // Spawn a tab via internal helper through createInitialTabs/custom registry bypass:
+    // Use private spawnNewSessionTab so the test does not depend on global tool registry.
+    const tab = (mgr as unknown as { spawnNewSessionTab(t: CliTool): { tabId: string } }).spawnNewSessionTab(tool)
+
+    const hugeLines = Array.from({ length: 60 }, (_, i) => `Line ${i + 1}: payload details`).join('\n')
+    const [ok1, ok2] = await Promise.all([
+      mgr.submitText(tab.tabId, hugeLines),
+      mgr.submitText(tab.tabId, 'follow-up short message')
+    ])
+
+    expect(ok1).toBe(true)
+    expect(ok2).toBe(true)
+
+    // First message spilled to file -> single-line reference pasted + '\r', followed by second message + '\r'.
+    expect(writes).toHaveLength(4)
+    expect(writes[0]).toMatch(/^\x1b\[200~\[Long message \(60 lines, .*\) saved to \.aide\/users\/.+\/inbox\/msg-.*\.md/)
+    expect(writes[0].endsWith('\x1b[201~')).toBe(true)
+    expect(writes[1]).toBe('\r')
+    expect(writes[2]).toBe('\x1b[200~follow-up short message\x1b[201~')
+    expect(writes[3]).toBe('\r')
+
+    // Verify the spilled file on disk contains the exact verbatim multi-line payload.
+    const match = /saved to (\.aide\/users\/[^\s]+\.md)/.exec(writes[0])
+    expect(match).not.toBeNull()
+    const saved = readFileSync(join(project, match![1]), 'utf8')
+    expect(saved).toBe(`${hugeLines}\n`)
+
+    mgr.disposeAll()
   })
 })

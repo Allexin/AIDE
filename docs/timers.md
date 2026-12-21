@@ -16,7 +16,7 @@ failure, never treated as success.
 | Where | Limit | Waits for | On timeout |
 |---|---|---|---|
 | `PtyManager.startHealthCheck` (`READY_TIMEOUT_MS`) | 15 s | the CLI's ready/dead signal in its output | verdict `unknown`; a queued prompt is not sent and a line is logged |
-| `PtyManager.submitPastedInput` (`ECHO_TIMEOUT_MS`) | 2 s | the CLI rendering a bracketed paste before Enter is sent | logs and submits anyway |
+| `pasteDelivery.deliverBracketedPaste` (`PASTE_ECHO_TIMEOUT_MS`) | 3 s | the CLI rendering a bracketed paste and its output settling before Enter is sent | logs and submits anyway |
 | `antigravity.preloadAntigravityMcp` (`PRELOAD_*_WAIT_MS`) | 0.5–4 s | Antigravity TUI startup settling, `/mcp` echo, MCP overlay listing `aide`, and `Esc` closing the overlay (temporary workaround for a known Antigravity CLI issue where workspace MCP servers do not attach until `/mcp` or turn 2) | advances to the next step / sends `Esc` so the overlay is never left open |
 | `PtyManager.closeTabAndWaitExit` (`EXIT_TIMEOUT_MS`) | 5 s | the PTY's `onExit` before a session is resumed again | `pty-restart-exit-timeout` diagnostics event, resume proceeds |
 | `toolbar/processManager.killProcessTree` (`POSIX_GRACE_MS`) | 2 s | process `exit` after `SIGTERM` to its process group on POSIX | escalates to `SIGKILL` |
@@ -87,7 +87,7 @@ How long something stays on screen is a design choice, not a synchronisation.
 - Toasts, "Copied" / "Saved" confirmations, attention blinking (500 ms), elapsed-time ticks (1 s).
 - Session Picker hover delay before loading a preview — avoids flicker on fast mouse-overs.
 - Remote page long-press (550 ms) — the gesture's definition.
-- `PtyManager.submitPastedInput` (`postPasteSubmitDelayMs`, 250 ms for Codex) — Codex's TUI runs a ~120 ms `PasteBurst` window on Windows ConPTY during which an Enter key is treated as a newline inside the paste instead of submit; waiting past the burst window after the paste echoes is a protocol requirement of Codex's input parser.
+- `pasteDelivery.deliverBracketedPaste` (`PASTE_SETTLE_SHORT_MS` 50 ms / `PASTE_SETTLE_MULTILINE_MS` 150 ms / `postPasteSubmitDelayMs` 300 ms for Codex, plus `PASTE_CHUNK_PACE_MS` 10 ms between 1 KB ConPTY chunks) — gives Windows ConPTY time to drain each `INPUT_RECORD` chunk without overflowing, and waits for the CLI's TUI output to settle after `\x1b[201~` (so TUIs finish collapsing multi-line pastes into `[Pasted ...]` and Codex's ~120 ms `PasteBurst` window expires) before sending Enter.
 - `EditorPanel.useDialogCooldown` — ignores input for a moment after a dialog opens so a key
   pressed for the editor does not answer the dialog.
 - `utils/sound` — closes the audio context after the last note has played.
