@@ -11,9 +11,9 @@
  * layer. Pure functions, shared by the main process and the Settings window.
  */
 
-export type FeatureName = 'pipelines' | 'plans' | 'agents'
+export type FeatureName = 'pipelines' | 'plans' | 'agents' | 'webView'
 
-export const FEATURE_NAMES: readonly FeatureName[] = ['pipelines', 'plans', 'agents']
+export const FEATURE_NAMES: readonly FeatureName[] = ['pipelines', 'plans', 'agents', 'webView']
 
 /** What one layer sets: a key per switch it sets. */
 export type FeatureLayer = Partial<Record<FeatureName, boolean>>
@@ -42,9 +42,9 @@ export interface FeatureSettings {
   project: { path: string; config: FeatureLayer; personal: FeatureLayer } | null
 }
 
-export const ALL_FEATURES_ON: FeatureSet = Object.freeze({ pipelines: true, plans: true, agents: true })
+export const ALL_FEATURES_ON: FeatureSet = Object.freeze({ pipelines: true, plans: true, agents: true, webView: true })
 
-export const FEATURE_LABEL: Record<FeatureName, string> = { pipelines: 'Pipelines', plans: 'Plans', agents: 'Agent messaging' }
+export const FEATURE_LABEL: Record<FeatureName, string> = { pipelines: 'Pipelines', plans: 'Plans', agents: 'Agent messaging', webView: 'Web View' }
 
 const SOURCE_LABEL: Record<FeatureSource, string> = { default: 'built-in default', global: 'global', project: 'project config', personal: 'personal' }
 
@@ -76,7 +76,8 @@ export function resolveFeatures(layers: FeatureLayers): FeatureSet {
   return {
     pipelines: resolveFeature(layers, 'pipelines').on,
     plans: resolveFeature(layers, 'plans').on,
-    agents: resolveFeature(layers, 'agents').on
+    agents: resolveFeature(layers, 'agents').on,
+    webView: resolveFeature(layers, 'webView').on
   }
 }
 
@@ -96,6 +97,7 @@ export function withFeatureChoice(layer: FeatureLayer, name: FeatureName, choice
 /** What a handler of a switched-off feature answers instead of acting. */
 export function featureOffText(name: FeatureName): string {
   if (name === 'agents') return 'Agent messaging is turned off in Settings.'
+  if (name === 'webView') return 'Web View is turned off in Settings.'
   return `${FEATURE_LABEL[name]} are turned off in Settings.`
 }
 
@@ -107,5 +109,6 @@ export function toolFeature(toolName: string): FeatureName | null {
   if (toolName.startsWith('pipeline_')) return 'pipelines'
   if (toolName.startsWith('plan_')) return 'plans'
   if (toolName.startsWith('agent_')) return 'agents'
+  if (toolName === 'web_view') return 'webView'
   return null
 }

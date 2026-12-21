@@ -29,7 +29,7 @@ describe('feature switches: layers', () => {
 
   it('switches of different layers combine', () => {
     const layers = { global: { pipelines: false, agents: false }, project: { plans: false, agents: true }, personal: { pipelines: true } }
-    expect(resolveFeatures(layers)).toEqual({ pipelines: true, plans: false, agents: true })
+    expect(resolveFeatures(layers)).toEqual({ pipelines: true, plans: false, agents: true, webView: true })
     expect(resolveFeature(layers, 'agents')).toEqual({ on: true, source: 'project' })
   })
 
@@ -65,6 +65,7 @@ describe('feature switches: helpers', () => {
       ['plan_run', 'plans'],
       ['agent_list', 'agents'],
       ['agent_send', 'agents'],
+      ['web_view', 'webView'],
       ['toolbar_guide', null]
     ]
     for (const [tool, feature] of expected) expect(toolFeature(tool)).toBe(feature)
@@ -73,5 +74,6 @@ describe('feature switches: helpers', () => {
   it('says a feature is turned off in Settings', () => {
     for (const name of FEATURE_NAMES) expect(featureOffText(name)).toContain('turned off in Settings')
     expect(featureOffText('agents')).toBe('Agent messaging is turned off in Settings.')
+    expect(featureOffText('webView')).toBe('Web View is turned off in Settings.')
   })
 })

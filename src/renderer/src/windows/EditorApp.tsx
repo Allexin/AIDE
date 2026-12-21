@@ -7,6 +7,7 @@ import { useToastStore } from '../store/useToastStore'
 import MainToolbar from '../components/layout/MainToolbar'
 import FileTreeColumn from '../components/layout/FileTreeColumn'
 import GalleryColumn from '../components/layout/GalleryColumn'
+import WebViewColumn from '../components/layout/WebViewColumn'
 import EditorPanel from '../components/layout/EditorPanel'
 import { isMediaFile } from '../../../shared/mediaTypes'
 import TerminalPanel from '../components/layout/TerminalPanel'
@@ -15,7 +16,8 @@ import ThinkingPanel from '../components/thinking/ThinkingPanel'
 import StatusBar from '../components/layout/StatusBar'
 import { connectPipelineStore } from '../store/usePipelineStore'
 import { connectPlanStore } from '../store/usePlanStore'
-import { connectFeatureStore } from '../store/useFeatureStore'
+import { connectFeatureStore, shownFeatures, useFeatureStore } from '../store/useFeatureStore'
+import { connectWebViewStore, useWebViewStore } from '../store/useWebViewStore'
 
 export default function EditorApp(): React.ReactElement {
   const [initialized, setInitialized] = useState(false)
@@ -40,6 +42,8 @@ export default function EditorApp(): React.ReactElement {
 
   const selectedDir = useFileTreeStore((s) => s.selectedDir)
   const dirContents = useFileTreeStore((s) => s.dirContents)
+  const features = useFeatureStore(shownFeatures)
+  const webViewState = useWebViewStore((s) => s.state)
 
   const centerAreaRef = useRef<HTMLDivElement>(null)
   const splitDraggingRef = useRef(false)
@@ -65,6 +69,7 @@ export default function EditorApp(): React.ReactElement {
         fileTreeWidthPx: projectSettings.fileTreeWidth,
         galleryMode: appConfig.ui.galleryMode,
         galleryWidthPx: projectSettings.galleryWidth,
+        webViewWidthPx: projectSettings.webViewWidth,
         logPanelExpandedHeightPx: appConfig.ui.logPanelExpandedHeightPx
       })
       useEditorStore.getState().setPreviewBaseUrl(previewBaseUrl)
@@ -146,6 +151,7 @@ export default function EditorApp(): React.ReactElement {
   useEffect(() => connectFeatureStore(), [])
   useEffect(() => connectPipelineStore(), [])
   useEffect(() => connectPlanStore(), [])
+  useEffect(() => connectWebViewStore(), [])
   // "Open in editor" from the file viewer window.
   useEffect(() => window.editorApi.onViewerOpenFile(({ absolute, relPath }) => {
     useEditorStore.getState().openFileInEditor(absolute, relPath)
@@ -200,6 +206,7 @@ export default function EditorApp(): React.ReactElement {
     selectedDir !== null &&
     (dirContents.get(selectedDir) ?? []).some((n) => n.type === 'file' && isMediaFile(n.name))
   const galleryVisible = galleryMode === 'shown' || (galleryMode === 'auto' && selectedDirHasMedia)
+  const webViewDocked = features.webView && Boolean(webViewState?.open && webViewState.mode === 'docked')
 
   return (
     <div
@@ -213,10 +220,11 @@ export default function EditorApp(): React.ReactElement {
     >
       <MainToolbar />
 
-      {/* Main content row: file tree + optional gallery column + center area */}
+      {/* Main content row: file tree + optional gallery column + optional docked web view + center area */}
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <FileTreeColumn />
         {galleryVisible && <GalleryColumn />}
+        {webViewDocked && <WebViewColumn />}
 
         {/* Center area: editor (left) + splitter + terminal (right); the pipeline view is a terminal-panel tab */}
         <div ref={centerAreaRef} style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>

@@ -28,7 +28,8 @@ export default defineConfig({
           settings: resolve(__dirname, 'src/preload/settings.ts'),
           cliTools: resolve(__dirname, 'src/preload/cliTools.ts'),
           historyViewer: resolve(__dirname, 'src/preload/historyViewer.ts'),
-          fileViewer: resolve(__dirname, 'src/preload/fileViewer.ts')
+          fileViewer: resolve(__dirname, 'src/preload/fileViewer.ts'),
+          webView: resolve(__dirname, 'src/preload/webView.ts')
         }
       }
     }

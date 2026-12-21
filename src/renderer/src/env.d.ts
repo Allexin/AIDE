@@ -31,6 +31,7 @@ interface ProjectSettings {
   fileTreeWidth: number
   galleryMode?: GalleryMode
   galleryWidth?: number
+  webViewWidth?: number
   editorSaveMode?: EditorSaveMode
 }
 
@@ -205,6 +206,7 @@ interface EditorAPI {
   getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
   saveGallerySettings: (payload: { galleryMode?: GalleryMode; galleryWidth?: number }) => Promise<void>
+  saveWebViewWidth: (width: number) => Promise<void>
   savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
   saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
@@ -363,6 +365,17 @@ interface EditorAPI {
 
   // File viewer
   openFileViewer: () => void
+
+  // Web View
+  openWebView: () => void
+  webViewGetState: () => Promise<import('../../shared/webView').WebViewState | null>
+  onWebViewState: (cb: (state: import('../../shared/webView').WebViewState) => void) => () => void
+  webViewSetMode: (mode: import('../../shared/webView').WebViewMode) => Promise<import('../../shared/webView').WebViewState | null>
+  webViewNavigate: (url: string) => Promise<{ ok: true; state: import('../../shared/webView').WebViewState } | { ok: false; error: string }>
+  webViewClose: () => Promise<void>
+  webViewToggleDevTools: () => Promise<void>
+  webViewOpenExternal: (url?: string) => Promise<void>
+  webViewReportPage: (info: { url?: string; title?: string }) => void
 }
 
 interface ReleaseInfo {
@@ -616,6 +629,17 @@ interface CliToolsAPI {
   close: () => void
 }
 
+interface WebViewWindowAPI {
+  getState: () => Promise<import('../../shared/webView').WebViewState | null>
+  onState: (cb: (state: import('../../shared/webView').WebViewState) => void) => () => void
+  setMode: (mode: import('../../shared/webView').WebViewMode) => Promise<import('../../shared/webView').WebViewState | null>
+  navigate: (url: string) => Promise<{ ok: true; state: import('../../shared/webView').WebViewState } | { ok: false; error: string }>
+  close: () => Promise<void>
+  toggleDevTools: () => Promise<void>
+  openExternal: (url?: string) => Promise<void>
+  reportPage: (info: { url?: string; title?: string }) => void
+}
+
 declare interface Window {
   pickerApi: PickerAPI
   editorApi: EditorAPI
@@ -626,5 +650,19 @@ declare interface Window {
   cliToolsApi: CliToolsAPI
   historyViewerApi: HistoryViewerAPI
   fileViewerApi: FileViewerAPI
+  webViewApi: WebViewWindowAPI
   remoteConnectApi?: RemoteConnectAPI
+}
+
+declare namespace JSX {
+  interface IntrinsicElements {
+    webview: React.DetailedHTMLProps<
+      React.HTMLAttributes<HTMLElement> & {
+        src?: string
+        partition?: string
+        allowpopups?: boolean
+      },
+      HTMLElement
+    >
+  }
 }

@@ -44,11 +44,11 @@ describe('feature switches of a project', () => {
   it('reads global -> project -> personal, the last that sets a switch wins', () => {
     const dir = project()
     app.features = { pipelines: false, plans: false, agents: false }
-    expect(projectFeatures(dir)).toEqual({ pipelines: false, plans: false, agents: false })
+    expect(projectFeatures(dir)).toEqual({ pipelines: false, plans: false, agents: false, webView: true })
     setProjectConfig(dir, { git: {}, features: { plans: true, agents: true } })
-    expect(projectFeatures(dir)).toEqual({ pipelines: false, plans: true, agents: true })
+    expect(projectFeatures(dir)).toEqual({ pipelines: false, plans: true, agents: true, webView: true })
     writePersonalFeatures(dir, { agents: false, pipelines: true })
-    expect(projectFeatures(dir)).toEqual({ pipelines: true, plans: true, agents: false })
+    expect(projectFeatures(dir)).toEqual({ pipelines: true, plans: true, agents: false, webView: true })
   })
 
   it('a features section put into aide/config.json by hand takes effect at the next reading', () => {
@@ -65,7 +65,7 @@ describe('feature switches of a project', () => {
     const b = project()
     writePersonalFeatures(a, { pipelines: false })
     setProjectConfig(a, { features: { plans: false } })
-    expect(projectFeatures(a)).toEqual({ pipelines: false, plans: false, agents: true })
+    expect(projectFeatures(a)).toEqual({ pipelines: false, plans: false, agents: true, webView: true })
     expect(projectFeatures(b)).toEqual(ALL_FEATURES_ON)
     writeGlobalFeatures({ agents: false })
     expect(projectFeatures(a).agents).toBe(false)
@@ -93,8 +93,8 @@ describe('feature switches of a project', () => {
 
 describe('saving the switches', () => {
   it('lists the switches a change turns off', () => {
-    expect(switchedOff(ALL_FEATURES_ON, { pipelines: false, plans: true, agents: false })).toEqual(['pipelines', 'agents'])
-    expect(switchedOff({ pipelines: false, plans: true, agents: true }, ALL_FEATURES_ON)).toEqual([])
+    expect(switchedOff(ALL_FEATURES_ON, { pipelines: false, plans: true, agents: false, webView: true })).toEqual(['pipelines', 'agents'])
+    expect(switchedOff({ pipelines: false, plans: true, agents: true, webView: true }, ALL_FEATURES_ON)).toEqual([])
   })
 
   it('refuses turning a switch off where it is busy, in any open project the change reaches', () => {

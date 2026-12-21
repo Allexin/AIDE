@@ -24,6 +24,7 @@ import type { StartupTerminalOptions } from '../pty/ptyManager'
 import { getProjectUserPath } from '../config/projectUserData'
 import { attachPipelineProject } from '../pipeline'
 import { viewerService } from '../viewer/viewerService'
+import { webViewService } from '../webView/webViewService'
 
 
 export interface OpenProjectOptions {
@@ -47,7 +48,8 @@ export function createEditorWindow(projectPath: string): BrowserWindow {
       preload: join(__dirname, '../preload/editor.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      webviewTag: true
     }
   })
 
@@ -117,6 +119,7 @@ export function openProjectAndTrack(
   const ptyMgr = new PtyManager(editorWin, projectPath, options.terminal ?? {}, !options.noGlobalState)
   ptyRegistry.set(editorWin, ptyMgr)
   viewerService.attachProject(projectPath, editorWin, ptyMgr)
+  webViewService.attachProject(projectPath, editorWin)
 
   // Create thinking watcher and wire it to PTY manager session lifecycle
   const thinkingWatcher = new ThinkingWatcher(editorWin)
@@ -198,6 +201,7 @@ export function openProjectAndTrack(
   editorWin.on('closed', () => {
     detachPipeline()
     viewerService.detachProject(projectPath)
+    webViewService.detachProject(projectPath)
     // Save active sessions before disposing (must be before disposeAll clears tabs)
     const sessions = ptyMgr.getActiveSessions()
     const toSave = sessions.map((s) => ({

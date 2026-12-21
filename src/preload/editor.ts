@@ -16,6 +16,7 @@ export interface ProjectSettings {
   fileTreeWidth: number
   galleryMode?: GalleryMode
   galleryWidth?: number
+  webViewWidth?: number
   editorSaveMode?: EditorSaveMode
 }
 
@@ -112,6 +113,7 @@ export interface EditorAPI {
   getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
   saveGallerySettings: (payload: { galleryMode?: GalleryMode; galleryWidth?: number }) => Promise<void>
+  saveWebViewWidth: (width: number) => Promise<void>
   savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
   saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
@@ -216,7 +218,7 @@ export interface EditorAPI {
   subagentList: () => Promise<import('../shared/subagentTypes').TabSubagentsState[]>
   onSubagentState: (cb: (state: import('../shared/subagentTypes').TabSubagentsState) => void) => () => void
   // Feature switches: the effective value for this window's project, and when it may have changed
-  featuresGet: () => Promise<{ pipelines: boolean; plans: boolean; agents: boolean }>
+  featuresGet: () => Promise<{ pipelines: boolean; plans: boolean; agents: boolean; webView: boolean }>
   onFeaturesChanged: (cb: () => void) => () => void
 
   // Drag & drop file path resolution (webUtils.getPathForFile, Electron 32+)
@@ -275,6 +277,17 @@ export interface EditorAPI {
 
   // File viewer
   openFileViewer: () => void
+
+  // Web View
+  openWebView: () => void
+  webViewGetState: () => Promise<import('../shared/webView').WebViewState | null>
+  onWebViewState: (cb: (state: import('../shared/webView').WebViewState) => void) => () => void
+  webViewSetMode: (mode: import('../shared/webView').WebViewMode) => Promise<import('../shared/webView').WebViewState | null>
+  webViewNavigate: (url: string) => Promise<{ ok: true; state: import('../shared/webView').WebViewState } | { ok: false; error: string }>
+  webViewClose: () => Promise<void>
+  webViewToggleDevTools: () => Promise<void>
+  webViewOpenExternal: (url?: string) => Promise<void>
+  webViewReportPage: (info: { url?: string; title?: string }) => void
 }
 
 interface ReleaseInfo {
@@ -322,6 +335,7 @@ const editorApi: EditorAPI = {
   getPreviewBaseUrl: () => ipcRenderer.invoke('editor:get-preview-base-url'),
   saveFileTreeWidth: (width: number) => ipcRenderer.invoke('editor:save-file-tree-width', width),
   saveGallerySettings: (payload) => ipcRenderer.invoke('editor:save-gallery-settings', payload),
+  saveWebViewWidth: (width: number) => ipcRenderer.invoke('editor:save-webview-width', width),
   savePanelSplit: (payload) => ipcRenderer.invoke('editor:save-panel-split', payload),
   saveProjectSaveMode: (mode) => ipcRenderer.invoke('editor:save-project-save-mode', mode),
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => {
@@ -636,7 +650,22 @@ const editorApi: EditorAPI = {
   remoteTakeBack: (tabId: string) => ipcRenderer.send('remote:take-back', tabId),
 
   // File viewer
-  openFileViewer: () => ipcRenderer.send('viewer:open')
+  openFileViewer: () => ipcRenderer.send('viewer:open'),
+
+  // Web View
+  openWebView: () => ipcRenderer.send('webview:open-manual'),
+  webViewGetState: () => ipcRenderer.invoke('webview:get-state'),
+  onWebViewState: (cb) => {
+    const handler = (_: unknown, state: import('../shared/webView').WebViewState): void => cb(state)
+    ipcRenderer.on('webview:state', handler)
+    return () => ipcRenderer.removeListener('webview:state', handler)
+  },
+  webViewSetMode: (mode) => ipcRenderer.invoke('webview:set-mode', mode),
+  webViewNavigate: (url) => ipcRenderer.invoke('webview:navigate', url),
+  webViewClose: () => ipcRenderer.invoke('webview:close'),
+  webViewToggleDevTools: () => ipcRenderer.invoke('webview:toggle-devtools'),
+  webViewOpenExternal: (url) => ipcRenderer.invoke('webview:open-external', url),
+  webViewReportPage: (info) => ipcRenderer.send('webview:report-page', info)
 }
 
 contextBridge.exposeInMainWorld('editorApi', editorApi)

@@ -881,6 +881,15 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
                   window.editorApi.openFileViewer()
                 }}
               />
+              {features.webView && (
+                <AddMenuItem
+                  label="Web View"
+                  onClick={() => {
+                    setAddMenuOpen(false)
+                    window.editorApi.openWebView()
+                  }}
+                />
+              )}
               {pipelineAvailable && (
                 <AddMenuItem
                   label="Plans & Pipelines"

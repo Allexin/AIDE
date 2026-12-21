@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from 'electron'
 import { viewerService } from '../viewer/viewerService'
+import { webViewService } from '../webView/webViewService'
 import { readFileSync } from 'fs'
 import { join, relative, sep } from 'path'
 import { logEvent } from '../diagnostics'
@@ -239,6 +240,10 @@ export async function startPipelineServer(): Promise<void> {
           cacheTtl: tabCacheTtl,
           features,
           viewShow: (projectPath, tabId, args) => viewerService.show(projectPath, tabId, args),
+          webView: {
+            open: (projectPath, tabId, args) => webViewService.openFromAgent(projectPath, tabId, args),
+            close: (projectPath) => webViewService.closeFromAgent(projectPath)
+          },
           fileTree: {
             highlight: (projectPath, paths) => fileTreeHighlightService.highlight(projectPath, paths)
           },
@@ -326,7 +331,10 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
   const stopConfigWatch = addFsChangeObserver((path, fullPath) => {
     if (path !== projectPath) return
     const inProject = relative(projectPath, fullPath)
-    if (inProject.split(sep).join('/') === 'aide/config.json') send('features:changed', projectPath)
+    if (inProject.split(sep).join('/') === 'aide/config.json') {
+      webViewService.closeIfDisabled(projectPath)
+      send('features:changed', projectPath)
+    }
   })
   try {
     pipelineManager.recover(projectPath)

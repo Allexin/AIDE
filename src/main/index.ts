@@ -19,6 +19,7 @@ import { ptyRegistry } from './pty/registry'
 import { startHookServer } from './hooks/hookServer'
 import { startPipelineServer, stopPipelineServer } from './pipeline'
 import { viewerService } from './viewer/viewerService'
+import { webViewService } from './webView/webViewService'
 import { installPreviewProtocol, registerPreviewScheme } from './viewer/previewProtocol'
 import { getCommandLineArgumentsHelp, hasCommandLineHelpArg, resolveStartupArgs } from './startupArgs'
 import { flush as flushSessionMetaCache } from './pty/cliTools/sessionMetaCache'
@@ -94,10 +95,12 @@ if (hasCommandLineHelpArg(userArgs)) {
   logEvent('remote-server-started')
   setRemoteServer(remoteServer)
   viewerService.setRemoteLockCheck((tabId) => remoteServer.isTabLocked(tabId))
+  webViewService.setRemoteLockCheck((tabId) => remoteServer.isTabLocked(tabId))
 
   setupIpcHandlers(openProjects, remoteServer)
   installPreviewProtocol()
   viewerService.install()
+  webViewService.install()
   initUpdater()
   setupMenu(openProjects, (path) => openProjectAndTrack(path, openProjects, () => remoteServer.refreshProjects()))
 

@@ -56,7 +56,7 @@ describe('feature switches in the MCP server', () => {
     // Compact leading index must fit within Codex CLI's ~250-char deferred namespace preview
     // while keeping every enabled domain visible before truncation.
     const preview = instructions.slice(0, 240)
-    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'filetree_highlight', 'app_*', 'agent_list', 'agent_spawn']) {
+    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'agent_list', 'agent_spawn']) {
       expect(preview).toContain(token)
     }
   })
@@ -115,8 +115,16 @@ describe('feature switches in the MCP server', () => {
     expect(await call(mcp, 'agent_spawn')).toEqual({ text: 'Agent messaging is turned off in Settings.', isError: true })
   })
 
+  it('webView off: no web_view tool and no web view text in instructions', async () => {
+    const mcp = server(() => off('webView'))
+    const { tools, instructions } = await session(mcp)
+    expect(tools).not.toContain('web_view')
+    expect(instructions).not.toContain('web_view')
+    expect(await call(mcp, 'web_view')).toEqual({ text: 'Web View is turned off in Settings.', isError: true })
+  })
+
   it('two projects on one server resolve independently', async () => {
-    const mcp = server((projectPath) => projectPath === 'a' ? { pipelines: false, plans: false, agents: false } : ALL_FEATURES_ON)
+    const mcp = server((projectPath) => projectPath === 'a' ? { pipelines: false, plans: false, agents: false, webView: false } : ALL_FEATURES_ON)
     const a = await session(mcp, 'a')
     const b = await session(mcp, 'b')
     expect(a.tools).toEqual(['toolbar_guide', 'aide_guide', 'view_show', 'filetree_highlight', 'app_list', 'app_attach', 'app_call', 'app_detach'])
@@ -125,7 +133,7 @@ describe('feature switches in the MCP server', () => {
   })
 
   it('aide_guide points agents to the public GitHub repository with the running version', async () => {
-    const mcp = server(() => ({ pipelines: false, plans: false, agents: false }))
+    const mcp = server(() => ({ pipelines: false, plans: false, agents: false, webView: false }))
     const res = await call(mcp, 'aide_guide')
     expect(res.isError).toBeUndefined()
     expect(res.text).toContain('https://github.com/Allexin/AIDE')
@@ -144,7 +152,7 @@ describe('feature switches in the MCP server', () => {
     const mcp = server((projectPath) => projectPath === 'no-plans'
       ? off('plans')
       : projectPath === 'minimal'
-        ? { pipelines: false, plans: false, agents: false }
+        ? { pipelines: false, plans: false, agents: false, webView: false }
         : ALL_FEATURES_ON)
 
     expect((await session(mcp, 'all')).tools).not.toContain(CODEX_SESSION_CONTEXT_TOOL)

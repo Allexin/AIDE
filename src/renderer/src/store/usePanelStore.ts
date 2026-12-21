@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { DEFAULT_WEBVIEW_WIDTH_PX } from '../../../shared/webView'
 
 interface PanelConfig {
   activePanelRatio: number
@@ -8,6 +9,7 @@ interface PanelConfig {
   fileTreeWidthPx: number
   galleryMode?: GalleryMode
   galleryWidthPx?: number
+  webViewWidthPx?: number
   logPanelExpandedHeightPx: number
 }
 
@@ -19,6 +21,7 @@ interface PanelState {
   fileTreeWidthPx: number
   galleryMode: GalleryMode
   galleryWidthPx: number
+  webViewWidthPx: number
   logPanelExpandedHeightPx: number
   // Runtime state
   editorVisible: boolean
@@ -39,6 +42,7 @@ interface PanelState {
   setFileTreeWidth: (width: number) => void
   setGalleryMode: (mode: GalleryMode) => void
   setGalleryWidth: (width: number) => void
+  setWebViewWidth: (width: number) => void
   setLogPanelHeight: (height: number) => void
   toggleLogPanel: () => void
 }
@@ -52,6 +56,7 @@ export const usePanelStore = create<PanelState>((set) => ({
   fileTreeWidthPx: 220,
   galleryMode: 'auto',
   galleryWidthPx: 260,
+  webViewWidthPx: DEFAULT_WEBVIEW_WIDTH_PX,
   logPanelExpandedHeightPx: 200,
 
   // Runtime state
@@ -69,6 +74,7 @@ export const usePanelStore = create<PanelState>((set) => ({
       fileTreeWidthPx: config.fileTreeWidthPx,
       galleryMode: config.galleryMode ?? 'auto',
       galleryWidthPx: config.galleryWidthPx ?? 260,
+      webViewWidthPx: config.webViewWidthPx ?? DEFAULT_WEBVIEW_WIDTH_PX,
       logPanelExpandedHeightPx: config.logPanelExpandedHeightPx
     }),
 
@@ -92,6 +98,7 @@ export const usePanelStore = create<PanelState>((set) => ({
   setFileTreeWidth: (width: number) => set({ fileTreeWidthPx: width }),
   setGalleryMode: (mode: GalleryMode) => set({ galleryMode: mode }),
   setGalleryWidth: (width: number) => set({ galleryWidthPx: width }),
+  setWebViewWidth: (width: number) => set({ webViewWidthPx: width }),
   setLogPanelHeight: (height: number) => set({ logPanelExpandedHeightPx: height }),
   toggleLogPanel: () => set((state) => ({ logPanelExpanded: !state.logPanelExpanded }))
 }))

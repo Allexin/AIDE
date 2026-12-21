@@ -18,6 +18,8 @@ import { getCommandLineArgumentsHelp } from '../startupArgs'
 import { accountLoadedByUser } from '../accounts/accountSwitch'
 import { accountText } from '../accounts/accountDisplay'
 import { viewerService } from '../viewer/viewerService'
+import { webViewService } from '../webView/webViewService'
+import { featureEnabled } from '../config/features'
 
 // Injected by setupMenu — avoids circular dep with windows/editor.ts
 type OpenProjectFn = (path: string) => { success: boolean; error?: string }
@@ -381,6 +383,33 @@ export function rebuildMenu(): void {
               ? [...openProjectsRef.entries()].find(([, w]) => w.id === focused.id)?.[0]
               : undefined) ?? openProjectsRef.keys().next().value
             if (targetPath) viewerService.open(targetPath)
+          }
+        },
+        {
+          label: 'Web View',
+          click: (): void => {
+            if (!openProjectsRef) return
+            const focused = BrowserWindow.getFocusedWindow()
+            const targetPath = (focused
+              ? [...openProjectsRef.entries()].find(([, w]) => w.id === focused.id)?.[0]
+              : undefined) ?? openProjectsRef.keys().next().value
+            if (!targetPath) return
+            if (!featureEnabled(targetPath, 'webView')) {
+              const parent = openProjectsRef.get(targetPath)
+              void dialog.showMessageBox(parent && !parent.isDestroyed() ? parent : undefined as never, {
+                type: 'info',
+                title: 'Web View Disabled',
+                message: 'Web View is turned off in Settings.',
+                detail: 'Enable it in Settings → Features.',
+                buttons: ['Open Settings', 'Cancel'],
+                defaultId: 0,
+                cancelId: 1
+              }).then(({ response }) => {
+                if (response === 0) createSettingsWindow(parent && !parent.isDestroyed() ? parent : undefined)
+              })
+              return
+            }
+            webViewService.openManual(targetPath)
           }
         },
         { type: 'separator' },

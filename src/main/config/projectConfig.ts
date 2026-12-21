@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { ensureProjectUserDirectory, getProjectUserPath } from './projectUserData'
 import type { FeatureLayer } from '../../shared/features'
 import type { GalleryMode } from '../../shared/mediaTypes'
+import type { WebViewMode } from '../../shared/webView'
 import type { EditorSaveMode } from './appConfig'
 
 export interface ProjectSettings {
@@ -21,6 +22,14 @@ export interface ProjectSettings {
   features?: FeatureLayer
   /** Where the file viewer window was last placed (docs/file-viewer-spec.md). */
   viewerBounds?: ViewerBounds
+  /** Where the floating Web View window was last placed. */
+  webViewBounds?: ViewerBounds
+  /** Preferred Web View presentation mode for this project (docked column vs floating window). */
+  webViewMode?: WebViewMode
+  /** Width in pixels of the docked Web View column. */
+  webViewWidth?: number
+  /** Last URL opened in this project's Web View. */
+  webViewLastUrl?: string
 }
 
 export interface ViewerBounds {

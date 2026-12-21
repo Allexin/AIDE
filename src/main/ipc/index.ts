@@ -67,6 +67,8 @@ import { accountLoadedByUser } from '../accounts/accountSwitch'
 import { tabActivity } from '../pty/tabActivity'
 import { EVENT_MESSAGES_FIELD, EVENT_MESSAGES_KEY, eventMessagesEnabled } from '../pipeline/eventRelay'
 import { viewerService } from '../viewer/viewerService'
+import { webViewService } from '../webView/webViewService'
+import { clampWebViewWidth } from '../../shared/webView'
 
 // Helper: spawn one git subcommand, stream stdout/stderr lines, return success/error.
 function runGitSubcommand(
@@ -281,6 +283,16 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       }
     }
   )
+
+  // ── Editor: save docked Web View column width (per-project) ───────────────────
+  ipcMain.handle('editor:save-webview-width', (event, width: number) => {
+    if (typeof width !== 'number' || !Number.isFinite(width)) return
+    const projectPath = projectOf(event.sender)
+    if (!projectPath) return
+    const s = readProjectSettings(projectPath)
+    s.webViewWidth = clampWebViewWidth(width)
+    writeProjectSettings(projectPath, s)
+  })
 
   // ── Editor: save log panel height to app config ────────────────────────────────
   ipcMain.handle('editor:save-log-panel-height', (_event, height: number) => {
@@ -1478,7 +1490,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     if (refusal) return refusal
     writeGlobalFeatures(nextGlobal)
     if (nextPersonal) writePersonalFeatures(nextPersonal.projectPath, nextPersonal.layer)
-    for (const [path, win] of openProjects) if (!win.isDestroyed()) win.webContents.send('features:changed', path)
+    for (const [path, win] of openProjects) {
+      webViewService.closeIfDisabled(path)
+      if (!win.isDestroyed()) win.webContents.send('features:changed', path)
+    }
     return null
   })
 
@@ -1609,5 +1624,11 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.on('viewer:open', (event) => {
     const projectPath = projectOf(event.sender)
     if (projectPath) viewerService.open(projectPath)
+  })
+
+  // ── Web View (manual open) ───────────────────────────────────────────────────
+  ipcMain.on('webview:open-manual', (event) => {
+    const projectPath = projectOf(event.sender)
+    if (projectPath) webViewService.openManual(projectPath)
   })
 }

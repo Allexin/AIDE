@@ -9,8 +9,9 @@ const SettingsApp = React.lazy(() => import('./windows/SettingsApp'))
 const CliToolsApp = React.lazy(() => import('./windows/CliToolsApp'))
 const HistoryViewerApp = React.lazy(() => import('./windows/HistoryViewerApp'))
 const FileViewerApp = React.lazy(() => import('./windows/FileViewerApp'))
+const WebViewApp = React.lazy(() => import('./windows/WebViewApp'))
 
-function getWindowType(): 'picker' | 'editor' | 'session-picker' | 'startup-picker' | 'account-manager' | 'settings' | 'cli-tools' | 'history-viewer' | 'file-viewer' {
+function getWindowType(): 'picker' | 'editor' | 'session-picker' | 'startup-picker' | 'account-manager' | 'settings' | 'cli-tools' | 'history-viewer' | 'file-viewer' | 'web-view' {
   const params = new URLSearchParams(window.location.search)
   const w = params.get('window')
   if (w === 'editor') return 'editor'
@@ -21,6 +22,7 @@ function getWindowType(): 'picker' | 'editor' | 'session-picker' | 'startup-pick
   if (w === 'cli-tools') return 'cli-tools'
   if (w === 'history-viewer') return 'history-viewer'
   if (w === 'file-viewer') return 'file-viewer'
+  if (w === 'web-view') return 'web-view'
   return 'picker'
 }
 
@@ -36,6 +38,7 @@ export default function App(): React.ReactElement {
       {windowType === 'cli-tools' && <CliToolsApp />}
       {windowType === 'history-viewer' && <HistoryViewerApp />}
       {windowType === 'file-viewer' && <FileViewerApp />}
+      {windowType === 'web-view' && <WebViewApp />}
       {windowType === 'picker' && <PickerApp />}
     </Suspense>
   )

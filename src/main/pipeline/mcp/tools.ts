@@ -9,6 +9,7 @@ import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compa
 import type { PlanService } from '../plan/planService'
 import { buildPlanTools } from './planTools'
 import { buildViewTools, type ViewToolEnvironment } from './viewTools'
+import { buildWebViewTools, type WebViewToolEnvironment } from './webViewTools'
 import { buildFileTreeTools, type FileTreeToolEnvironment } from './fileTreeTools'
 import { buildAgentTools, type AgentToolEnvironment } from './agentTools'
 import { buildSubagentTools, type SubagentToolEnvironment } from './subagentTools'
@@ -55,6 +56,8 @@ export interface ToolEnvironment {
   features?: FeatureSet
   /** The file viewer (`view_show`). */
   viewShow?: ViewToolEnvironment['show']
+  /** Built-in Web View (`web_view`). */
+  webView?: WebViewToolEnvironment
   /** File tree visual highlighting (`filetree_highlight`). */
   fileTree?: FileTreeToolEnvironment
   /** Inter-agent messaging (`agent_list`, `agent_send`). */
@@ -113,18 +116,20 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
   const summaryParts = [
     ...(features.plans ? ['plans (plan_*)'] : []),
     ...(features.pipelines ? ['pipelines (pipeline_*)'] : []),
-    'file viewer (view_show)',
+    'viewer (view_show)',
+    ...(features.webView ? ['web view (web_view)'] : []),
     'file tree (filetree_highlight)',
-    'external apps (app_*)',
-    ...(features.agents ? ['agent tabs (agent_list, agent_send)', 'subagents (agent_spawn)'] : [])
+    'apps (app_*)',
+    ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (agent_spawn)'] : [])
   ]
   const intro = [
-    `AIDE editor tools for this project: ${summaryParts.join(', ')}.`,
+    `AIDE tools: ${summaryParts.join(', ')}.`,
     ...(features.pipelines ? ['Pipeline orchestration (pipeline_* tools): AIDE runs pipeline machines — multi-step agent work with checks, review loops and commits — deterministically, and you orchestrate them.'] : []),
     ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; plan_guide says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
     ...(features.agents ? ['Subagents (agent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use agent_wait for results.'] : []),
     'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.',
+    ...(features.webView ? ['Web view (web_view): open or close AIDE\'s built-in browser panel/window for local web apps or web pages (full web context with WebSockets, localStorage, WebAudio, autoplay, and media permissions).'] : []),
     'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
     'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
   ].join(' ')
@@ -152,6 +157,7 @@ export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): strin
     ...(features.pipelines ? ['`pipeline_hello`'] : []),
     ...(features.plans ? ['`plan_guide`'] : []),
     '`view_show`',
+    ...(features.webView ? ['`web_view`'] : []),
     '`filetree_highlight`',
     ...(features.agents ? ['`agent_list`'] : []),
     '`app_list`'
@@ -620,6 +626,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       }
     })),
     ...buildViewTools(() => ({ show: env().viewShow })),
+    ...buildWebViewTools(() => env().webView ?? {}),
     ...buildFileTreeTools(() => env().fileTree ?? {}),
     ...buildAgentTools(() => env().agents ?? {}),
     ...buildSubagentTools(() => env().subagents),
