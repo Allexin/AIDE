@@ -25,6 +25,12 @@ export interface PlanTask {
   acceptance?: string[]
   /** The Strategist is woken after this task, whatever the Orchestrator would say. */
   checkpoint?: boolean
+  /**
+   * Unexpanded coarse slice/milestone placeholder (rolling-horizon planning).
+   * Autopilot holds with `milestone` attention when it becomes the next task so
+   * the Strategist reads ground truth and expands it with `plan_edit` (`split`).
+   */
+  milestone?: boolean
 }
 
 export interface PlanFollowup {
@@ -77,7 +83,7 @@ export interface PlanFile {
 
 export type AutopilotStatus = 'idle' | 'deciding' | 'running' | 'held' | 'finished'
 
-export type AttentionKind = 'run_failed' | 'wake' | 'checkpoint' | 'review_due' | 'no_machine' | 'stuck' | 'finished' | 'shadow' | 'orchestrator_failed' | 'paused' | 'outside_run'
+export type AttentionKind = 'run_failed' | 'wake' | 'checkpoint' | 'review_due' | 'no_machine' | 'stuck' | 'finished' | 'shadow' | 'orchestrator_failed' | 'paused' | 'outside_run' | 'milestone'
 
 export interface PlanAttention {
   kind: AttentionKind
@@ -259,6 +265,7 @@ export const SHIFT_RESET_LABELS: Readonly<Record<string, string>> = {
   stuck: 'plan stuck',
   finished: 'plan finished',
   orchestrator_failed: 'orchestrator failed',
+  milestone: 'milestone reached',
   escalation_race_lost: 'escalation already answered',
   answer_rejected: 'escalation answer rejected'
 }
@@ -330,10 +337,31 @@ export function formatPlanPersistentStatus(
   return `persistent · shift #${active.shiftId} · ${active.turns}/${active.maxTurns} turns`
 }
 
-/** Done and dropped tasks count as finished. */
-export function planProgress(plan: Pick<PlanFile, 'tasks'>): { done: number; total: number } {
-  const live = plan.tasks.filter((t) => t.status !== 'dropped')
-  return { done: live.filter((t) => t.status === 'done').length, total: live.length }
+export interface PlanProgress {
+  done: number
+  total: number
+  milestones: number
+}
+
+/** Done and dropped concrete tasks count as finished; open milestones are counted separately. */
+export function planProgress(plan: Pick<PlanFile, 'tasks'>): PlanProgress {
+  const live = plan.tasks.filter((t) => t.milestone !== true && t.status !== 'dropped')
+  const milestones = plan.tasks.filter((t) => t.milestone === true && t.status !== 'dropped' && t.status !== 'done').length
+  return { done: live.filter((t) => t.status === 'done').length, total: live.length, milestones }
+}
+
+/** Format progress as `done/total`, adding `+N slice(s)` (or `+N` when compact) when open milestones exist. */
+export function formatPlanProgress(progress: PlanProgress, options?: { compact?: boolean }): string {
+  const base = `${progress.done}/${progress.total}`
+  if (progress.milestones <= 0) return base
+  if (options?.compact) return `${base} (+${progress.milestones})`
+  return `${base} (+${progress.milestones} ${progress.milestones === 1 ? 'slice' : 'slices'})`
+}
+
+/** Completion percentage using `total + milestones` as denominator so unexpanded slices keep progress below 100%. */
+export function planProgressPercent(progress: PlanProgress): number {
+  const denom = progress.total + progress.milestones
+  return denom ? Math.round((progress.done * 100) / denom) : 0
 }
 
 /** Who an escalation of a run waits for, as views say it. */

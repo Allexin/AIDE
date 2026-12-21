@@ -9,7 +9,7 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const TASK_STATUSES = ['pending', 'done', 'blocked', 'dropped']
 const PLAN_STATES = ['draft', 'approved', 'done', 'dropped']
 
-const TASK_KEYS = ['id', 'title', 'status', 'reason', 'phase', 'after', 'machine', 'params', 'spec', 'acceptance', 'checkpoint'] as const
+const TASK_KEYS = ['id', 'title', 'status', 'reason', 'phase', 'after', 'machine', 'params', 'spec', 'acceptance', 'checkpoint', 'milestone'] as const
 const ORCHESTRATOR_KEYS = ['cli', 'model', 'effort', 'prompt', 'maxUnreviewed', 'shadow', 'escalations', 'persistent', 'maxTurns', 'idleTtlMin'] as const
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -30,6 +30,11 @@ function taskProblems(task: unknown, at: string): string[] {
   for (const key of ['after', 'acceptance']) if (task[key] !== undefined && !isStringArray(task[key])) problems.push(`${at}: "${key}" must be an array of strings`)
   if (task.params !== undefined && !isObject(task.params)) problems.push(`${at}: "params" must be an object`)
   if (task.checkpoint !== undefined && typeof task.checkpoint !== 'boolean') problems.push(`${at}: "checkpoint" must be a boolean`)
+  if (task.milestone !== undefined && typeof task.milestone !== 'boolean') problems.push(`${at}: "milestone" must be a boolean`)
+  if (task.milestone === true) {
+    if (task.machine !== undefined || task.params !== undefined) problems.push(`${at}: milestone task cannot set "machine" or "params"; expand it with "split" or clear "milestone"`)
+    if (task.status === 'done') problems.push(`${at}: milestone task cannot have status "done"; expand it with "split", clear "milestone", or drop it`)
+  }
   for (const key of Object.keys(task)) if (!(TASK_KEYS as readonly string[]).includes(key)) problems.push(`${at}: unknown field "${key}"`)
   return problems
 }
@@ -290,7 +295,9 @@ export function planDetail(plan: PlanFile, current: string | null = null): strin
 export function planOutline(plan: PlanFile, current: string | null = null): string {
   const mark: Record<PlanTask['status'], string> = { pending: '[ ]', done: '[x]', blocked: '[!]', dropped: '[-]' }
   return plan.tasks.map((t) => {
-    const parts = [`${mark[t.status]} ${t.id}: ${t.title}`]
+    const prefix = t.milestone === true && t.status === 'pending' ? '[◇]' : mark[t.status]
+    const parts = [`${prefix} ${t.id}: ${t.title}`]
+    if (t.milestone === true) parts.push('[milestone]')
     if (t.phase) parts.push(`(${t.phase})`)
     if (t.after?.length) parts.push(`after ${t.after.join(', ')}`)
     if (t.reason) parts.push(`— ${t.reason}`)

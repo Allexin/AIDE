@@ -42,4 +42,16 @@ describe('plan MCP tool schemas', () => {
     expect(orch?.properties?.maxTurns).toMatchObject({ type: 'integer', minimum: 1 })
     expect(orch?.properties?.idleTtlMin).toMatchObject({ type: 'integer', minimum: 1 })
   })
+
+  it('exposes optional milestone boolean on plan_create and plan_edit task schemas', () => {
+    const createSchema = getToolSchema('plan_create')
+    const createTask = createSchema.properties?.tasks?.items
+    expect(createTask?.properties?.milestone).toMatchObject({ type: 'boolean' })
+    expect(createTask?.required).toEqual(['id', 'title'])
+
+    const editSchema = getToolSchema('plan_edit')
+    const opProps = editSchema.properties?.ops?.items?.properties
+    expect(opProps?.task?.properties?.milestone).toMatchObject({ type: 'boolean' })
+    expect(opProps?.into?.items?.properties?.milestone).toMatchObject({ type: 'boolean' })
+  })
 })

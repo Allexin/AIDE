@@ -36,7 +36,8 @@ const TASK_SCHEMA = OBJECT({
   params: { type: 'object', description: 'Machine params fixed by the plan; the Orchestrator fills the rest.' },
   spec: { type: 'string', description: 'Where the task is described, e.g. docs/x.md#csp. Long text belongs there, not here.' },
   acceptance: { type: 'array', items: { type: 'string' } },
-  checkpoint: { type: 'boolean', description: 'Wake the Strategist after this task.' }
+  checkpoint: { type: 'boolean', description: 'Wake the Strategist after this task.' },
+  milestone: { type: 'boolean', description: 'Unexpanded future slice placeholder (no machine/params). Autopilot holds with attention "milestone" when reached so you read ground truth and expand it with plan_edit (op "split").' }
 }, ['id', 'title'])
 
 const ORCHESTRATOR_SCHEMA = OBJECT({

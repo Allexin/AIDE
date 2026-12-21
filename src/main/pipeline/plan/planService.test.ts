@@ -12,7 +12,7 @@ import { ENGINE_VERSION } from '../engine/compat'
 import { parsePorcelain } from '../git'
 import { pipelineEvents } from '../events'
 import { buildRemotePlanView } from '../../remote/planView'
-import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, escalationSchema, orchestratorConfigHash, PERSISTENT_ORCHESTRATOR_ROLE, planGoalHash, PlanService, planSpecHash, readAccountSnapshot, SHIFT_NOTE_MAX_CHARS, type AccountSnapshot, type PlanEnvironment } from './planService'
+import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, escalationSchema, ORCHESTRATOR_ROLE, orchestratorConfigHash, PERSISTENT_ORCHESTRATOR_ROLE, planGoalHash, PlanService, planSpecHash, readAccountSnapshot, SHIFT_NOTE_MAX_CHARS, type AccountSnapshot, type PlanEnvironment } from './planService'
 import type { GitSetup } from '../gitConfig'
 import type { AutopilotState, JournalEntry, OrchestratorDecision, PlanFile } from '../../../shared/plan'
 
@@ -3408,5 +3408,150 @@ describe('persistent orchestrator shift engine (§2 & §3)', () => {
     })
     // Recovery never reset unreviewed (2 before + 1 finished task = 3).
     expect(readAuto(fx).unreviewed).toBe(3)
+  })
+})
+
+describe('rolling-horizon milestones', () => {
+  const pNext = (shiftNote = 'Shift note', extra: Partial<OrchestratorDecision> = {}): Partial<HeadlessResult> => ({
+    structured: { verdict: 'next', reason: 'fine', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null }, shiftNote, ...extra }
+  })
+
+  it('holds immediately with kind "milestone" without calling the Orchestrator when a milestone becomes next', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      tasks: [
+        { id: 'one', title: 'First concrete task', machine: 'feature' },
+        { id: 'slice-2', title: 'Second vertical slice', after: ['one'], milestone: true }
+      ]
+    })
+
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'milestone')
+
+    // Orchestrator was called only for "one", never for "slice-2".
+    expect(fx.orchestratorPrompts).toHaveLength(1)
+    expect(fx.orchestratorPrompts[0].prompt).toContain('[◇] slice-2: Second vertical slice [milestone] after one')
+    const attn = fx.plans.snapshot(fx.dir).autopilot?.attention
+    expect(attn).toMatchObject({ kind: 'milestone', task: 'slice-2' })
+    expect(attn?.reason).toContain('slice-2')
+    expect(attn?.reason).toContain('split')
+
+    // Also holds immediately without calling the Orchestrator when the very first task is a milestone.
+    const fx2 = fixture()
+    approvedPlan(fx2, {
+      tasks: [{ id: 'm1', title: 'First slice', milestone: true }]
+    })
+    await fx2.plans.run(fx2.dir)
+    await until(() => attentionOf(fx2)?.kind === 'milestone')
+    expect(fx2.orchestratorPrompts).toHaveLength(0)
+    expect(fx2.plans.snapshot(fx2.dir).autopilot?.attention).toMatchObject({ kind: 'milestone', task: 'm1' })
+  })
+
+  it('gives milestone attention precedence over review_due, while keeping checkpoint first', async () => {
+    // When maxUnreviewed === 1 and the next task is a milestone, afterStep lets decide() hold with 'milestone'.
+    const fx = fixture()
+    approvedPlan(fx, {
+      orchestrator: { maxUnreviewed: 1 },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'slice-2', title: 'Slice 2', after: ['one'], milestone: true }
+      ]
+    })
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'milestone')
+    expect(fx.orchestratorPrompts).toHaveLength(1)
+    expect(fx.plans.snapshot(fx.dir).autopilot?.attention).toMatchObject({ kind: 'milestone', task: 'slice-2' })
+
+    // Explicit checkpoint: true on the finished task still triggers 'checkpoint' before 'milestone'.
+    const fxCp = fixture()
+    approvedPlan(fxCp, {
+      orchestrator: { maxUnreviewed: 1 },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature', checkpoint: true },
+        { id: 'slice-2', title: 'Slice 2', after: ['one'], milestone: true }
+      ]
+    })
+    await fxCp.plans.run(fxCp.dir)
+    await until(() => attentionOf(fxCp)?.kind === 'checkpoint')
+    expect(fxCp.plans.snapshot(fxCp.dir).autopilot?.attention).toMatchObject({ kind: 'checkpoint', task: 'one' })
+
+    // Continuing after checkpoint reaches the milestone immediately without calling the Orchestrator.
+    await fxCp.plans.run(fxCp.dir)
+    await until(() => attentionOf(fxCp)?.kind === 'milestone')
+    expect(fxCp.orchestratorPrompts).toHaveLength(1)
+    expect(fxCp.plans.snapshot(fxCp.dir).autopilot?.attention).toMatchObject({ kind: 'milestone', task: 'slice-2' })
+  })
+
+  it('refuses linking a manual pipeline run to a milestone task', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'slice-2', title: 'Slice 2', after: ['one'], milestone: true }
+      ]
+    })
+
+    await expect(
+      fx.manager.start(fx.dir, 'feature', { taskSpec: 'manual' }, { planTask: { plan: 'p', task: 'slice-2' } })
+    ).rejects.toThrow(/milestone.*split/i)
+  })
+
+  it('reports milestones in list(), status(), tickLine(), and compactPlanStateSection() while preserving legacy output without milestones', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      orchestrator: { persistent: true },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] },
+        { id: 'slice-2', title: 'Slice 2', after: ['two'], milestone: true }
+      ]
+    })
+    fx.decide = () => pNext('Observed slice 1')
+
+    expect(fx.plans.list(fx.dir)[0]).toMatchObject({ id: 'p', done: 0, total: 2, milestones: 1 })
+    expect(fx.plans.status(fx.dir, 'p')).toMatchObject({ done: 0, total: 2, milestones: 1, next: 'one' })
+    expect(fx.plans.tickLine(fx.dir)).toBe('Plan p 0/2 (+1 slice)')
+
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'milestone')
+
+    // Turn 2 was a resumed persistent prompt using compactPlanStateSection() with formatPlanProgress().
+    expect(fx.orchestratorPrompts).toHaveLength(2)
+    expect(fx.orchestratorPrompts[1].resumeSessionId).toBeDefined()
+    expect(fx.orchestratorPrompts[1].prompt).toContain('progress: 1/2 (+1 slice)')
+    expect(fx.orchestratorPrompts[1].prompt).toContain('[◇] slice-2: Slice 2 [milestone] after two')
+
+    // Holding on milestone reset the persistent shift with endedReason 'milestone' while keeping lastShiftNote.
+    const heldAuto = fx.plans.snapshot(fx.dir).autopilot!
+    expect(heldAuto.shift?.sessionId).toBeNull()
+    expect(heldAuto.shift?.endedReason).toBe('milestone')
+    expect(heldAuto.lastShiftNote?.text).toBe('Observed slice 1')
+    expect(heldAuto.lastShiftNote?.endedReason).toBe('milestone')
+
+    // Expand milestone with split and continue: fresh shift records resetReason 'milestone' and finishes.
+    const rev = fx.file().revision
+    fx.plans.edit(fx.dir, 'p', rev, [{
+      op: 'split',
+      id: 'slice-2',
+      into: [{ id: 's2-a', title: 'Slice 2 Task A', machine: 'feature' }]
+    }])
+    expect(fx.plans.tickLine(fx.dir)).toBe('Plan p 2/3')
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    expect(fx.orchestratorPrompts).toHaveLength(3)
+    expect(fx.orchestratorPrompts[2].resumeSessionId).toBeUndefined()
+    const decisions = fx.plans.snapshot(fx.dir).journal.filter((e): e is Extract<JournalEntry, { kind: 'decision' }> => e.kind === 'decision')
+    expect(decisions[2]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'milestone' })
+  })
+
+  it('includes milestone and structural-mismatch tail-regeneration guidance in ORCHESTRATOR_ROLE and PERSISTENT_ORCHESTRATOR_ROLE', () => {
+    for (const role of [ORCHESTRATOR_ROLE, PERSISTENT_ORCHESTRATOR_ROLE]) {
+      expect(role).toContain('[milestone]')
+      expect(role).toMatch(/unexpanded future slices/i)
+      expect(role).toMatch(/structural mismatch/i)
+      expect(role).toMatch(/ground truth/i)
+      expect(role).toMatch(/regenerat/i)
+    }
   })
 })

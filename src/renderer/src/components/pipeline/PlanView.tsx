@@ -24,7 +24,8 @@ const ATTENTION_TITLE: Record<AttentionKind, string> = {
   shadow: 'Shadow mode: decision to confirm',
   orchestrator_failed: 'The Orchestrator failed',
   paused: 'Paused',
-  outside_run: 'Held for a run outside the plan'
+  outside_run: 'Held for a run outside the plan',
+  milestone: 'Milestone ready to expand'
 }
 const QUIET: ReadonlySet<AttentionKind> = new Set(['paused', 'outside_run', 'finished'])
 const AUTOPILOT_LABEL: Record<AutopilotState['status'], string> = { idle: 'Autopilot off', deciding: 'Orchestrator deciding', running: 'Running', held: 'Held', finished: 'Finished' }

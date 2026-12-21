@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PlanFile } from '../../../shared/plan'
-import { applyOps, markDone, newPlan, nextTask, planProblems, serializePlan, type PlanOp } from './planFile'
+import { applyOps, markDone, newPlan, nextTask, planDetail, planOutline, planProblems, serializePlan, type PlanOp } from './planFile'
 
 function plan(): PlanFile {
   return newPlan({
@@ -106,6 +106,38 @@ describe('plan validation', () => {
       orchestrator: { cli: 'claude-code', prompt: 'Check.', maxTurns: 0 }
     }])).toThrow('"maxTurns" must be a positive integer')
   })
+
+  it('validates milestone tasks and serializes milestone after checkpoint when present', () => {
+    const valid = newPlan({
+      id: 'p',
+      title: 'P',
+      tasks: [
+        { id: 'a', title: 'A', machine: 'feature', milestone: false },
+        { id: 'm1', title: 'Slice 2', phase: 'p2', after: ['a'], checkpoint: false, milestone: true },
+        { id: 'm2', title: 'Blocked slice', status: 'blocked', reason: 'waiting', milestone: true },
+        { id: 'm3', title: 'Dropped slice', status: 'dropped', reason: 'cut', milestone: true }
+      ]
+    })
+    expect(valid.tasks[1].milestone).toBe(true)
+
+    // Key order: milestone comes right after checkpoint; absent on legacy tasks.
+    const serialized = serializePlan(valid)
+    const keys = Object.keys(JSON.parse(serialized).tasks[1])
+    expect(keys.indexOf('milestone')).toBe(keys.indexOf('checkpoint') + 1)
+    expect(serializePlan(plan())).not.toContain('"milestone"')
+
+    // Non-boolean milestone is rejected.
+    for (const bad of ['true', 1, null]) {
+      expect(() => newPlan({ id: 'p', title: 'P', tasks: [{ id: 'm', title: 'M', milestone: bad }] })).toThrow('"milestone" must be a boolean')
+    }
+    // machine, params, and status === 'done' are rejected when milestone === true.
+    expect(() => newPlan({ id: 'p', title: 'P', tasks: [{ id: 'm', title: 'M', milestone: true, machine: 'feature' }] }))
+      .toThrow('milestone task cannot set "machine" or "params"')
+    expect(() => newPlan({ id: 'p', title: 'P', tasks: [{ id: 'm', title: 'M', milestone: true, params: { a: 1 } }] }))
+      .toThrow('milestone task cannot set "machine" or "params"')
+    expect(() => newPlan({ id: 'p', title: 'P', tasks: [{ id: 'm', title: 'M', milestone: true, status: 'done' }] }))
+      .toThrow('milestone task cannot have status "done"')
+  })
 })
 
 describe('plan edits', () => {
@@ -149,6 +181,44 @@ describe('plan edits', () => {
     }
     expect(applyOps(plan(), [{ op: 'update', id: 'b', fields: { title: 'X' } }], 'a').plan.tasks[1].title).toBe('X')
   })
+
+  it('splits a milestone without copying milestone: true to children unless explicitly set, and rewires downstream after', () => {
+    const base = newPlan({
+      id: 'p',
+      title: 'P',
+      tasks: [
+        { id: 'a', title: 'A', machine: 'feature' },
+        { id: 'm2', title: 'Slice 2', phase: 'slice-2', after: ['a'], milestone: true },
+        { id: 'm3', title: 'Slice 3', after: ['m2'], milestone: true }
+      ]
+    })
+
+    const { plan: split } = applyOps(base, [{
+      op: 'split',
+      id: 'm2',
+      into: [
+        { id: 's2-1', title: 'Implement API', machine: 'feature' },
+        { id: 's2-2', title: 'Implement UI', machine: 'feature', after: ['s2-1'] },
+        { id: 's2-rest', title: 'Remaining slice 2', after: ['s2-2'], milestone: true }
+      ]
+    }])
+    expect(split.tasks.map((t) => t.id)).toEqual(['a', 's2-1', 's2-2', 's2-rest', 'm3'])
+    expect(split.tasks[1]).toMatchObject({ id: 's2-1', phase: 'slice-2', after: ['a'], machine: 'feature' })
+    expect(split.tasks[1].milestone).toBeUndefined()
+    expect(split.tasks[2]).toMatchObject({ id: 's2-2', phase: 'slice-2', after: ['a', 's2-1'], machine: 'feature' })
+    expect(split.tasks[2].milestone).toBeUndefined()
+    expect(split.tasks[3]).toMatchObject({ id: 's2-rest', phase: 'slice-2', after: ['a', 's2-2'], milestone: true })
+    expect(split.tasks[4].after).toEqual(['s2-rest'])
+
+    // Clearing milestone via update (null) converts a milestone into a concrete task cleanly.
+    const { plan: converted } = applyOps(base, [{
+      op: 'update',
+      id: 'm2',
+      fields: { milestone: null, machine: 'feature' } as never
+    }])
+    expect(converted.tasks[1].milestone).toBeUndefined()
+    expect(converted.tasks[1].machine).toBe('feature')
+  })
 })
 
 describe('what comes next', () => {
@@ -177,5 +247,28 @@ describe('markDone', () => {
     expect(done.followups.map((f) => [f.id, f.text, f.from])).toEqual([['f1', 'nit', 'a'], ['f2', 'other', 'a']])
     expect(done.revision).toBe(blocked.revision)
     expect(markDone(done, 'b', ['nit', 'third']).followups.map((f) => f.text)).toEqual(['nit', 'other', 'third'])
+  })
+})
+
+describe('planOutline and planDetail for milestones', () => {
+  it('renders [◇] for pending milestones, keeps [!] and [-] for blocked/dropped, and appends [milestone]', () => {
+    const p = newPlan({
+      id: 'p',
+      title: 'P',
+      tasks: [
+        { id: 'a', title: 'Concrete', status: 'done', machine: 'feature' },
+        { id: 'm1', title: 'Slice 2', phase: 'p2', after: ['a'], milestone: true },
+        { id: 'm2', title: 'Blocked slice', status: 'blocked', reason: 'needs API', milestone: true },
+        { id: 'm3', title: 'Dropped slice', status: 'dropped', reason: 'out of scope', milestone: true }
+      ]
+    })
+    const outline = planOutline(p, 'm1').split('\n')
+    expect(outline[0]).toBe('[x] a: Concrete')
+    expect(outline[1]).toBe('[◇] m1: Slice 2 [milestone] (p2) after a ← next')
+    expect(outline[2]).toBe('[!] m2: Blocked slice [milestone] — needs API')
+    expect(outline[3]).toBe('[-] m3: Dropped slice [milestone] — out of scope')
+
+    const detail = planDetail(p, 'm1')
+    expect(detail).toContain('[◇] m1: Slice 2 [milestone] (p2) after a ← next')
   })
 })

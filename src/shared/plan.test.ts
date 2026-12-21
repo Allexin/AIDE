@@ -4,7 +4,11 @@ import {
   DEFAULT_PERSISTENT_MAX_TURNS,
   formatDecisionShiftMeta,
   formatPlanPersistentStatus,
+  formatPlanProgress,
   formatShiftResetReason,
+  planProgress,
+  planProgressPercent,
+  SHIFT_RESET_LABELS,
   type OrchestratorShiftState
 } from './plan'
 
@@ -38,6 +42,8 @@ describe('formatShiftResetReason', () => {
     expect(formatShiftResetReason('max_turns')).toBe('max turns reached')
     expect(formatShiftResetReason('account_unreliable')).toBe('account check unreliable')
     expect(formatShiftResetReason('prompt_too_large')).toBe('prompt too large')
+    expect(SHIFT_RESET_LABELS.milestone).toBe('milestone reached')
+    expect(formatShiftResetReason('milestone')).toBe('milestone reached')
   })
 
   it('falls back to replacing underscores with spaces for unknown codes', () => {
@@ -101,5 +107,50 @@ describe('activePersistentShift and formatPlanPersistentStatus', () => {
 
     const resumedInFlight = shift({ shiftId: 2, sessionId: 'sess-2', turns: 4, inFlight: { decision: 5, startedAt: '2026-12-21T10:10:00.000Z' } })
     expect(activePersistentShift(plan, { shift: resumedInFlight })).toEqual({ shiftId: 2, turns: 4, maxTurns: 8, resumed: true })
+  })
+})
+
+describe('planProgress, formatPlanProgress, and planProgressPercent', () => {
+  it('behaves identically to legacy progress when there are no milestones', () => {
+    const progress = planProgress({
+      tasks: [
+        { id: 'a', title: 'A', status: 'done' },
+        { id: 'b', title: 'B', status: 'pending' },
+        { id: 'c', title: 'C', status: 'dropped' },
+        { id: 'd', title: 'D', status: 'blocked', milestone: false }
+      ]
+    })
+    expect(progress).toEqual({ done: 1, total: 3, milestones: 0 })
+    expect(formatPlanProgress(progress)).toBe('1/3')
+    expect(formatPlanProgress(progress, { compact: true })).toBe('1/3')
+    expect(planProgressPercent(progress)).toBe(33)
+  })
+
+  it('excludes milestones from done/total and counts only open non-dropped non-done milestones', () => {
+    const progress = planProgress({
+      tasks: [
+        { id: 'a', title: 'A', status: 'done' },
+        { id: 'b', title: 'B', status: 'done' },
+        { id: 'm1', title: 'Slice 2', status: 'pending', milestone: true },
+        { id: 'm2', title: 'Slice 3', status: 'blocked', milestone: true },
+        { id: 'm3', title: 'Dropped slice', status: 'dropped', milestone: true }
+      ]
+    })
+    expect(progress).toEqual({ done: 2, total: 2, milestones: 2 })
+    expect(formatPlanProgress(progress)).toBe('2/2 (+2 slices)')
+    expect(formatPlanProgress(progress, { compact: true })).toBe('2/2 (+2)')
+    expect(planProgressPercent(progress)).toBe(50)
+  })
+
+  it('uses singular slice label for 1 open milestone and handles empty plans safely', () => {
+    const oneMilestone = { done: 1, total: 2, milestones: 1 }
+    expect(formatPlanProgress(oneMilestone)).toBe('1/2 (+1 slice)')
+    expect(formatPlanProgress(oneMilestone, { compact: true })).toBe('1/2 (+1)')
+    expect(planProgressPercent(oneMilestone)).toBe(33)
+
+    const empty = planProgress({ tasks: [] })
+    expect(empty).toEqual({ done: 0, total: 0, milestones: 0 })
+    expect(formatPlanProgress(empty)).toBe('0/0')
+    expect(planProgressPercent(empty)).toBe(0)
   })
 })
