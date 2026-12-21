@@ -244,6 +244,17 @@ export const antigravityHeadless: HeadlessCapability = {
         }
       }
 
+      if (!options.outputSchema && !base.finalText?.trim()) {
+        return {
+          ...base,
+          ok: false,
+          error: {
+            code: 'no_output',
+            message: 'Google Antigravity finished without producing a response (it may have hit a read-only tool permission restriction).'
+          }
+        }
+      }
+
       return { ...base, ok: true }
     })
 

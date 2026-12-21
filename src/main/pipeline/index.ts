@@ -244,7 +244,8 @@ export async function startPipelineServer(): Promise<void> {
           manager: pipelineManager,
           enabledClis: () => activeHeadlessTools().map((tool) => ({ id: tool.id, name: tool.name })),
           authoringGuide,
-          smoke: (projectPath, machineId, pingAgents) => smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents, isCliEnabled),
+          smoke: (projectPath, machineId, pingAgents, options) =>
+            smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents, { isEnabled: isCliEnabled, signal: options?.signal }),
           plans: planService,
           memory: memoryService,
           planGuide,

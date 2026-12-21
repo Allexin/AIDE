@@ -109,4 +109,22 @@ describe('antigravity headless adapter', () => {
     const missingRes = await antigravityHeadless.run(makeOptions([{ out: 'not json' }])).result
     expect(missingRes.error?.code).toBe('no_output')
   })
+
+  it('returns ok: false with code no_output when SUCCESS has empty or whitespace-only finalText and no outputSchema', async () => {
+    for (const response of ['', '   \n\t  ', undefined]) {
+      const res = await antigravityHeadless.run(makeOptions([
+        line({ event: 'result', result: { conversation_id: 'conv-empty', status: 'SUCCESS', ...(response !== undefined ? { response } : {}) } })
+      ])).result
+      expect(res.ok).toBe(false)
+      expect(res.error?.code).toBe('no_output')
+      expect(res.error?.message).toContain('without producing a response')
+    }
+
+    // When outputSchema is supplied and structured_output is present, empty response text is still valid.
+    const structuredRes = await antigravityHeadless.run(makeOptions([
+      line({ event: 'result', result: { conversation_id: 'conv-ok', status: 'SUCCESS', response: '', structured_output: { status: 'done' } } })
+    ], { outputSchema: schema })).result
+    expect(structuredRes.ok).toBe(true)
+    expect(structuredRes.structured).toEqual({ status: 'done' })
+  })
 })

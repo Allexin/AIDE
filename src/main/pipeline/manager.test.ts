@@ -159,9 +159,108 @@ describe('PipelineManager through the MCP tools', () => {
     expect(detailed.data).not.toHaveProperty('params')
 
     const output = await call(server, dir, 'pipeline_output', { step: 'checks', runId })
-    expect(output.text).toBe('checks visit 1 exit code 0:\nok\n')
-    expect((await call(server, dir, 'pipeline_output', { step: 'review', runId })).text).toContain('"verdict":"accept"')
+    expect(output.isError).toBeUndefined()
+    expect(output.data).toEqual({
+      runId,
+      step: 'checks',
+      visit: 1,
+      stepType: 'check',
+      exitCode: 0,
+      output: 'ok\n',
+      truncated: false,
+      totalChars: 3,
+      offset: 0,
+      nextOffset: null
+    })
+    const reviewOutput = await call(server, dir, 'pipeline_output', { step: 'review', runId })
+    expect(reviewOutput.isError).toBeUndefined()
+    expect(reviewOutput.data).toMatchObject({
+      runId,
+      step: 'review',
+      visit: 1,
+      stepType: 'agent',
+      output: expect.objectContaining({ verdict: 'accept' }),
+      truncated: false
+    })
+    // PipelineManager.output() validates visit membership in state.history and resolves stepType + artifactPath.
+    expect(manager.output(dir, 'checks', 2, runId)).toBeNull()
+    expect(manager.output(dir, 'checks', 0, runId)).toBeNull()
+    expect(manager.output(dir, 'checks', 1.5, runId)).toBeNull()
+    expect(manager.output(dir, 'checks', 1, runId)).toMatchObject({
+      runId,
+      step: 'checks',
+      visit: 1,
+      stepType: 'check',
+      artifactPath: expect.stringMatching(/checks[/\\]checks-1\.log$/)
+    })
+    expect(manager.output(dir, 'commitPrep', 1, runId)).toMatchObject({
+      stepType: 'agent',
+      artifactPath: expect.stringMatching(/outputs[/\\]commitPrep-1\.json$/)
+    })
+    expect(manager.output(dir, 'commit', 1, runId)).toMatchObject({
+      stepType: 'commit',
+      artifactPath: expect.stringMatching(/outputs[/\\]commit-1\.json$/)
+    })
     expect((await call(server, dir, 'pipeline_runs')).data).toEqual([expect.objectContaining({ runId, status: 'finished' })])
+  })
+
+  it('does not mix a previous visit output into an in-progress repeated check visit', async () => {
+    const dir = project('p1-repeat-check', guideExample())
+    const env = environment(happy)
+    const manager = new PipelineManager(env)
+    const server = new McpServer({ name: 'aide', version: 't', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager })))
+
+    const { runId } = await manager.start(dir, 'code-feature', { taskSpec: 'Add X', acceptance: [] })
+    await until(() => manager.activeRun(dir)?.isFinal() === true)
+
+    // Simulate visit 1 having timed out with exitCode 1 and visit 2 currently in progress with fresh check log.
+    const run = manager.activeRun(dir)!
+    const store = new RunStore(env.runsRoot(dir))
+    const prevCheckOutput = { exitCode: 1, output: 'old failure\n(timed out after 2 min)', log: store.checkLogPath(runId, 'checks', 1) }
+    run.state.outputs.checks = prevCheckOutput
+    store.writeOutput(runId, 'checks', 1, prevCheckOutput)
+    run.state.history.push({
+      node: 'checks',
+      visit: 2,
+      outcome: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      sessionId: null,
+      costUsd: null,
+      error: null
+    })
+    store.appendCheckLog(runId, 'checks', 2, 'visit 2 live log\n')
+
+    const latest = await call(server, dir, 'pipeline_output', { step: 'checks', runId })
+    expect(latest.isError).toBeUndefined()
+    expect(latest.data).toEqual({
+      runId,
+      step: 'checks',
+      visit: 2,
+      stepType: 'check',
+      output: 'visit 2 live log\n',
+      truncated: false,
+      totalChars: 'visit 2 live log\n'.length,
+      offset: 0,
+      nextOffset: null
+    })
+    expect(latest.data).not.toHaveProperty('exitCode')
+    expect(String(latest.data?.output)).not.toContain('timed out')
+
+    const explicitV2 = await call(server, dir, 'pipeline_output', { step: 'checks', visit: 2, runId })
+    expect(explicitV2.data).toEqual(latest.data)
+
+    // Explicit visit 1 still returns visit 1's stored exitCode and output.
+    const explicitV1 = await call(server, dir, 'pipeline_output', { step: 'checks', visit: 1, runId })
+    expect(explicitV1.isError).toBeUndefined()
+    expect(explicitV1.data).toMatchObject({
+      runId,
+      step: 'checks',
+      visit: 1,
+      stepType: 'check',
+      exitCode: 1
+    })
+    expect(String(explicitV1.data?.output)).toContain('timed out after 2 min')
   })
 
   it('refuses a second active run and answers escalations', async () => {

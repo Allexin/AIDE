@@ -3,6 +3,8 @@ import { logEvent } from '../../diagnostics'
 import { orchestrators } from '../orchestrators'
 import { clip, inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
 import type { PipelineManager } from '../manager'
+import type { SmokeResult } from '../smoke'
+import { pageText, validatePagination } from './spill'
 import { machineFileSchema } from '../engine/machineSchema'
 import { compactReport } from '../engine/reportView'
 import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compat'
@@ -43,7 +45,7 @@ export interface ToolEnvironment {
   /** Authoring guide text (`pipeline_guide`). */
   authoringGuide?: () => string
   /** Smoke test of a machine (`pipeline_smoke`). */
-  smoke?: (projectPath: string, machineId: string, pingAgents: boolean) => Promise<string>
+  smoke?: (projectPath: string, machineId: string, pingAgents: boolean, options?: { signal?: AbortSignal }) => Promise<SmokeResult>
   /** Plans (`plan_*` tools). */
   plans?: PlanService
   /** Project lessons and Curator proposals (`memory_*` tools). */
@@ -450,15 +452,22 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       description: 'pause: finish the current step, then hold. stop: interrupt the current step now (resumable; the step continues its session on resume). abandon: end a stopped/paused/waiting run for good; the result lists the uncommitted files left in the working tree.',
       inputSchema: OBJECT({ mode: { type: 'string', enum: ['pause', 'stop', 'abandon'] }, reason: { type: 'string' }, runId: RUN_ID }, ['mode']),
       handler: async (args, { projectPath }) => {
+        const mode = args.mode
+        if (mode !== 'pause' && mode !== 'stop' && mode !== 'abandon') {
+          return fail('"mode" must be one of "pause", "stop", or "abandon".')
+        }
         const runId = typeof args.runId === 'string' ? args.runId : undefined
         try {
-          if (args.mode === 'pause') manager().pause(projectPath, runId)
-          else if (args.mode === 'stop') await manager().stop(projectPath, runId)
-          else {
-            const left = await manager().abandon(projectPath, String(args.reason ?? 'abandoned by the Strategist'), runId)
-            return ok(left.length ? `Done: abandon. Uncommitted changes left in the working tree (${left.length}): ${clip(left.join(', '), 2000)}` : 'Done: abandon. The working tree is clean.')
+          if (mode === 'pause') {
+            manager().pause(projectPath, runId)
+            return ok('Done: pause.')
           }
-          return ok(`Done: ${String(args.mode)}.`)
+          if (mode === 'stop') {
+            await manager().stop(projectPath, runId)
+            return ok('Done: stop.')
+          }
+          const left = await manager().abandon(projectPath, String(args.reason ?? 'abandoned by the Strategist'), runId)
+          return ok(left.length ? `Done: abandon. Uncommitted changes left in the working tree (${left.length}): ${clip(left.join(', '), 2000)}` : 'Done: abandon. The working tree is clean.')
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -523,17 +532,113 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     {
       name: 'pipeline_output',
       description: 'Output of one step visit when you need details for a decision: an agent\'s JSON answer, a check\'s exit code and log tail, a commit result, a gate answer. Defaults to the step\'s last visit of the active run.',
-      inputSchema: OBJECT({ step: { type: 'string' }, visit: { type: 'number' }, runId: RUN_ID, maxChars: { type: 'number', description: 'Default 4000.' } }, ['step']),
+      inputSchema: OBJECT({
+        step: { type: 'string' },
+        visit: { type: 'number' },
+        runId: RUN_ID,
+        offset: { type: 'number', description: 'Character offset to start from (non-negative integer). Omit for check logs to read the tail.' },
+        maxChars: { type: 'number', description: 'Maximum characters to return (integer 200..50000, default 4000).' }
+      }, ['step']),
       handler: (args, { projectPath }) => {
-        const found = manager().output(projectPath, String(args.step), typeof args.visit === 'number' ? args.visit : undefined, typeof args.runId === 'string' ? args.runId : undefined)
-        if (!found) return fail(`No output for step "${String(args.step)}"${typeof args.visit === 'number' ? ` visit ${args.visit}` : ''}.`)
-        const max = Math.min(Math.max(Number(args.maxChars ?? 4000) || 4000, 200), 50_000)
-        const out = found.output as Record<string, unknown> | null
-        // Check logs keep their tail (errors are at the end); JSON keeps its head.
-        const log = out && typeof out === 'object' ? (typeof out.output === 'string' ? out.output : typeof out.log === 'string' ? out.log : null) : null
-        const body = log !== null ? clip(log, max, 'tail') : clip(JSON.stringify(out), max)
-        const exit = out && typeof out === 'object' && 'exitCode' in out ? ` exit code ${String(out.exitCode)}` : ''
-        return ok(`${found.step} visit ${found.visit}${exit}:\n${body}`)
+        if (typeof args.step !== 'string' || !args.step.trim()) {
+          return fail('"step" must be a non-empty string.')
+        }
+        if (args.visit !== undefined && (typeof args.visit !== 'number' || !Number.isInteger(args.visit) || args.visit < 1)) {
+          return fail('"visit" must be a positive integer.')
+        }
+        const paging = validatePagination(
+          { offset: args.offset, maxChars: args.maxChars },
+          { defaultMaxChars: 4000, minMaxChars: 200, maxMaxChars: 50_000 }
+        )
+        if (!paging.ok) return fail(paging.error)
+
+        const m = manager()
+        const found = m.output(
+          projectPath,
+          args.step,
+          args.visit as number | undefined,
+          typeof args.runId === 'string' ? args.runId : undefined
+        )
+        if (!found) {
+          return fail(`No output for step "${args.step}"${args.visit !== undefined ? ` visit ${String(args.visit)}` : ''}.`)
+        }
+
+        if (found.stepType === 'check' || typeof found.output === 'string') {
+          let rawText: string
+          let exitCode: unknown
+          if (typeof found.output === 'string') {
+            rawText = found.output
+          } else {
+            const outObj = found.output && typeof found.output === 'object' ? found.output as Record<string, unknown> : null
+            if (outObj && 'exitCode' in outObj) exitCode = outObj.exitCode
+            const fullLog = typeof m.checkLog === 'function' ? m.checkLog(projectPath, found.runId, found.step, found.visit) : ''
+            const storedOutput = outObj && typeof outObj.output === 'string' ? outObj.output : null
+            const storedLog = outObj && typeof outObj.log === 'string' ? outObj.log : null
+            if (fullLog) {
+              const timeoutMarker = storedOutput?.match(/\n\(timed out after [^)]+\)$/)?.[0]
+              rawText = timeoutMarker && !fullLog.includes(timeoutMarker) ? fullLog + timeoutMarker : fullLog
+            } else if (storedOutput !== null) {
+              rawText = storedOutput
+            } else if (storedLog !== null) {
+              rawText = storedLog
+            } else {
+              rawText = JSON.stringify(found.output ?? null)
+            }
+          }
+          const paged = pageText(rawText, {
+            offset: paging.offset,
+            maxChars: paging.maxChars,
+            keep: found.stepType === 'check' ? 'tail' : 'head',
+            minMaxChars: 200,
+            maxMaxChars: 50_000
+          })
+          return data({
+            runId: found.runId,
+            step: found.step,
+            visit: found.visit,
+            stepType: found.stepType,
+            ...(exitCode !== undefined ? { exitCode } : {}),
+            output: paged.text,
+            truncated: paged.truncated,
+            totalChars: paged.totalChars,
+            offset: paged.offset,
+            nextOffset: paged.nextOffset,
+            ...(paged.truncated && found.artifactPath ? { path: found.artifactPath } : {})
+          })
+        }
+
+        const serialized = JSON.stringify(found.output ?? null)
+        if (serialized.length <= paging.maxChars && (paging.offset === undefined || paging.offset === 0)) {
+          return data({
+            runId: found.runId,
+            step: found.step,
+            visit: found.visit,
+            stepType: found.stepType,
+            output: found.output,
+            truncated: false,
+            totalChars: serialized.length
+          })
+        }
+
+        const paged = pageText(serialized, {
+          offset: paging.offset ?? 0,
+          maxChars: paging.maxChars,
+          keep: 'head',
+          minMaxChars: 200,
+          maxMaxChars: 50_000
+        })
+        return data({
+          runId: found.runId,
+          step: found.step,
+          visit: found.visit,
+          stepType: found.stepType,
+          outputText: paged.text,
+          truncated: paged.truncated,
+          totalChars: paged.totalChars,
+          offset: paged.offset,
+          nextOffset: paged.nextOffset,
+          ...(found.artifactPath ? { path: found.artifactPath } : {})
+        })
       }
     },
     {
@@ -615,10 +720,12 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       name: 'pipeline_smoke',
       description: 'Smoke-test a machine on this computer: every check command runs once, every CLI is found; with pingAgents, every agent CLI answers a trivial headless prompt (costs a little).',
       inputSchema: OBJECT({ machineId: { type: 'string' }, pingAgents: { type: 'boolean' } }, ['machineId']),
-      handler: async (args, { projectPath }) => {
+      handler: async (args, context) => {
         const smoke = env().smoke
         if (!smoke) return fail('Smoke testing is not available.')
-        return ok(await smoke(projectPath, String(args.machineId), args.pingAgents === true))
+        if (typeof args.machineId !== 'string' || !args.machineId.trim()) return fail('"machineId" must be a non-empty string.')
+        const result = await smoke(context.projectPath, args.machineId, args.pingAgents === true, { signal: context.signal })
+        return { text: JSON.stringify(result), ...(result.ok ? {} : { isError: true }) }
       }
     },
     ...buildPlanTools(() => ({

@@ -1,9 +1,38 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'fs'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import type { HistoryEntry } from '../../pty/cliTools/types'
 import type { AgentInputRecord } from '../../../shared/pipelineMachine'
 import { freezeLessonsSnapshot } from '../../../shared/pipelineMemory'
 import type { MachineDefinition, RunState } from './types'
+
+const UNSAFE_SEGMENT_RE = /[<>:"/\\|?*\u0000-\u001f\u007f]/
+
+/**
+ * Validate a single path segment (runId, node id, input file name).
+ * Rejects empty values, `.`, `..`, embedded `..`, path separators, control chars,
+ * Windows-reserved characters, and trailing dots/spaces.
+ */
+export function assertSafeSegment(value: string, label: string): string {
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    value === '.' ||
+    value === '..' ||
+    value.includes('..') ||
+    UNSAFE_SEGMENT_RE.test(value) ||
+    /[. ]$/.test(value)
+  ) {
+    throw new Error(`Invalid ${label}: "${String(value)}"`)
+  }
+  return value
+}
+
+function assertSafeVisit(visit: number): number {
+  if (typeof visit !== 'number' || !Number.isInteger(visit) || visit < 1) {
+    throw new Error(`Invalid visit: "${String(visit)}"`)
+  }
+  return visit
+}
 
 /**
  * On-disk layout of a run (plan §7):
@@ -27,50 +56,117 @@ export interface StoredMachine {
   machineDir: string
 }
 
+function isLexicallyContained(resolvedRoot: string, resolvedTarget: string): boolean {
+  const rel = relative(resolvedRoot, resolvedTarget)
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel)
+}
+
 export class RunStore {
-  constructor(readonly runsRoot: string) {}
+  private readonly resolvedRoot: string
+
+  constructor(readonly runsRoot: string) {
+    this.resolvedRoot = resolve(runsRoot)
+  }
+
+  private resolveInside(...segments: string[]): string {
+    const target = resolve(this.resolvedRoot, ...segments)
+    if (!isLexicallyContained(this.resolvedRoot, target)) {
+      throw new Error(`Path escapes runs root: ${segments.join('/')}`)
+    }
+    let rootExists = false
+    try {
+      const rootStat = lstatSync(this.resolvedRoot)
+      if (rootStat.isSymbolicLink()) {
+        throw new Error(`Runs root must not be a symbolic link or junction: ${this.resolvedRoot}`)
+      }
+      rootExists = true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+    }
+    if (!rootExists) return target
+
+    const realRoot = realpathSync(this.resolvedRoot)
+    const rel = relative(this.resolvedRoot, target)
+    const parts = rel.split(/[\\/]/).filter(Boolean)
+    let current = this.resolvedRoot
+    for (const part of parts) {
+      current = join(current, part)
+      let stat
+      try {
+        stat = lstatSync(current)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') break
+        throw err
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Path traverses a symbolic link or junction: ${current}`)
+      }
+      const realCurrent = realpathSync(current)
+      if (!isLexicallyContained(realRoot, realCurrent)) {
+        throw new Error(`Resolved path escapes runs root: ${current}`)
+      }
+    }
+    return target
+  }
 
   dir(runId: string): string {
-    return join(this.runsRoot, runId)
+    return this.resolveInside(assertSafeSegment(runId, 'runId'))
   }
 
   exists(runId: string): boolean {
-    return existsSync(this.dir(runId))
+    try {
+      return existsSync(this.dir(runId))
+    } catch {
+      return false
+    }
   }
 
   create(state: RunState, stored: StoredMachine, params: Record<string, unknown>): void {
-    const dir = this.dir(state.runId)
-    mkdirSync(join(dir, 'nodes'), { recursive: true })
-    mkdirSync(join(dir, 'checks'), { recursive: true })
-    writeFileSync(join(dir, 'machine.json'), JSON.stringify(stored, null, 2), 'utf8')
-    writeFileSync(join(dir, 'params.json'), JSON.stringify(params, null, 2), 'utf8')
+    const safeRun = assertSafeSegment(state.runId, 'runId')
+    const nodesDir = this.resolveInside(safeRun, 'nodes')
+    const checksDir = this.resolveInside(safeRun, 'checks')
+    const machinePath = this.resolveInside(safeRun, 'machine.json')
+    const paramsPath = this.resolveInside(safeRun, 'params.json')
+    mkdirSync(nodesDir, { recursive: true })
+    mkdirSync(checksDir, { recursive: true })
+    writeFileSync(machinePath, JSON.stringify(stored, null, 2), 'utf8')
+    writeFileSync(paramsPath, JSON.stringify(params, null, 2), 'utf8')
     this.saveState(state)
   }
 
   /** Params changed by an escalation answer. */
   writeParams(runId: string, params: Record<string, unknown>): void {
-    writeFileSync(join(this.dir(runId), 'params.json'), JSON.stringify(params, null, 2), 'utf8')
+    const path = this.resolveInside(assertSafeSegment(runId, 'runId'), 'params.json')
+    writeFileSync(path, JSON.stringify(params, null, 2), 'utf8')
   }
 
   /** Replace the machine snapshot (`pipeline_reload`). */
   writeMachine(runId: string, stored: StoredMachine): void {
-    writeFileSync(join(this.dir(runId), 'machine.json'), JSON.stringify(stored, null, 2), 'utf8')
+    const path = this.resolveInside(assertSafeSegment(runId, 'runId'), 'machine.json')
+    writeFileSync(path, JSON.stringify(stored, null, 2), 'utf8')
   }
 
   saveState(state: RunState): void {
-    const path = join(this.dir(state.runId), 'state.json')
-    const temp = `${path}.tmp`
+    const safeRun = assertSafeSegment(state.runId, 'runId')
+    const path = this.resolveInside(safeRun, 'state.json')
+    const temp = this.resolveInside(safeRun, 'state.json.tmp')
     writeFileSync(temp, JSON.stringify(state, null, 2), 'utf8')
     renameSync(temp, path)
   }
 
   appendEvent(runId: string, event: Record<string, unknown>): void {
-    appendFileSync(join(this.dir(runId), 'events.jsonl'), JSON.stringify(event) + '\n', 'utf8')
+    const path = this.resolveInside(assertSafeSegment(runId, 'runId'), 'events.jsonl')
+    appendFileSync(path, JSON.stringify(event) + '\n', 'utf8')
   }
 
   /** Id of the last event logged for a run (0 when none). */
   lastEventId(runId: string): number {
-    const path = join(this.dir(runId), 'events.jsonl')
+    let path: string
+    try {
+      path = this.resolveInside(assertSafeSegment(runId, 'runId'), 'events.jsonl')
+    } catch {
+      return 0
+    }
     if (!existsSync(path)) return 0
     const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean)
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -79,28 +175,44 @@ export class RunStore {
     return 0
   }
 
+  private nodePath(runId: string, node: string, visit: number, suffix: string = ''): string {
+    const safeRun = assertSafeSegment(runId, 'runId')
+    const safeNode = assertSafeSegment(node, 'node')
+    const safeVisit = assertSafeVisit(visit)
+    return this.resolveInside(safeRun, 'nodes', `${safeNode}-${safeVisit}${suffix}`)
+  }
+
   nodeRunDir(runId: string, node: string, visit: number): string {
-    const dir = join(this.dir(runId), 'nodes', `${node}-${visit}`)
+    const dir = this.nodePath(runId, node, visit)
     mkdirSync(dir, { recursive: true })
     return dir
   }
 
   /** An input too large for the prompt, saved for the agent to read; returns its path. */
   writeInputFile(runId: string, node: string, visit: number, name: string, text: string): string {
-    const dir = join(this.nodeRunDir(runId, node, visit), 'inputs')
+    const safeRun = assertSafeSegment(runId, 'runId')
+    const safeNode = assertSafeSegment(node, 'node')
+    const safeVisit = assertSafeVisit(visit)
+    const safeName = assertSafeSegment(name, 'input name')
+    const dir = this.resolveInside(safeRun, 'nodes', `${safeNode}-${safeVisit}`, 'inputs')
+    const path = this.resolveInside(safeRun, 'nodes', `${safeNode}-${safeVisit}`, 'inputs', `${safeName}.txt`)
     mkdirSync(dir, { recursive: true })
-    const path = join(dir, `${name}.txt`)
     writeFileSync(path, text, 'utf8')
     return path
   }
 
   /** What an agent was sent, one record per CLI invocation of the visit. */
   appendAgentInput(runId: string, node: string, visit: number, input: AgentInputRecord): void {
-    appendFileSync(join(this.dir(runId), 'nodes', `${node}-${visit}.input.jsonl`), JSON.stringify(input) + '\n', 'utf8')
+    appendFileSync(this.nodePath(runId, node, visit, '.input.jsonl'), JSON.stringify(input) + '\n', 'utf8')
   }
 
   readAgentInputs(runId: string, node: string, visit: number): AgentInputRecord[] {
-    const path = join(this.dir(runId), 'nodes', `${node}-${visit}.input.jsonl`)
+    let path: string
+    try {
+      path = this.nodePath(runId, node, visit, '.input.jsonl')
+    } catch {
+      return []
+    }
     if (!existsSync(path)) return []
     return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((line) => {
       try { return [JSON.parse(line) as AgentInputRecord] } catch { return [] }
@@ -108,58 +220,92 @@ export class RunStore {
   }
 
   appendTranscript(runId: string, node: string, visit: number, entry: HistoryEntry): void {
-    appendFileSync(join(this.dir(runId), 'nodes', `${node}-${visit}.jsonl`), JSON.stringify(entry) + '\n', 'utf8')
+    appendFileSync(this.nodePath(runId, node, visit, '.jsonl'), JSON.stringify(entry) + '\n', 'utf8')
   }
 
   readTranscript(runId: string, node: string, visit: number): HistoryEntry[] {
-    const path = join(this.dir(runId), 'nodes', `${node}-${visit}.jsonl`)
+    let path: string
+    try {
+      path = this.nodePath(runId, node, visit, '.jsonl')
+    } catch {
+      return []
+    }
     if (!existsSync(path)) return []
     return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((line) => {
       try { return [JSON.parse(line) as HistoryEntry] } catch { return [] }
     })
   }
 
+  outputPath(runId: string, node: string, visit: number): string {
+    const safeRun = assertSafeSegment(runId, 'runId')
+    const safeNode = assertSafeSegment(node, 'node')
+    const safeVisit = assertSafeVisit(visit)
+    return this.resolveInside(safeRun, 'outputs', `${safeNode}-${safeVisit}.json`)
+  }
+
   writeOutput(runId: string, node: string, visit: number, output: unknown): void {
-    const dir = join(this.dir(runId), 'outputs')
+    const path = this.outputPath(runId, node, visit)
+    const dir = this.resolveInside(assertSafeSegment(runId, 'runId'), 'outputs')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, `${node}-${visit}.json`), JSON.stringify(output ?? null, null, 2), 'utf8')
+    writeFileSync(path, JSON.stringify(output ?? null, null, 2), 'utf8')
   }
 
   readOutput(runId: string, node: string, visit: number): unknown {
-    const path = join(this.dir(runId), 'outputs', `${node}-${visit}.json`)
+    let path: string
+    try {
+      path = this.outputPath(runId, node, visit)
+    } catch {
+      return undefined
+    }
     if (!existsSync(path)) return undefined
     try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return undefined }
   }
 
   appendCheckLog(runId: string, node: string, visit: number, text: string): void {
-    appendFileSync(join(this.dir(runId), 'checks', `${node}-${visit}.log`), text, 'utf8')
+    appendFileSync(this.checkLogPath(runId, node, visit), text, 'utf8')
   }
 
   checkLogPath(runId: string, node: string, visit: number): string {
-    return join(this.dir(runId), 'checks', `${node}-${visit}.log`)
+    const safeRun = assertSafeSegment(runId, 'runId')
+    const safeNode = assertSafeSegment(node, 'node')
+    const safeVisit = assertSafeVisit(visit)
+    return this.resolveInside(safeRun, 'checks', `${safeNode}-${safeVisit}.log`)
   }
 
   readCheckLog(runId: string, node: string, visit: number): string {
-    const path = this.checkLogPath(runId, node, visit)
+    let path: string
+    try {
+      path = this.checkLogPath(runId, node, visit)
+    } catch {
+      return ''
+    }
     return existsSync(path) ? readFileSync(path, 'utf8') : ''
   }
 
   writeReport(runId: string, report: unknown): void {
-    writeFileSync(join(this.dir(runId), 'report.json'), JSON.stringify(report, null, 2), 'utf8')
+    writeFileSync(this.resolveInside(assertSafeSegment(runId, 'runId'), 'report.json'), JSON.stringify(report, null, 2), 'utf8')
   }
 
   readReport(runId: string): unknown {
-    const path = join(this.dir(runId), 'report.json')
+    let path: string
+    try {
+      path = this.resolveInside(assertSafeSegment(runId, 'runId'), 'report.json')
+    } catch {
+      return null
+    }
     return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null
   }
 
   load(runId: string): { state: RunState; stored: StoredMachine; params: Record<string, unknown> } | null {
-    const dir = this.dir(runId)
     try {
+      const safeRun = assertSafeSegment(runId, 'runId')
+      const statePath = this.resolveInside(safeRun, 'state.json')
+      const machinePath = this.resolveInside(safeRun, 'machine.json')
+      const paramsPath = this.resolveInside(safeRun, 'params.json')
       return {
-        state: lockLessonsSnapshot(currentStartCommits(currentActors(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')) as RunState))),
-        stored: JSON.parse(readFileSync(join(dir, 'machine.json'), 'utf8')) as StoredMachine,
-        params: JSON.parse(readFileSync(join(dir, 'params.json'), 'utf8')) as Record<string, unknown>
+        state: lockLessonsSnapshot(currentStartCommits(currentActors(JSON.parse(readFileSync(statePath, 'utf8')) as RunState))),
+        stored: JSON.parse(readFileSync(machinePath, 'utf8')) as StoredMachine,
+        params: JSON.parse(readFileSync(paramsPath, 'utf8')) as Record<string, unknown>
       }
     } catch {
       return null
@@ -168,8 +314,19 @@ export class RunStore {
 
   /** Run ids, newest first. */
   list(): string[] {
-    if (!existsSync(this.runsRoot)) return []
-    return readdirSync(this.runsRoot).filter((name) => existsSync(join(this.runsRoot, name, 'state.json'))).sort().reverse()
+    try {
+      const rootStat = lstatSync(this.resolvedRoot)
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return []
+    } catch {
+      return []
+    }
+    return readdirSync(this.resolvedRoot).filter((name) => {
+      try {
+        return existsSync(this.resolveInside(assertSafeSegment(name, 'runId'), 'state.json'))
+      } catch {
+        return false
+      }
+    }).sort().reverse()
   }
 }
 

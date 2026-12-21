@@ -1,0 +1,103 @@
+# AIDE MCP Tools Redesign Specification
+
+Status: in-progress (Slice 1 expanded; Slices 2–4 planned as rolling-horizon milestones).
+Companion docs: `docs/plan-mode-spec.md`, `docs/pipeline-orchestration-plan.md`, `docs/aide-mcp-launch.md`.
+
+## 1. Goals
+
+Redesign AIDE's MCP tool surface for **LLM agents** as the primary consumer:
+1. **Eliminate silent data loss and context blowups:** persist full oversized outputs safely under `.aide/users/<user>/mcp-spill/` (or subagent `runDir`) with bounded inline previews, pagination, global response budgets, and deterministic cleanup.
+2. **Fix concrete safety, validation, and adapter bugs:** enforce strict argument validation on destructive tools (`pipeline_stop`), enforce path containment in `RunStore`, select `pipeline_output` log-tail mode by step type rather than JSON key sniffing, make `pipeline_smoke` fail-closed/abortable/bounded, and fix headless Antigravity empty-response handling.
+3. **Agent-first JSON contracts & observability:** pure single-object JSON outputs (no `"Prose\n{JSON}"` hybrids), consistent `isError` semantics, flat JSON `pipeline_wait` responses, `since` cursors on every action, live subagent pulse (`elapsedSec`, redacted `latestActivity`, `stillRunning`), and lightweight cached memory counters.
+4. **Leaner, clearer tool surface (no legacy aliases):**
+   - Remove `plan_approve`; `plan_create` creates plans directly in `approved` state with optional `activate?: boolean`.
+   - Merge prose guides (`aide`, `pipeline`, `plan`, `toolbar`, `viewer`) into `aide_guide(topic)` while keeping `pipeline_schema` and `pipeline_validate` separate; trim bloated `view_show` and `pipeline_hello` descriptions.
+   - Merge `pipeline_runs` into `pipeline_status`.
+   - Rename headless subagent tools `agent_spawn`/`agent_status`/`agent_wait`/`agent_message`/`agent_resume`/`agent_stop` → `subagent_*` (keeping `agent_list`/`agent_send` for interactive tabs), updating `toolFeature()`, discovery cues, UI strings, docs, and tests directly without legacy aliases.
+
+## 2. Non-Goals
+
+- Do **not** change pipeline machine JSON format or bump `ENGINE_VERSION`.
+- Do **not** alter `compactReport` in ways that degrade or break Orchestrator prompt budgets/behavior (any MCP-only projection stays separate from the Orchestrator's `compactReport`, or uses explicit stored provenance).
+- Do **not** break on-disk backwards compatibility for existing `aide/plans/*.json` (including legacy `state: "draft"` files), `aide/memory/lessons.json`, or historical run directories.
+- Do **not** add hidden legacy MCP tool aliases for removed or renamed tools (clean break per user decision).
+- Do **not** duplicate JSON into MCP `structuredContent` (keep text-only MCP results in `protocol.ts`).
+
+---
+
+## 3. Slice 1 — Safety Fixes, Shared Paging/Spill Helpers & Subagent Overhaul (Active)
+
+### 3.1 Task 1 (`mcp-safety-and-helpers`): Safety Fixes, Spill/Paging Helpers & Adapter Bug Fix
+
+1. **Shared paging & spill helper (`src/main/pipeline/mcp/spill.ts`):**
+   - Provide reusable pure/IO helpers for MCP tools:
+     - `pageText(text: string, options?: { offset?: number; maxChars?: number; keep?: 'head' | 'tail' })`:
+       - Validates `offset` (non-negative integer, default `0`) and `maxChars` (positive integer within caller bounds).
+       - Slices cleanly using JS UTF-16 code units with explicit `{ text, truncated, totalChars, offset, nextOffset: number | null }` (no invalid-JSON mid-string surprises; callers decide whether to return `text` or parsed object when `!truncated`).
+       - When `keep === 'tail'` and `offset === undefined`, returns the last `maxChars` chars with exact `offset` = `Math.max(0, totalChars - maxChars)` and `nextOffset: null` so callers know where the tail starts.
+     - `SpillStore` rooted at per-user `.aide/users/<user>/mcp-spill/` (via `getProjectUserPath(projectPath, 'mcp-spill')` — inside the project's dot-folder so sandboxed CLIs can read it, FS watcher ignores it, and pipeline commit steps never stage/commit it):
+       - Writes immutable spill files (`<prefix>-<timestamp>-<uuid>.txt` / `.json`) with strict filename sanitization and path containment checks.
+       - Automatic cleanup on write: prunes files older than TTL (default 24h) and enforces a total directory byte cap (default 20 MB, deleting oldest files first).
+       - Never throws fatal errors if spill persistence fails when a caller supplies a fallback path: return `{ path: null, persistError: string }` so callers can still deliver inline previews plus an explicit `persistError`.
+2. **Strict validation on `pipeline_stop` (`src/main/pipeline/mcp/tools.ts`):**
+   - Explicitly check `args.mode === 'pause' || args.mode === 'stop' || args.mode === 'abandon'` before acting; return `fail('"mode" must be one of "pause", "stop", or "abandon".')` on missing or invalid `mode` (never fall through to `abandon`).
+3. **Path containment in `RunStore` & visit validation in `PipelineManager.output()` (`src/main/pipeline/engine/runStore.ts`, `src/main/pipeline/manager.ts`):**
+   - Add safe single-segment identifier validation (`assertSafeSegment` / resolved containment check under `this.runsRoot`) in `RunStore.dir(runId)` and all node/check/output/transcript path builders (`nodeRunDir`, `writeOutput`, `readOutput`, `appendCheckLog`, `checkLogPath`, `readCheckLog`, `readTranscript`, `readAgentInputs`, `readReport`, `load`). Invalid IDs (containing `/`, `\`, `..`, control chars, or escaping `runsRoot`) must throw or return `null`/`undefined` safely without touching external paths.
+   - In `PipelineManager.output(projectPath, step, visit?, runId?)`:
+     - Validate that `visit`, when provided, is a positive integer that actually exists in `state.history` for `step` (otherwise return `null`).
+     - Resolve the step's actual `stepType` (`'check' | 'agent' | 'commit' | 'gate' | null`) from the active or stored machine definition (`walkSteps`) and return `{ runId: state.runId, step, visit: chosen, stepType, output, artifactPath }` (where `artifactPath` is the on-disk check log path or output JSON path if present on disk).
+4. **Fix `pipeline_output` (`src/main/pipeline/mcp/tools.ts`):**
+   - Add optional `offset?: number` (non-negative integer) alongside `maxChars?: number` (integer, default `4000`, min `200`, max `50_000`; reject non-integer or out-of-range pagination values with `fail(...)` instead of silently coercing garbage).
+   - Select check-log tail mode strictly when `found.stepType === 'check'` (not by sniffing `.output` or `.log` properties on agent JSON objects!).
+   - Return pure structured JSON:
+     - When `found.stepType === 'check'` (or `output` is a string): `{ runId, step, visit, stepType, exitCode?, output: paged.text, truncated, totalChars, offset, nextOffset, ...(truncated && found.artifactPath ? { path: found.artifactPath } : {}) }` (defaulting to tail when `offset` is omitted for check logs).
+     - When structured non-check output fits within `maxChars` and `offset === 0`: `{ runId, step, visit, stepType, output: found.output, truncated: false, totalChars }`.
+     - When structured output exceeds `maxChars` (or `offset > 0`): page the serialized JSON string and return `{ runId, step, visit, stepType, outputText: paged.text, truncated: paged.truncated, totalChars: paged.totalChars, offset: paged.offset, nextOffset: paged.nextOffset, ...(found.artifactPath ? { path: found.artifactPath } : {}) }`.
+5. **Fix `pipeline_smoke` (`src/main/pipeline/smoke.ts`, `src/main/pipeline/mcp/tools.ts`, `src/main/pipeline/index.ts`):**
+   - Accept optional `signal?: AbortSignal` and `checkTimeoutMs?: number` (default 120,000 ms per check instead of 10 minutes; bounded stdout/stderr rolling tail buffer of at most 32 KB per check rather than unbounded concatenation).
+   - Return structured result `{ machineId, ok: boolean, validation: { ok, errors }, clis: [...], checks: [{ id, command, status: 'passed' | 'failed' | 'skipped' | 'aborted', exitCode?, tail?, reason? }] }` (do NOT run shell checks or agent pings when machine validation failed — fail closed!).
+   - Respect `signal`: abort/kill running check processes cleanly when cancelled.
+   - In `pipeline_smoke` MCP handler (`tools.ts`): pass `context.signal`, return pure JSON, and set `isError: true` when `Unknown machine` or `ok === false`.
+6. **Fix Antigravity headless empty-response bug (`src/main/pipeline/headless/antigravityHeadless.ts`):**
+   - When `status === 'SUCCESS'` and `!options.outputSchema`, if `base.finalText` is null or empty/whitespace-only (`!base.finalText?.trim()`), do **not** report `ok: true` with empty output — return `{ ...base, ok: false, error: { code: 'no_output', message: 'Google Antigravity finished without producing a response (it may have hit a read-only tool permission restriction).' } }`.
+
+### 3.2 Task 2 (`mcp-subagents-bounded-and-liveness`): Subagent Persistence, Paging, Global Budgets & Liveness
+
+*(Note: tool names remain `agent_*` in Slice 1 and are renamed cleanly to `subagent_*` in Slice 4 so Slice 1 is strictly additive/safe before the surface migration.)*
+
+1. **Per-attempt persistence & cleanup (`src/main/agents/subagents.ts`):**
+   - Store `runDir?: string`, `attemptId?: string`, `resultPath?: string`, `resultPersistError?: string`, `fullResult?: string` (the untruncated text for the latest finished attempt, cleared on new turn) on `Subagent`.
+   - When an attempt finishes (including when **stopped** — preserve partial `outcome.finalText` instead of discarding it!):
+     - Persist full `outcome.finalText` to `join(agent.runDir, 'result.txt')` **before** notifying waiters / publishing completion.
+     - If disk write fails, catch safely, set `agent.resultPersistError`, and still wake waiters with the inline preview.
+   - Clean up per-agent run directories (`rmSync(agentRoot, { recursive: true, force: true })` best-effort) when an agent is evicted past `MAX_RETAINED_PER_TAB` and in `forgetTab(tabId)` (after stopping active runs).
+2. **Bounded inline previews & pagination (`src/main/agents/subagents.ts`, `src/main/pipeline/mcp/subagentTools.ts`):**
+   - In `agent_status(id, offset?, maxChars?)`:
+     - Validate `offset` (integer >= 0, default `0`) and `maxChars` (integer 1..50,000, default `8000`). Reject invalid values with error.
+     - Return paged result using `pageText`: `result`, plus when truncated (or paged with `offset > 0`): `truncated: true`, `totalChars`, `offset`, `nextOffset`, `resultPath` (and `resultPersistError` if disk write failed).
+     - Expose `attemptId`, `elapsedSec` (`Math.max(0, Math.round(((agent.finishedAt ?? Date.now()) - agent.startedAt) / 1000))`), and `latestActivity` (when running).
+   - **Redact shell command arguments** in `describeToolBlock()` (`subagents.ts`): for `view.kind === 'shell'`, expose only the executable/subcommand token(s) (e.g. `Run: npm test` or `Run: git status`, max 40 chars, stripping flags/values that could contain tokens/secrets), rather than raw full command lines.
+3. **Global response budget, `missing`, and `stillRunning` in `agent_wait` (`src/main/agents/subagents.ts`, `src/main/pipeline/mcp/subagentTools.ts`):**
+   - Never throw and abort the entire `agent_wait` if one requested `id` is unknown or evicted — collect unknown IDs into `missing: string[]` (only error if ALL requested IDs are missing and none exist).
+   - Enforce a **global serialized response budget** (e.g. `24,000` chars across all items in `ready`):
+     - Allocate inline result previews within the total budget (e.g. fair share or sequential fill with a minimum preview; if budget is exhausted for remaining ready agents, omit their inline `result` and set `resultOmitted: true` with `totalChars` and `resultPath`, and list their IDs in `omittedResultIds`).
+   - When `ready.length === 0` (timeout or `user_input`), include `stillRunning: [{ id, cli, model?, state, elapsedSec, latestActivity? }]` for all requested IDs still active so the caller doesn't burn an extra turn polling `agent_status`.
+4. **Fix `agent_spawn` discovery & `agent_message` `isError` (`src/main/pipeline/mcp/subagentTools.ts`, `src/main/pipeline/index.ts`):**
+   - Remove `default: 'read-only'` from `permissions` in `agent_spawn`'s `inputSchema` (keep the default behavior in code and description) AND detect discovery when `args.cli === undefined && args.task === undefined` so clients that auto-fill schema defaults still reach discovery cleanly.
+   - Return rich CLI capability objects in discovery: `{ clis: [{ id, name, supportsMessage: boolean, supportsResume: boolean }] }` (distinguishing CLI adapter capability from live-instance `canMessage`/`canResume`), filtered to CLIs that are **both enabled in Settings and installed**.
+   - In `agent_message`: set `isError: true` when `result.status === 'unavailable'` (matching `agent_send` behavior on `rejected`/`failed`).
+
+---
+
+## 4. Future Rolling-Horizon Slices (Milestones — Expanded from Ground Truth)
+
+- **Slice 2 (`slice-2-outputs-json-memory`, milestone):**
+  - Sanitized bounded paging/spill for `pipeline_report(detail: true)` (never exposing raw `report.json` with `params`; default `runId` to active/latest run; `NaN` guard on `durationMin`), `memory_proposals` cursor/limit paging, `app_list`/`app_attach`/`app_call` size caps + spill without re-invoking side-effecting calls.
+  - Pure single-object JSON across `pipeline_start`, `pipeline_answer`, `pipeline_resume`, `pipeline_validate` (with top-level `valid` + targeted validation not poisoned by unrelated unreadable files), `pipeline_status`, `pipeline_stop`, `pipeline_amend`, `pipeline_reload`, `pipeline_list` (`[]` when empty), `plan_list` (`[]` when empty), `plan_run`, `plan_pause`, `plan_activate`; fix `pipeline_answer`/`pipeline_resume` with `wait` when `runId` omitted; flat JSON `pipeline_wait` (`timeout` / `short_cache` / `user_input`); `since` returned on every action; structured `currentRevision` on `plan_edit`/`memory_apply` conflicts.
+  - Strip `sha256`/`checkedAt` noise from `memory_list`; add non-blocking cached memory counters to `pipeline_hello`/`plan_status` (respecting `pipelines: false`); keep `compactReport` safe for Orchestrator prompts (separate MCP projection or stored amendment source tag).
+- **Slice 3 (`slice-3-remove-plan-approve`, milestone):**
+  - Remove `plan_approve` MCP tool; whitelist `newPlan()` fields in `planFile.ts` and default new plans to `state: "approved"`; add optional `activate?: boolean` to `plan_create` with partial-success `{ id, state, revision, tasks, active, activateError? }` (never `isError` after plan is created); auto-promote legacy `draft` files on explicit `activate` after busy check; update Desktop `PlanView.tsx`, Remote `pipelinePage.ts`, `resources/docs/plan-guide.md`, and `docs/plan-mode-spec.md`.
+- **Slice 4 (`slice-4-consolidate-and-rename`, milestone):**
+  - Consolidate prose guides (`aide`, `pipeline`, `plan`, `toolbar`, `viewer`) into `aide_guide(topic)` with feature-filtered topic enum and deferred-discovery keywords (keeping `pipeline_schema` and `pipeline_validate` separate); trim `view_show` and `pipeline_hello` descriptions.
+  - Merge `pipeline_runs` into `pipeline_status(runId?, recentLimit?)` (up to 20, works during active runs).
+  - Rename `agent_spawn`/`agent_status`/`agent_wait`/`agent_message`/`agent_resume`/`agent_stop` → `subagent_*` (no legacy aliases), updating `toolFeature()` in `src/shared/features.ts`, `SettingsApp.tsx`, `serverInstructions()` (keep compact index <= 240 chars), `codexDiscoveryCue()`, completion notifications, docs, and tests; mark this spec `implemented`.

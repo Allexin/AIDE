@@ -16,6 +16,7 @@ export interface RunProcessOptions {
   /** Written to stdin, which is then closed. Stdin is closed immediately when omitted. */
   stdin?: string
   timeoutMs?: number
+  onStdout?: (chunk: string) => void
   onStdoutLine?: (line: string) => void
   onStderr?: (chunk: string) => void
   /** Short label for diagnostics, e.g. `claude-code:implement`. */
@@ -71,7 +72,7 @@ export function killProcessTree(child: ChildProcess): Promise<void> {
 }
 
 export function runProcess(options: RunProcessOptions): ProcessHandle {
-  const { command, args, cwd, env, stdin, timeoutMs, onStdoutLine, onStderr, label, windowsVerbatimArguments } = options
+  const { command, args, cwd, env, stdin, timeoutMs, onStdout, onStdoutLine, onStderr, label, windowsVerbatimArguments } = options
   let stdoutTail = ''
   let stderrTail = ''
   let lineBuffer = ''
@@ -114,12 +115,15 @@ export function runProcess(options: RunProcessOptions): ProcessHandle {
   child.stdout?.setEncoding('utf8')
   child.stdout?.on('data', (chunk: string) => {
     stdoutTail = appendTail(stdoutTail, chunk)
-    lineBuffer += chunk
-    let newline = lineBuffer.indexOf('\n')
-    while (newline >= 0) {
-      emitLine(lineBuffer.slice(0, newline))
-      lineBuffer = lineBuffer.slice(newline + 1)
-      newline = lineBuffer.indexOf('\n')
+    onStdout?.(chunk)
+    if (onStdoutLine) {
+      lineBuffer += chunk
+      let newline = lineBuffer.indexOf('\n')
+      while (newline >= 0) {
+        emitLine(lineBuffer.slice(0, newline))
+        lineBuffer = lineBuffer.slice(newline + 1)
+        newline = lineBuffer.indexOf('\n')
+      }
     }
   })
   child.stderr?.setEncoding('utf8')

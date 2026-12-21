@@ -53,6 +53,17 @@ export interface ManagerEnvironment {
   planOrchestratorCli?(projectPath: string, planId?: string): string | undefined
 }
 
+export type OutputStepType = 'check' | 'agent' | 'commit' | 'gate' | null
+
+export interface StepOutputResult {
+  runId: string
+  step: string
+  visit: number
+  stepType: OutputStepType
+  output: unknown
+  artifactPath: string | null
+}
+
 export interface RunSnapshot {
   runId: string
   projectPath: string
@@ -561,20 +572,72 @@ export class PipelineManager extends EventEmitter {
   }
 
   /** The output of one step visit (default: its last visit) of the active or a stored run. */
-  output(projectPath: string, step: string, visit?: number, runId?: string): { runId: string; step: string; visit: number; output: unknown } | null {
-    const state = this.runState(projectPath, runId)
-    if (!state) return null
-    const visits = state.history.filter((h) => h.node === step)
-    const chosen = visit ?? visits[visits.length - 1]?.visit
-    if (chosen === undefined) return null
+  output(projectPath: string, step: string, visit?: number, runId?: string): StepOutputResult | null {
+    const active = this.active.get(projectPath)
+    let state: RunState | null = null
+    let machine: MachineDefinition | null = null
     const store = this.store(projectPath)
+    if (active && (!runId || active.runId === runId)) {
+      state = active.state
+      machine = active.definition
+    } else if (runId) {
+      const loaded = store.load(runId)
+      if (loaded) {
+        state = loaded.state
+        machine = loaded.stored.machine
+      }
+    }
+    if (!state) return null
+
+    const visits = state.history.filter((h) => h.node === step)
+    let chosen: number | undefined
+    if (visit !== undefined) {
+      if (typeof visit !== 'number' || !Number.isInteger(visit) || visit < 1) return null
+      if (!visits.some((h) => h.visit === visit)) return null
+      chosen = visit
+    } else {
+      chosen = visits[visits.length - 1]?.visit
+    }
+    if (chosen === undefined) return null
+
+    let stepType: OutputStepType = null
+    if (machine) {
+      walkSteps(machine.steps, (s) => {
+        if (s.id === step && (s.type === 'check' || s.type === 'agent' || s.type === 'commit' || s.type === 'gate')) {
+          stepType = s.type
+        }
+      })
+    }
+
+    const chosenEntry = [...visits].reverse().find((h) => h.visit === chosen)
+    const isCompletedVisit = (h: RunState['history'][number]): boolean =>
+      h.finishedAt !== null && h.outcome !== null && h.outcome !== 'interrupted'
+    const lastCompletedVisit = [...visits].reverse().find(isCompletedVisit)?.visit
+
     let output = store.readOutput(state.runId, step, chosen)
-    if (output === undefined && chosen === visits[visits.length - 1]?.visit) output = state.outputs[step]
+    if (output === undefined && chosenEntry && isCompletedVisit(chosenEntry) && chosen === lastCompletedVisit) {
+      output = state.outputs[step]
+    }
     if (output === undefined) {
       const log = store.readCheckLog(state.runId, step, chosen)
       if (log) output = { log }
     }
-    return output === undefined ? null : { runId: state.runId, step, visit: chosen, output }
+    if (output === undefined) return null
+
+    let artifactPath: string | null = null
+    try {
+      const checkPath = store.checkLogPath(state.runId, step, chosen)
+      const outputPath = store.outputPath(state.runId, step, chosen)
+      if (stepType === 'check') {
+        artifactPath = existsSync(checkPath) ? checkPath : (existsSync(outputPath) ? outputPath : null)
+      } else {
+        artifactPath = existsSync(outputPath) ? outputPath : (existsSync(checkPath) ? checkPath : null)
+      }
+    } catch {
+      artifactPath = null
+    }
+
+    return { runId: state.runId, step, visit: chosen, stepType, output, artifactPath }
   }
 
   /** A run as views show it, active or stored: a plan task's past runs open like the current one. */

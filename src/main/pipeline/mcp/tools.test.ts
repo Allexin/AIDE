@@ -248,3 +248,176 @@ describe('enabled CLIs exposure', () => {
     expect(commitDef.properties.reviewer.properties.cli.enum).toEqual(['open-code'])
   })
 })
+
+describe('MCP safety fixes (§3.1)', () => {
+  const ctx: ToolContext = { projectPath: '/projects/safety', connectionId: 'c', tabId: null, clientInfo: null }
+
+  it('pipeline_stop strictly validates mode and never falls through to abandon', async () => {
+    const pause = vi.fn()
+    const stop = vi.fn(async () => {})
+    const abandon = vi.fn(async () => [])
+    const tool = buildPipelineTools(() => ({
+      aideVersion: 't',
+      launcherPath: 'l',
+      manager: { pause, stop, abandon } as never
+    })).find((t) => t.name === 'pipeline_stop')!
+
+    for (const args of [{}, { mode: undefined }, { mode: '' }, { mode: 'cancel' }, { mode: 'PAUSE' }, { mode: 123 }]) {
+      const res = await tool.handler(args as Record<string, unknown>, ctx)
+      expect(res.isError).toBe(true)
+      expect(res.text).toBe('"mode" must be one of "pause", "stop", or "abandon".')
+    }
+    expect(pause).not.toHaveBeenCalled()
+    expect(stop).not.toHaveBeenCalled()
+    expect(abandon).not.toHaveBeenCalled()
+
+    expect(await tool.handler({ mode: 'pause' }, ctx)).toEqual({ text: 'Done: pause.' })
+    expect(pause).toHaveBeenCalledTimes(1)
+    expect(await tool.handler({ mode: 'stop' }, ctx)).toEqual({ text: 'Done: stop.' })
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(await tool.handler({ mode: 'abandon', reason: 'done' }, ctx)).toEqual({ text: 'Done: abandon. The working tree is clean.' })
+    expect(abandon).toHaveBeenCalledTimes(1)
+  })
+
+  it('pipeline_output validates pagination, avoids JSON key sniffing, and returns pure structured JSON', async () => {
+    const agentOutput = { status: 'done', output: 'agent-field-named-output', log: 'agent-field-named-log' }
+    const longLog = 'L'.repeat(500) + 'TAIL_END'
+    const longAgent = { status: 'done', summary: 'S'.repeat(600) }
+    const manager = {
+      output: (_p: string, step: string, visit?: number) => {
+        if (step === 'agentWithOutputKey') {
+          return { runId: 'r1', step, visit: visit ?? 1, stepType: 'agent', output: agentOutput, artifactPath: '/runs/r1/outputs/agentWithOutputKey-1.json' }
+        }
+        if (step === 'longAgent') {
+          return { runId: 'r1', step, visit: visit ?? 1, stepType: 'agent', output: longAgent, artifactPath: '/runs/r1/outputs/longAgent-1.json' }
+        }
+        if (step === 'checks') {
+          return { runId: 'r1', step, visit: visit ?? 1, stepType: 'check', output: { exitCode: 1, output: longLog }, artifactPath: '/runs/r1/checks/checks-1.log' }
+        }
+        if (step === 'plainString') {
+          return { runId: 'r1', step, visit: visit ?? 1, stepType: null, output: 'hello plain string', artifactPath: null }
+        }
+        return null
+      },
+      checkLog: (_p: string, _r: string, step: string) => step === 'checks' ? longLog : ''
+    }
+    const tool = buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager: manager as never })).find((t) => t.name === 'pipeline_output')!
+
+    // Pagination & visit validation
+    expect((await tool.handler({ step: 'checks', offset: -1 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', offset: 1.5 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', offset: '0' }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', maxChars: 199 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', maxChars: 50_001 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', maxChars: 250.5 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', visit: 0 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ step: 'checks', visit: 1.5 }, ctx)).isError).toBe(true)
+
+    // Agent JSON with `.output` and `.log` fields must NOT trigger check-log tail mode.
+    const agentRes = await tool.handler({ step: 'agentWithOutputKey' }, ctx)
+    expect(agentRes.isError).toBeUndefined()
+    expect(JSON.parse(agentRes.text)).toEqual({
+      runId: 'r1',
+      step: 'agentWithOutputKey',
+      visit: 1,
+      stepType: 'agent',
+      output: agentOutput,
+      truncated: false,
+      totalChars: JSON.stringify(agentOutput).length
+    })
+
+    // Oversized structured output pages serialized JSON with outputText + path.
+    const pagedAgentRes = await tool.handler({ step: 'longAgent', maxChars: 200 }, ctx)
+    expect(pagedAgentRes.isError).toBeUndefined()
+    const pagedAgent = JSON.parse(pagedAgentRes.text)
+    expect(pagedAgent).toMatchObject({
+      runId: 'r1',
+      step: 'longAgent',
+      visit: 1,
+      stepType: 'agent',
+      truncated: true,
+      totalChars: JSON.stringify(longAgent).length,
+      offset: 0,
+      nextOffset: 200,
+      path: '/runs/r1/outputs/longAgent-1.json'
+    })
+    expect(pagedAgent.outputText.length).toBe(200)
+    expect(pagedAgent.output).toBeUndefined()
+
+    // Explicit offset > 0 on small structured output also returns outputText.
+    const offsetAgentRes = await tool.handler({ step: 'agentWithOutputKey', offset: 5, maxChars: 200 }, ctx)
+    expect(JSON.parse(offsetAgentRes.text)).toMatchObject({
+      stepType: 'agent',
+      offset: 5,
+      truncated: true,
+      nextOffset: null,
+      path: '/runs/r1/outputs/agentWithOutputKey-1.json'
+    })
+
+    // Check log defaults to tail when offset is omitted, includes path when truncated.
+    const checkTailRes = await tool.handler({ step: 'checks', maxChars: 200 }, ctx)
+    expect(checkTailRes.isError).toBeUndefined()
+    expect(JSON.parse(checkTailRes.text)).toEqual({
+      runId: 'r1',
+      step: 'checks',
+      visit: 1,
+      stepType: 'check',
+      exitCode: 1,
+      output: longLog.slice(longLog.length - 200),
+      truncated: true,
+      totalChars: longLog.length,
+      offset: longLog.length - 200,
+      nextOffset: null,
+      path: '/runs/r1/checks/checks-1.log'
+    })
+
+    // Explicit offset pages check log from that offset forward.
+    const checkHeadRes = await tool.handler({ step: 'checks', offset: 0, maxChars: 200 }, ctx)
+    expect(JSON.parse(checkHeadRes.text)).toMatchObject({
+      stepType: 'check',
+      exitCode: 1,
+      output: longLog.slice(0, 200),
+      truncated: true,
+      totalChars: longLog.length,
+      offset: 0,
+      nextOffset: 200,
+      path: '/runs/r1/checks/checks-1.log'
+    })
+
+    // Plain string output from non-check step returns pure JSON without path when not truncated.
+    const stringRes = await tool.handler({ step: 'plainString' }, ctx)
+    expect(JSON.parse(stringRes.text)).toEqual({
+      runId: 'r1',
+      step: 'plainString',
+      visit: 1,
+      stepType: null,
+      output: 'hello plain string',
+      truncated: false,
+      totalChars: 18,
+      offset: 0,
+      nextOffset: null
+    })
+  })
+
+  it('pipeline_smoke forwards signal, returns pure JSON, and sets isError when ok is false', async () => {
+    let seenSignal: AbortSignal | undefined
+    const controller = new AbortController()
+    const smoke = vi.fn(async (_projectPath: string, machineId: string, _ping: boolean, options?: { signal?: AbortSignal }) => {
+      seenSignal = options?.signal
+      if (machineId === 'good') {
+        return { machineId, ok: true, validation: { ok: true, errors: [] }, clis: [], checks: [] }
+      }
+      return { machineId, ok: false, error: `Unknown machine "${machineId}".`, validation: { ok: false, errors: [`Unknown machine "${machineId}".`] }, clis: [], checks: [] }
+    })
+    const tool = buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', smoke })).find((t) => t.name === 'pipeline_smoke')!
+
+    const okRes = await tool.handler({ machineId: 'good' }, { ...ctx, signal: controller.signal })
+    expect(okRes.isError).toBeUndefined()
+    expect(seenSignal).toBe(controller.signal)
+    expect(JSON.parse(okRes.text)).toEqual({ machineId: 'good', ok: true, validation: { ok: true, errors: [] }, clis: [], checks: [] })
+
+    const errRes = await tool.handler({ machineId: 'missing' }, ctx)
+    expect(errRes.isError).toBe(true)
+    expect(JSON.parse(errRes.text)).toMatchObject({ machineId: 'missing', ok: false, error: 'Unknown machine "missing".' })
+  })
+})

@@ -116,6 +116,20 @@ describe('runProcess', () => {
     expect(Date.now() - started).toBeLessThan(5_000)
   })
 
+  it('streams newline-free stdout chunks via onStdout without waiting for a newline', async () => {
+    const chunks: string[] = []
+    const handle = runProcess({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("chunk1"); setTimeout(() => process.stdout.write("chunk2"), 40)'],
+      cwd: __dirname,
+      onStdout: (chunk) => chunks.push(chunk),
+      label: 'test-chunk'
+    })
+    const result = await handle.done
+    expect(result.exitCode).toBe(0)
+    expect(chunks.join('')).toBe('chunk1chunk2')
+  })
+
   it('reports a spawn error for a missing executable', async () => {
     const result = await runProcess({ command: 'definitely-not-a-real-binary-xyz', args: [], cwd: __dirname, label: 'test' }).done
     expect(result.spawnError).toBeTruthy()
