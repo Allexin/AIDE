@@ -115,8 +115,12 @@ describe('PipelineManager through the MCP tools', () => {
     expect(refused.text).toContain(`set "engineVersion": ${ENGINE_VERSION}`)
     expect(manager.activeRun(dir)).toBeNull()
     const started = await call(server, dir, 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'Y', acceptance: [] }, acceptOutdated: true })
-    expect(started.text).toMatch(/Run \S+ started/)
-    expect(started.text).toContain('acceptOutdated')
+    expect(started.isError).toBeUndefined()
+    expect(JSON.parse(started.text)).toMatchObject({
+      runId: expect.any(String),
+      since: 0,
+      warnings: expect.arrayContaining([expect.stringContaining('acceptOutdated')])
+    })
   })
 
   it('lists, starts, waits for and reports a run', async () => {
@@ -133,8 +137,10 @@ describe('PipelineManager through the MCP tools', () => {
 
     const started = await call(server, dir, 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'Add X', acceptance: ['X works'] } })
     expect(started.isError).toBeUndefined()
-    const runId = /Run (\S+) started/.exec(started.text)![1]
-    expect(started.text).toContain(`events --run ${runId}`)
+    const startedData = JSON.parse(started.text) as { runId: string; since: number }
+    const runId = startedData.runId
+    expect(typeof runId).toBe('string')
+    expect(startedData.since).toBe(0)
 
     // Step progress does not wake the orchestrator: the first event it gets is the end of the run.
     const waited = await call(server, dir, 'pipeline_wait', { runId, since: 0, timeoutSec: 5 })
@@ -269,7 +275,7 @@ describe('PipelineManager through the MCP tools', () => {
     const manager = new PipelineManager(environment((label) => label.endsWith(':implement') ? { structured: { status: 'plan_wrong', summary: 'bad idea', docsChanged: [], pipelineIssues: [] } } : happy(label)))
     const server = new McpServer({ name: 'aide', version: 't', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager })))
     const started = await call(server, dir, 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'Y', acceptance: [] } })
-    const runId = /Run (\S+) started/.exec(started.text)![1]
+    const runId = (JSON.parse(started.text) as { runId: string }).runId
     const event = await call(server, dir, 'pipeline_wait', { runId, timeoutSec: 5 })
     expect(event.data).toMatchObject({ type: 'escalation', data: { node: 'implement', kind: 'step' } })
 
@@ -290,10 +296,10 @@ describe('PipelineManager through the MCP tools', () => {
     const server = new McpServer({ name: 'aide', version: 't', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager })))
     await call(server, dir, 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'Y', acceptance: [] }, wait: 5 })
     const amended = await call(server, dir, 'pipeline_amend', { text: 'Keep the old save format.' })
-    expect(amended.text).toBe('Instruction recorded; the later steps of the run will see it.')
+    expect(JSON.parse(amended.text)).toEqual({ ok: true, outcome: 'noted' })
     expect(manager.activeRun(dir)?.state.amendments).toMatchObject([{ node: 'implement', text: 'Keep the old save format.', by: 'strategist' }])
     const abandoned = await call(server, dir, 'pipeline_stop', { mode: 'abandon', reason: 'test' })
-    expect(abandoned.text).toMatch(/^Done: abandon\./)
+    expect(JSON.parse(abandoned.text)).toMatchObject({ ok: true, mode: 'abandon', clean: false })
     expect(manager.activeRun(dir)?.state.result).toBe('failure')
   })
 
@@ -329,10 +335,15 @@ describe('PipelineManager through the MCP tools', () => {
     const manager = new PipelineManager(environment((label) => label.endsWith(':implement') ? { structured: { status: 'plan_wrong', summary: 'bad idea', docsChanged: [], pipelineIssues: [] } } : happy(label)))
     const server = new McpServer({ name: 'aide', version: 't', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager })))
     const started = await callWith(server, dir, 'tab-1', 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'Y', acceptance: [] }, wait: 5 })
-    const escalation = JSON.parse(started.split('\n').pop()!) as { type: string; data: { escalationId: string; actions: string[] } }
+    const startedParsed = JSON.parse(started) as { runId: string; since: number; event: { type: string; data: { escalationId: string; actions: string[] } } }
+    const escalation = startedParsed.event
     expect(escalation).toMatchObject({ type: 'escalation', data: { node: 'implement', actions: ['continue', 'retry', 'stop'] } })
     const answered = await callWith(server, dir, 'tab-1', 'pipeline_answer', { escalationId: escalation.data.escalationId, action: 'continue', text: 'go on', wait: 5 })
-    expect(JSON.parse(answered.split('\n').pop()!)).toMatchObject({ type: 'run_finished', data: { report: { result: 'success', decisions: [{ step: 'implement', action: 'continue', text: 'go on' }] } } })
+    expect(JSON.parse(answered)).toMatchObject({
+      ok: true,
+      runId: startedParsed.runId,
+      event: { type: 'run_finished', data: { report: { result: 'success', decisions: [{ step: 'implement', action: 'continue', text: 'go on' }] } } }
+    })
   })
 
   it('a wait returns early when the user types in the waiting agent\'s tab', async () => {
@@ -435,7 +446,10 @@ describe('the git setup of a run', () => {
     expect(refused.text).toContain('- git.repos.src: "frontend/src" is inside the repository at "frontend", not its top level')
     expect(manager.activeRun(dir)).toBeNull()
     const validated = await call(server, dir, 'pipeline_validate')
-    expect(validated.data?.project).toMatchObject({ git: 'git: invalid config', errors: expect.arrayContaining(['aide/config.json: git.repos.api: "backend" does not exist.']) })
+    expect(JSON.parse(validated.text)).toMatchObject({
+      valid: false,
+      project: { git: 'git: invalid config', errors: expect.arrayContaining(['aide/config.json: git.repos.api: "backend" does not exist.']) }
+    })
   })
 
   /** Starts a run and resolves with its run id once it has ended (or asks for a decision). */
@@ -601,12 +615,22 @@ describe('the git setup of a run', () => {
     const manager = new PipelineManager(gitEnvironment(planWrong, new Map()))
     const server = new McpServer({ name: 'aide', version: 't', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager })))
     const started = await call(server, dir, 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'Y', acceptance: [] }, wait: 5 })
-    expect(started.text).toContain('The working tree has 2 uncommitted change(s)')
+    expect(JSON.parse(started.text)).toMatchObject({
+      runId: expect.any(String),
+      since: 0,
+      warnings: expect.arrayContaining([expect.stringContaining('The working tree has 2 uncommitted change(s)')]),
+      event: expect.objectContaining({ type: 'escalation' })
+    })
     expect(manager.activeRun(dir)?.state.git).toMatchObject({ mode: 'git', repos: [{ id: 'web', path: 'frontend' }, { id: 'api', path: 'backend' }], commits: true })
     // A config edit does not change the running run.
     writeFileSync(join(dir, 'aide', 'config.json'), JSON.stringify({ git: false }))
     const abandoned = await call(server, dir, 'pipeline_stop', { mode: 'abandon', reason: 'test' })
-    expect(abandoned.text).toContain('Uncommitted changes left in the working tree (2): frontend/a.ts (modified), backend/new.go (untracked)')
+    expect(JSON.parse(abandoned.text)).toEqual({
+      ok: true,
+      mode: 'abandon',
+      uncommitted: ['frontend/a.ts (modified)', 'backend/new.go (untracked)'],
+      clean: false
+    })
   })
 })
 

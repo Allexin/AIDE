@@ -310,15 +310,19 @@ sees the commits made since the last step.
 
 ## Waiting
 
-`pipeline_wait` without `runId` waits for every event of the project that needs the Strategist,
-including `plan_attention`. A wait scoped to a run, and `pipeline_start` / `pipeline_answer` /
-`pipeline_resume` with `wait` or `aide-pipeline wait/events --run`, returns that run's events and
-`plan_attention`, which is a project-level event whatever its `runId` says; events of other runs
-do not reach it. `pipeline_start` with `wait` starts from the last event before the start, so it
-does not return a `plan_attention` raised earlier. The result of a step that went well is not such
-an event, nor is an escalation the Orchestrator answers. An event that was dealt with since it was
-emitted (the escalation answered, the plan continued with `plan_run`, the run resumed) is marked
-resolved and not handed out again, so a wait from an old `since` does not return it.
+`pipeline_wait` always returns flat JSON: either a delivered `PipelineEvent` (`{ id, runId, type, at, data }`),
+or a `{ type: 'user_input' | 'timeout' | 'short_cache', since, ... }` object. Without `runId`, it waits for
+every event of the project that needs the Strategist, including `plan_attention`. A wait scoped to a run, and
+`pipeline_start` / `pipeline_answer` / `pipeline_resume` with `wait` or `aide-pipeline wait/events --run`,
+returns that run's events and `plan_attention`, which is a project-level event whatever its `runId` says;
+events of other runs do not reach it. `pipeline_start`, `pipeline_answer`, `pipeline_resume`, and `plan_run`
+capture the project-wide `lastProjectEventId` as `since` before acting and return pure JSON containing `since`
+(and, when `wait` is passed, the wait payload nested under `event`), so a `plan_attention` raised earlier is
+not returned as the new action's next event. Callers advance `since` to each delivered event's `id` and keep
+the same `since` after `timeout` or `user_input`. The result of a step that went well is not such an event,
+nor is an escalation the Orchestrator answers. An event that was dealt with since it was emitted (the
+escalation answered, the plan continued with `plan_run`, the run resumed) is marked resolved and not handed
+out again, so a wait from an old `since` does not return it.
 
 Every significant event either goes to a live wait or stream that covers it, or `EventRelay` types
 it into the Strategist's terminal once that tab is idle. Whether anybody received it is decided per
@@ -329,9 +333,10 @@ outcome of each event is recorded in the diagnostics trail (`pipeline-event-deli
 
 The wait is capped at 50 minutes, under the 1-hour prompt-cache lifetime: a timeout is a cheap read
 that keeps the cache warm, while a cold wake rewrites the context at twice the input price. A
-timeout returns one line of state and tells the agent to wait again; AIDE does not stop waking it
-during a long task, because corrections are frequent and ticks stay cheap once run context bypasses
-the Strategist.
+timeout returns a flat JSON `timeout` object (`{ type: 'timeout', since, state, action: 'wait_again', summary }`)
+with one line of state and tells the agent to wait again (or `{ type: 'short_cache', since, action: 'stop_waiting', summary }`
+when the prompt cache lives only 5 minutes); AIDE does not stop waking it during a long task,
+because corrections are frequent and ticks stay cheap once run context bypasses the Strategist.
 
 The exception is a 5-minute cache (Claude Code in usage overage): every tick would then be a full
 write. When the last call of the waiting Claude Code session wrote its cache with the 5-minute TTL

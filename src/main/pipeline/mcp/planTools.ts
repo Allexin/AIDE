@@ -1,8 +1,8 @@
 import type { ToolContext, ToolDefinition, ToolResult } from './protocol'
-import type { PlanService } from '../plan/planService'
+import { PlanRevisionConflictError, type PlanService } from '../plan/planService'
 import type { PlanOp } from '../plan/planFile'
 import type { MemoryService } from '../memory/memoryService'
-import { enabledClisSection, type EnabledCliInfo } from './tools'
+import { enabledClisSection, type EnabledCliInfo, type WaitPayload } from './tools'
 
 /**
  * Plan MCP tools: the Strategist's interface to plans (docs/plan-mode-spec.md).
@@ -18,8 +18,8 @@ export interface PlanToolEnvironment {
   guide?: () => string
   /** Headless CLIs currently enabled in AIDE Settings. */
   enabledClis?: () => EnabledCliInfo[]
-  /** Block until the project's next event after `since`; the text of the result. */
-  waitAfter(context: ToolContext, since: number, seconds: unknown): Promise<string>
+  /** Block until the project's next event after `since`; returns the flat wait payload. */
+  waitAfter(context: ToolContext, since: number, seconds: unknown): Promise<WaitPayload>
   /** The id of the project's last event, to wait from. */
   lastEvent(projectPath: string): number
 }
@@ -120,7 +120,7 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       inputSchema: OBJECT({}),
       handler: guarded((_args, { projectPath }) => {
         const list = plans().list(projectPath)
-        return ok(list.length ? JSON.stringify(list) : 'No plans yet. Read plan_guide, then plan_create.')
+        return ok(JSON.stringify({ plans: list }))
       })
     },
     {
@@ -151,7 +151,25 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       inputSchema: OBJECT({ planId: PLAN_ID, baseRevision: { type: 'number', description: 'The revision you read; refused when the plan has changed since.' }, ops: OPS_SCHEMA }, ['baseRevision', 'ops']),
       handler: guarded((args, { projectPath }) => {
         if (!Array.isArray(args.ops) || args.ops.length === 0) return fail('"ops" must be a non-empty array.')
-        return ok(JSON.stringify(plans().edit(projectPath, optional(args.planId), Number(args.baseRevision), args.ops as PlanOp[])))
+        if (typeof args.baseRevision !== 'number' || !Number.isInteger(args.baseRevision) || args.baseRevision < 0) {
+          return fail('"baseRevision" must be a non-negative integer.')
+        }
+        try {
+          return ok(JSON.stringify(plans().edit(projectPath, optional(args.planId), args.baseRevision, args.ops as PlanOp[])))
+        } catch (err) {
+          if (err instanceof PlanRevisionConflictError) {
+            return {
+              text: JSON.stringify({
+                error: err.message,
+                code: 'revision_conflict',
+                expectedRevision: err.expectedRevision,
+                currentRevision: err.currentRevision
+              }),
+              isError: true
+            }
+          }
+          throw err
+        }
       })
     },
     {
@@ -168,8 +186,9 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       description: 'Make an approved plan the active one: the one views show and plan_run walks. Starts nothing. Other plans keep their progress. Refused while the autopilot of the current plan is working.',
       inputSchema: OBJECT({ planId: { type: 'string' } }, ['planId']),
       handler: guarded((args, { projectPath }) => {
-        plans().activate(projectPath, String(args.planId))
-        return ok(`Plan ${String(args.planId)} is active.`)
+        const planId = String(args.planId)
+        plans().activate(projectPath, planId)
+        return ok(JSON.stringify({ ok: true, planId }))
       })
     },
     {
@@ -196,9 +215,15 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
         const { projectPath } = context
         // Taken before the plan moves, so an event that comes right away is not missed.
         const since = env().lastEvent(projectPath)
-        await plans().run(projectPath, { planId: optional(args.planId), note: optional(args.note), redecide: args.redecide === true })
-        if (args.wait !== undefined) return ok(`Plan continues.\n${await env().waitAfter(context, since, args.wait)}`)
-        return ok(`Plan continues. Wait with pipeline_wait (no runId) since=${since}.`)
+        const requestedPlanId = optional(args.planId)
+        const service = plans()
+        const startedId = await service.run(projectPath, { planId: requestedPlanId, note: optional(args.note), redecide: args.redecide === true })
+        const planId = startedId ?? requestedPlanId ?? service.snapshot?.(projectPath)?.activeId ?? null
+        if (args.wait !== undefined) {
+          const event = await env().waitAfter(context, since, args.wait)
+          return ok(JSON.stringify({ ok: true, planId, since, event }))
+        }
+        return ok(JSON.stringify({ ok: true, planId, since }))
       })
     },
     {
@@ -207,7 +232,7 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       inputSchema: OBJECT({ planId: PLAN_ID }),
       handler: guarded((args, { projectPath }) => {
         const outcome = plans().pause(projectPath, optional(args.planId))
-        return ok(outcome === 'held' ? 'Held.' : outcome === 'after_step' ? 'The plan holds after the running step.' : 'The autopilot is not running.')
+        return ok(JSON.stringify({ ok: true, outcome }))
       })
     }
   ]

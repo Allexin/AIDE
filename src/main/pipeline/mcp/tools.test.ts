@@ -2,9 +2,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { AIDE_WORK_INSTRUCTION, CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, codexDiscoveryCue, codexSessionContextText, codexSessionStartHookOutput, serverInstructions } from './tools'
+import { AIDE_WORK_INSTRUCTION, CODEX_SESSION_CONTEXT_TOOL, SHORT_CACHE_TEXT, buildPipelineTools, codexDiscoveryCue, codexSessionContextText, codexSessionStartHookOutput, serverInstructions } from './tools'
 import { McpServer, type ToolContext } from './protocol'
 import { pipelineEvents } from '../events'
+import { orchestrators } from '../orchestrators'
 import { logEvent } from '../../diagnostics'
 import { getProjectUserPath } from '../../config/projectUserData'
 import { ALL_FEATURES_ON } from '../../../shared/features'
@@ -129,7 +130,8 @@ describe('waiting for events', () => {
       answer: async () => { setImmediate(() => pipelineEvents.emit(PROJECT, 'plan:p1', 'plan_attention', { plan: 'p1' })) }
     }
     const { text } = await handler('pipeline_answer', manager)({ escalationId: 'esc', action: 'continue', wait: 30 })
-    expect(text).toContain('plan_attention')
+    const parsed = JSON.parse(text)
+    expect(parsed).toMatchObject({ ok: true, runId: 'run-1', since: 0, event: { type: 'plan_attention', runId: 'plan:p1' } })
   })
 
   it('pipeline_resume with wait returns a plan_attention emitted while it waits', async () => {
@@ -138,21 +140,23 @@ describe('waiting for events', () => {
       resume: () => { setImmediate(() => pipelineEvents.emit(PROJECT, 'plan:p1', 'plan_attention', { plan: 'p1' })) }
     }
     const { text } = await handler('pipeline_resume', manager)({ wait: 30 })
-    expect(text).toContain('plan_attention')
+    const parsed = JSON.parse(text)
+    expect(parsed).toMatchObject({ ok: true, runId: 'run-1', since: 0, event: { type: 'plan_attention', runId: 'plan:p1' } })
   })
 
   it('pipeline_start with wait does not return a plan_attention raised before the start', async () => {
-    pipelineEvents.emit(PROJECT, 'plan:p1', 'plan_attention', { plan: 'p1', reason: 'stale' })
+    const pre = pipelineEvents.publish(PROJECT, 'plan:p1', 'plan_attention', { plan: 'p1', reason: 'stale' }).event
     const manager = { start: async () => { pipelineEvents.emit(PROJECT, 'run-1', 'run_finished', { result: 'success' }); return { runId: 'run-1', warnings: [] } } }
     const { text } = await handler('pipeline_start', manager)({ machine: 'm', wait: 30 })
-    expect(text).toContain('run_finished')
-    expect(text).not.toContain('plan_attention')
+    const parsed = JSON.parse(text)
+    expect(parsed).toMatchObject({ runId: 'run-1', since: pre.id, event: { type: 'run_finished', runId: 'run-1' } })
   })
 
   it('pipeline_start with wait returns a plan_attention raised after the start', async () => {
     const manager = { start: async () => { setImmediate(() => pipelineEvents.emit(PROJECT, 'plan:p1', 'plan_attention', { plan: 'p1' })); return { runId: 'run-1', warnings: [] } } }
     const { text } = await handler('pipeline_start', manager)({ machine: 'm', wait: 30 })
-    expect(text).toContain('plan_attention')
+    const parsed = JSON.parse(text)
+    expect(parsed).toMatchObject({ runId: 'run-1', since: 0, event: { type: 'plan_attention', runId: 'plan:p1' } })
   })
 
   it('reports each event it hands over', async () => {
@@ -277,11 +281,13 @@ describe('MCP safety fixes (§3.1)', () => {
     expect(stop).not.toHaveBeenCalled()
     expect(abandon).not.toHaveBeenCalled()
 
-    expect(await tool.handler({ mode: 'pause' }, ctx)).toEqual({ text: 'Done: pause.' })
+    expect(await tool.handler({ mode: 'pause' }, ctx)).toEqual({ text: JSON.stringify({ ok: true, mode: 'pause' }) })
     expect(pause).toHaveBeenCalledTimes(1)
-    expect(await tool.handler({ mode: 'stop' }, ctx)).toEqual({ text: 'Done: stop.' })
+    expect(await tool.handler({ mode: 'stop' }, ctx)).toEqual({ text: JSON.stringify({ ok: true, mode: 'stop' }) })
     expect(stop).toHaveBeenCalledTimes(1)
-    expect(await tool.handler({ mode: 'abandon', reason: 'done' }, ctx)).toEqual({ text: 'Done: abandon. The working tree is clean.' })
+    expect(await tool.handler({ mode: 'abandon', reason: 'done' }, ctx)).toEqual({
+      text: JSON.stringify({ ok: true, mode: 'abandon', uncommitted: [], clean: true })
+    })
     expect(abandon).toHaveBeenCalledTimes(1)
   })
 
@@ -601,5 +607,288 @@ describe('bounded reports and cached memory counters (§4.1)', () => {
     const planNoPipelines = JSON.parse((await callWith('plan_status', { ...ALL_FEATURES_ON, pipelines: false })).text) as Record<string, unknown>
     expect(planNoPipelines.memory).toBeUndefined()
     expect(cachedSummary).not.toHaveBeenCalled()
+  })
+})
+
+describe('pure JSON contracts, flat pipeline_wait & cursors (§4.2)', () => {
+  const PROJECT = '/projects/pure-json'
+  const ctx = (extra: Partial<ToolContext> = {}): ToolContext => ({
+    projectPath: PROJECT,
+    connectionId: 'c',
+    tabId: null,
+    clientInfo: null,
+    ...extra
+  })
+
+  afterEach(() => {
+    pipelineEvents.reset(PROJECT)
+  })
+
+  it('pipeline_wait always returns valid flat JSON for event, user_input, timeout, and short_cache', async () => {
+    let ttl: '5m' | '1h' | null = '1h'
+    let tick: string | null = 'Plan p 1/3, implement (running), 2 min'
+    const waitTool = buildPipelineTools(() => ({
+      aideVersion: '1.0',
+      launcherPath: 'L',
+      cacheTtl: () => ttl,
+      plans: { tickLine: () => tick } as never
+    })).find((t) => t.name === 'pipeline_wait')!
+
+    // 1. Delivered PipelineEvent
+    const published = pipelineEvents.publish(PROJECT, 'run-1', 'escalation', { node: 'implement' }).event
+    const eventRes = await waitTool.handler({ runId: 'run-1', since: 0, timeoutSec: 5 }, ctx())
+    expect(eventRes.isError).toBeUndefined()
+    expect(JSON.parse(eventRes.text)).toEqual(published)
+
+    // 2. user_input includes since (wait registers its listener synchronously; submit immediately)
+    const inputPending = waitTool.handler({ runId: 'run-1', since: published.id, timeoutSec: 30 }, ctx({ tabId: 'tab-u' }))
+    orchestrators.userInput('tab-u', 'hi\r')
+    const inputRes = await inputPending
+    expect(JSON.parse(inputRes.text)).toEqual({
+      type: 'user_input',
+      since: published.id,
+      summary: expect.stringContaining('Wait again afterwards')
+    })
+
+    // 3. timeout with active state
+    const timeoutController = new AbortController()
+    timeoutController.abort('timeout-sim')
+    const timeoutRes = await waitTool.handler({ since: 12, timeoutSec: 5 }, ctx({ signal: timeoutController.signal }))
+    expect(JSON.parse(timeoutRes.text)).toEqual({
+      type: 'timeout',
+      since: 12,
+      state: 'Plan p 1/3, implement (running), 2 min',
+      action: 'wait_again',
+      summary: 'Plan p 1/3, implement (running), 2 min. No event: all is in order and nothing needs checking. Wait again with the same since.'
+    })
+
+    // 3b. timeout with null state
+    tick = null
+    const timeoutNullRes = await waitTool.handler({ since: 0, timeoutSec: 5 }, ctx({ signal: timeoutController.signal }))
+    expect(JSON.parse(timeoutNullRes.text)).toEqual({
+      type: 'timeout',
+      since: 0,
+      state: null,
+      action: 'wait_again',
+      summary: 'No event: all is in order and nothing needs checking. Wait again with the same since.'
+    })
+
+    // 4. short_cache (5-minute prompt cache)
+    ttl = '5m'
+    const shortRes = await waitTool.handler({ since: 7, timeoutSec: 5 }, ctx({ signal: timeoutController.signal }))
+    expect(JSON.parse(shortRes.text)).toEqual({
+      type: 'short_cache',
+      since: 7,
+      action: 'stop_waiting',
+      summary: SHORT_CACHE_TEXT
+    })
+  })
+
+  it('pipeline_answer and pipeline_resume use lastProjectEventId as since and never skip wait when runId is omitted', async () => {
+    // Emit a run event and then a later project-level plan_attention event before acting.
+    pipelineEvents.publish(PROJECT, 'run-1', 'escalation', { escalationId: 'esc-1' })
+    const latestBefore = pipelineEvents.publish(PROJECT, 'plan:p1', 'plan_attention', { plan: 'p1', kind: 'wake' }).event
+
+    // Even when activeRun is null (or runId is omitted), wait MUST still run and NOT return stale plan_attention.
+    const managerNoActive = {
+      activeRun: () => null,
+      answer: async () => {
+        setImmediate(() => pipelineEvents.emit(PROJECT, 'run-1', 'run_finished', { result: 'success' }))
+      },
+      resume: () => {
+        setImmediate(() => pipelineEvents.emit(PROJECT, 'run-1', 'run_paused', { next: 'review' }))
+      }
+    }
+    const tools = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', manager: managerNoActive as never }))
+    const answerTool = tools.find((t) => t.name === 'pipeline_answer')!
+    const resumeTool = tools.find((t) => t.name === 'pipeline_resume')!
+
+    const answered = await answerTool.handler({ escalationId: 'esc-1', action: 'continue', wait: 5 }, ctx())
+    expect(answered.isError).toBeUndefined()
+    const answeredJson = JSON.parse(answered.text)
+    expect(answeredJson).toMatchObject({
+      ok: true,
+      runId: null,
+      since: latestBefore.id,
+      event: { type: 'run_finished', runId: 'run-1' }
+    })
+
+    const resumed = await resumeTool.handler({ wait: 5 }, ctx())
+    expect(resumed.isError).toBeUndefined()
+    const resumedJson = JSON.parse(resumed.text)
+    expect(resumedJson).toMatchObject({
+      ok: true,
+      runId: null,
+      since: answeredJson.event.id,
+      event: { type: 'run_paused', runId: 'run-1' }
+    })
+
+    // Without wait: use no-emission mocks so no stray callbacks fire after afterEach resets the store.
+    const noEmitAnswer = vi.fn(async () => {})
+    const noEmitResume = vi.fn()
+    const noEmitTools = buildPipelineTools(() => ({
+      aideVersion: '1.0',
+      launcherPath: 'L',
+      manager: { activeRun: () => ({ runId: 'run-active' }), answer: noEmitAnswer, resume: noEmitResume } as never
+    }))
+    const noEmitAnswerTool = noEmitTools.find((t) => t.name === 'pipeline_answer')!
+    const noEmitResumeTool = noEmitTools.find((t) => t.name === 'pipeline_resume')!
+
+    const answerNoWait = await noEmitAnswerTool.handler({ escalationId: 'esc-1', action: 'continue', runId: 'run-1' }, ctx())
+    expect(JSON.parse(answerNoWait.text)).toEqual({ ok: true, runId: 'run-1', since: resumedJson.event.id })
+    expect(noEmitAnswer).toHaveBeenCalledWith(PROJECT, 'esc-1', expect.objectContaining({ action: 'continue' }), 'run-1')
+
+    const resumeNoWait = await noEmitResumeTool.handler({ runId: 'run-1' }, ctx())
+    expect(JSON.parse(resumeNoWait.text)).toEqual({ ok: true, runId: 'run-1', since: resumedJson.event.id })
+    expect(noEmitResume).toHaveBeenCalledWith(PROJECT, 'run-1')
+
+    // Explicit blank or non-string runId values are rejected rather than falling back to the active run.
+    noEmitAnswer.mockClear()
+    noEmitResume.mockClear()
+    for (const badRunId of ['', '   ', '\t\n', 123]) {
+      const badAns = await noEmitAnswerTool.handler({ escalationId: 'esc-1', action: 'continue', runId: badRunId }, ctx())
+      expect(badAns.isError).toBe(true)
+      expect(badAns.text).toBe('"runId" must be a non-empty string.')
+
+      const badRes = await noEmitResumeTool.handler({ runId: badRunId }, ctx())
+      expect(badRes.isError).toBe(true)
+      expect(badRes.text).toBe('"runId" must be a non-empty string.')
+    }
+    expect(noEmitAnswer).not.toHaveBeenCalled()
+    expect(noEmitResume).not.toHaveBeenCalled()
+
+    // Explicit non-blank runId identity (including surrounding spaces or unknown ids) is forwarded verbatim to the manager.
+    const explicitMismatch = await noEmitAnswerTool.handler({ escalationId: 'esc-1', action: 'continue', runId: ' run-other ' }, ctx())
+    expect(explicitMismatch.isError).toBeUndefined()
+    expect(noEmitAnswer).toHaveBeenLastCalledWith(PROJECT, 'esc-1', expect.objectContaining({ action: 'continue' }), ' run-other ')
+
+    const resumeMismatch = await noEmitResumeTool.handler({ runId: ' run-other ' }, ctx())
+    expect(resumeMismatch.isError).toBeUndefined()
+    expect(noEmitResume).toHaveBeenLastCalledWith(PROJECT, ' run-other ')
+  })
+
+  it('pipeline_list returns { machines: [] } when empty and pipeline_validate isolates targeted machineId from unrelated unreadableFiles', async () => {
+    let machines: Array<{ id: string; name: string; description: string; params: Record<string, unknown>; source: 'shared'; file: string; validation: { errors: string[]; warnings: string[] } }> = []
+    let errors: Array<{ file: string; error: string }> = []
+    let project = { git: 'git: root', errors: [] as string[] }
+    const manager = {
+      listMachines: () => ({ machines, errors }),
+      machineEntry: () => null,
+      projectCheck: async () => project
+    }
+    const tools = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', manager: manager as never }))
+    const listTool = tools.find((t) => t.name === 'pipeline_list')!
+    const validateTool = tools.find((t) => t.name === 'pipeline_validate')!
+
+    // Empty pipeline_list -> pure JSON { machines: [] }
+    expect(JSON.parse((await listTool.handler({}, ctx())).text)).toEqual({ machines: [] })
+
+    // Targeted pipeline_validate does not poison valid with unrelated unreadableFiles
+    machines = [
+      { id: 'good', name: 'Good', description: 'd', params: {}, source: 'shared', file: 'aide/pipelines/good.json', validation: { errors: [], warnings: [] } }
+    ]
+    errors = [{ file: 'aide/pipelines/broken.json', error: 'Unexpected token' }]
+
+    const allVal = JSON.parse((await validateTool.handler({}, ctx())).text)
+    expect(allVal).toEqual({
+      valid: false,
+      project,
+      machines: [{ id: 'good', file: 'aide/pipelines/good.json', errors: [], warnings: [] }],
+      unreadableFiles: errors
+    })
+
+    const targetedVal = JSON.parse((await validateTool.handler({ machineId: 'good' }, ctx())).text)
+    expect(targetedVal).toEqual({
+      valid: true,
+      project,
+      machines: [{ id: 'good', file: 'aide/pipelines/good.json', errors: [], warnings: [] }],
+      unreadableFiles: []
+    })
+
+    // Project errors still fail targeted validation
+    project = { git: 'git: invalid config', errors: ['aide/config.json: bad git'] }
+    const targetedProjErr = JSON.parse((await validateTool.handler({ machineId: 'good' }, ctx())).text)
+    expect(targetedProjErr.valid).toBe(false)
+    expect(targetedProjErr.unreadableFiles).toEqual([])
+  })
+
+  it('pipeline_start returns pure JSON and gates planTask when features.plans is false', async () => {
+    const start = vi.fn(async () => ({ runId: 'run-42', warnings: ['dirty tree'] }))
+    const makeStartTool = (plansOn: boolean) => buildPipelineTools(() => ({
+      aideVersion: '1.0',
+      launcherPath: 'L',
+      manager: { start } as never,
+      features: { ...ALL_FEATURES_ON, plans: plansOn }
+    })).find((t) => t.name === 'pipeline_start')!
+
+    const withPlans = makeStartTool(true)
+    expect((withPlans.inputSchema as { properties: Record<string, unknown> }).properties.planTask).toBeDefined()
+
+    const noPlans = makeStartTool(false)
+    expect((noPlans.inputSchema as { properties: Record<string, unknown> }).properties.planTask).toBeUndefined()
+    expect(noPlans.description).not.toContain('planTask')
+
+    const rejected = await noPlans.handler({ machine: 'm', planTask: { plan: 'p', task: 't' } }, ctx())
+    expect(rejected.isError).toBe(true)
+    expect(rejected.text).toContain('Plans are turned off in Settings.')
+    expect(start).not.toHaveBeenCalled()
+
+    const started = await withPlans.handler({ machine: 'm' }, ctx())
+    expect(started.isError).toBeUndefined()
+    expect(JSON.parse(started.text)).toEqual({ runId: 'run-42', since: 0, warnings: ['dirty tree'] })
+  })
+
+  it('pipeline_status, pipeline_amend, pipeline_reload, and pipeline_stop return pure JSON', async () => {
+    const manager = {
+      activeRun: () => null,
+      runs: () => [{ runId: 'old-1', machineId: 'code-feature', status: 'finished', result: 'success' }],
+      runState: (_p: string, id: string) => id === 'old-1'
+        ? { runId: 'old-1', machineId: 'code-feature', status: 'finished', result: 'success', startedAt: '2026-12-21T10:00:00.000Z', finishedAt: '2026-12-21T10:05:00.000Z' }
+        : null,
+      amend: async (_p: string, text: string) => (text === 'restart' ? 'restarted' : 'noted'),
+      reload: (_p: string, runId?: string) => (runId === 'bad' ? ['Step "x" was removed'] : []),
+      abandon: async () => ['src/a.ts (modified)']
+    }
+    const tools = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', manager: manager as never }))
+    const byName = (name: string) => tools.find((t) => t.name === name)!
+
+    // pipeline_status without active run
+    const noActive = await byName('pipeline_status').handler({}, ctx())
+    expect(JSON.parse(noActive.text)).toEqual({
+      active: false,
+      recentRuns: [{ runId: 'old-1', machineId: 'code-feature', status: 'finished', result: 'success' }]
+    })
+
+    // pipeline_status for inactive stored run includes machine, status, result, startedAt, finishedAt
+    const stored = await byName('pipeline_status').handler({ runId: 'old-1' }, ctx())
+    expect(JSON.parse(stored.text)).toEqual({
+      runId: 'old-1',
+      machine: 'code-feature',
+      status: 'finished',
+      result: 'success',
+      startedAt: '2026-12-21T10:00:00.000Z',
+      finishedAt: '2026-12-21T10:05:00.000Z'
+    })
+
+    // pipeline_amend
+    expect(JSON.parse((await byName('pipeline_amend').handler({ text: 'note' }, ctx())).text)).toEqual({ ok: true, outcome: 'noted' })
+    expect(JSON.parse((await byName('pipeline_amend').handler({ text: 'restart' }, ctx())).text)).toEqual({ ok: true, outcome: 'restarted' })
+
+    // pipeline_reload success & problems
+    const reloadOk = await byName('pipeline_reload').handler({}, ctx())
+    expect(reloadOk.isError).toBeUndefined()
+    expect(JSON.parse(reloadOk.text)).toEqual({ ok: true })
+    const reloadBad = await byName('pipeline_reload').handler({ runId: 'bad' }, ctx())
+    expect(reloadBad.isError).toBe(true)
+    expect(JSON.parse(reloadBad.text)).toEqual({ error: 'Not reloaded', problems: ['Step "x" was removed'] })
+
+    // pipeline_stop abandon with uncommitted files
+    const abandoned = await byName('pipeline_stop').handler({ mode: 'abandon', reason: 'stop' }, ctx())
+    expect(JSON.parse(abandoned.text)).toEqual({
+      ok: true,
+      mode: 'abandon',
+      uncommitted: ['src/a.ts (modified)'],
+      clean: false
+    })
   })
 })

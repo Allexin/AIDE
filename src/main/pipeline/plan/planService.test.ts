@@ -199,6 +199,13 @@ describe('plan lifecycle', () => {
     const revision = fx.file().revision
     expect(fx.plans.edit(fx.dir, 'p', revision, [{ op: 'update', id: 'two', fields: { title: 'Changed' } }]).revision).toBe(revision + 1)
     expect(() => fx.plans.edit(fx.dir, 'p', revision, [{ op: 'drop', id: 'two' }])).toThrow(`revision ${revision + 1}`)
+    let caught: unknown
+    try {
+      fx.plans.edit(fx.dir, 'p', revision, [{ op: 'drop', id: 'two' }])
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toMatchObject({ name: 'PlanRevisionConflictError', expectedRevision: revision, currentRevision: revision + 1 })
   })
 
   it('an invalid file is reported, not overwritten', () => {
@@ -495,7 +502,7 @@ describe('runs outside the plan', () => {
 describe('tools', () => {
   it('creates, approves, activates, edits and reports a plan', async () => {
     const fx = fixture()
-    expect((await call(fx, 'plan_list')).text).toContain('No plans yet')
+    expect(JSON.parse((await call(fx, 'plan_list')).text)).toEqual({ plans: [] })
     expect((await call(fx, 'plan_guide')).text).toBe('guide')
     expect((await call(fx, 'plan_create', { id: 'p', title: 'P', tasks: [{ id: 'a', title: 'A', machine: 'feature' }] })).text).toContain('draft')
     const invalid = await call(fx, 'plan_create', { id: 'q', title: 'Q', tasks: [{ id: 'a', title: 'A', after: ['z'] }] })
@@ -503,32 +510,61 @@ describe('tools', () => {
     expect(existsSync(join(fx.dir, 'aide', 'plans', 'q.json'))).toBe(false)
     expect((await call(fx, 'plan_activate', { planId: 'p' })).isError).toBe(true)
     await call(fx, 'plan_approve', { planId: 'p' })
-    await call(fx, 'plan_activate', { planId: 'p' })
+    expect(JSON.parse((await call(fx, 'plan_activate', { planId: 'p' })).text)).toEqual({ ok: true, planId: 'p' })
+    expect(JSON.parse((await call(fx, 'plan_list')).text)).toEqual({
+      plans: [expect.objectContaining({ id: 'p', title: 'P', state: 'approved', active: true })]
+    })
     const edited = JSON.parse((await call(fx, 'plan_edit', { baseRevision: 2, ops: [{ op: 'add', task: { id: 'b', title: 'B' } }] })).text)
     expect(edited.revision).toBe(3)
     expect(edited.changed).toEqual([expect.objectContaining({ id: 'b' })])
+    const conflict = await call(fx, 'plan_edit', { baseRevision: 2, ops: [{ op: 'drop', id: 'b', reason: 'stale' }] })
+    expect(conflict.isError).toBe(true)
+    expect(JSON.parse(conflict.text)).toEqual({
+      error: expect.stringContaining('revision 3'),
+      code: 'revision_conflict',
+      expectedRevision: 2,
+      currentRevision: 3
+    })
     const status = JSON.parse((await call(fx, 'plan_status')).text)
     expect(status).toMatchObject({ id: 'p', active: true, done: 0, total: 2, next: 'a', revision: 3 })
     expect(JSON.parse((await call(fx, 'plan_get', { taskId: 'b' })).text).title).toBe('B')
+    expect(JSON.parse((await call(fx, 'plan_pause')).text)).toEqual({ ok: true, outcome: 'not_running' })
     expect((await call(fx, 'plan_run')).isError).toBe(true) // no orchestrator prompt yet
   })
 
-  it('pipeline_wait without runId covers the plan, and a timeout gives one line of state', async () => {
+  it('pipeline_wait without runId covers the plan, and a timeout gives flat JSON with state', async () => {
     const fx = fixture()
     approvedPlan(fx)
     const tick = await call(fx, 'pipeline_wait', { timeoutSec: 0.01 })
-    expect(tick.text).toContain('Plan p 0/2')
-    expect(tick.text).toContain('nothing needs checking')
+    expect(JSON.parse(tick.text)).toEqual({
+      type: 'timeout',
+      since: 0,
+      state: expect.stringContaining('Plan p 0/2'),
+      action: 'wait_again',
+      summary: expect.stringContaining('nothing needs checking')
+    })
     const waiting = call(fx, 'plan_run', { wait: 5 })
     const result = await waiting
-    expect(result.text).toContain('plan_attention')
-    expect(result.text).toContain('"kind":"finished"')
+    expect(JSON.parse(result.text)).toMatchObject({
+      ok: true,
+      planId: 'p',
+      since: 0,
+      event: {
+        type: 'plan_attention',
+        data: { kind: 'finished' }
+      }
+    })
   })
 
-  it('tells a waiter on a 5-minute cache to stop waiting', async () => {
+  it('tells a waiter on a 5-minute cache to stop waiting with flat short_cache JSON', async () => {
     const fx = fixture()
     fx.server = new McpServer({ name: 'aide', version: '1', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: '1', launcherPath: 'x', manager: fx.manager, plans: fx.plans, cacheTtl: () => '5m' })))
-    expect((await call(fx, 'pipeline_wait', { timeoutSec: 0.01 })).text).toContain('Stop waiting')
+    expect(JSON.parse((await call(fx, 'pipeline_wait', { timeoutSec: 0.01 })).text)).toEqual({
+      type: 'short_cache',
+      since: 0,
+      action: 'stop_waiting',
+      summary: expect.stringContaining('Stop waiting')
+    })
   })
 })
 

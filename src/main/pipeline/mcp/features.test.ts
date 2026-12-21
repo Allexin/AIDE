@@ -34,8 +34,8 @@ async function session(mcp: McpServer, projectPath = 'p'): Promise<{ instruction
   return { instructions: init.result.instructions, tools: list.result.tools.map((t) => t.name) }
 }
 
-async function call(mcp: McpServer, name: string, projectPath = 'p'): Promise<{ text: string; isError?: boolean }> {
-  const reply = await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: {} } }, context(projectPath)) as { result: { content: Array<{ text: string }>; isError?: boolean } }
+async function call(mcp: McpServer, name: string, projectPath = 'p', args: Record<string, unknown> = {}): Promise<{ text: string; isError?: boolean }> {
+  const reply = await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } }, context(projectPath)) as { result: { content: Array<{ text: string }>; isError?: boolean } }
   return { text: reply.result.content[0].text, isError: reply.result.isError }
 }
 
@@ -74,7 +74,9 @@ describe('feature switches in the MCP server', () => {
     const run = await call(mcp, 'plan_run')
     expect(run.isError).toBe(true)
     expect(run.text.startsWith(PLAN_RUN_OFF_TEXT)).toBe(true)
-    expect((await call(mcp, 'plan_list')).isError).toBeUndefined()
+    const listRes = await call(mcp, 'plan_list')
+    expect(listRes.isError).toBeUndefined()
+    expect(JSON.parse(listRes.text)).toEqual({ plans: [] })
     expect(await call(mcp, 'pipeline_hello')).toEqual({ text: 'Pipelines are turned off in Settings.', isError: true })
   })
 
@@ -89,8 +91,14 @@ describe('feature switches in the MCP server', () => {
     expect(instructions).not.toContain(AIDE_WORK_INSTRUCTION)
     expect(instructions).toContain(AIDE_WORK_INSTRUCTION_WITHOUT_PLANS)
     expect(instructions).toContain('pipeline_hello')
-    const listed = await mcp.handle({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, context()) as { result: { tools: Array<{ name: string; description: string }> } }
+    const listed = await mcp.handle({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, context()) as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties?: Record<string, unknown> } }> } }
     expect(listed.result.tools.find((t) => t.name === 'pipeline_hello')!.description).not.toMatch(/\bplans?\b/i)
+    const startTool = listed.result.tools.find((t) => t.name === 'pipeline_start')!
+    expect(startTool.inputSchema.properties?.planTask).toBeUndefined()
+    expect(startTool.description).not.toContain('planTask')
+    const rejectedStart = await call(mcp, 'pipeline_start', 'p', { machine: 'code-feature', planTask: { plan: 'p1', task: 't1' } })
+    expect(rejectedStart.isError).toBe(true)
+    expect(rejectedStart.text).toContain('Plans are turned off in Settings.')
     const hello = (await call(mcp, 'pipeline_hello')).text
     for (const text of ['plan_attention', 'plan_run', 'plan_edit', 'plan\'s autopilot', 'Orchestrator of a plan', 'the plan continued']) expect(hello).not.toContain(text)
     expect(hello).toContain('pipeline_start runs a machine directly')

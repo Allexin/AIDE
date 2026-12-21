@@ -296,6 +296,17 @@ function sameFixedParams(a: Record<string, unknown> | undefined, b: Record<strin
   return deepEqual(a ?? {}, b ?? {})
 }
 
+export class PlanRevisionConflictError extends Error {
+  constructor(
+    message: string,
+    readonly expectedRevision: number,
+    readonly currentRevision: number
+  ) {
+    super(message)
+    this.name = 'PlanRevisionConflictError'
+  }
+}
+
 export class PlanService extends EventEmitter {
   /** Monotonic generation counter for per-project Orchestrator operations. */
   private nextOperationGen = 0
@@ -566,7 +577,13 @@ export class PlanService extends EventEmitter {
     const id = this.resolveId(projectPath, planId)
     const store = this.store(projectPath)
     const plan = store.read(id)
-    if (baseRevision !== plan.revision) throw new Error(`The plan is at revision ${plan.revision}, not ${baseRevision}: it changed since you read it. Read it again with plan_get.`)
+    if (baseRevision !== plan.revision) {
+      throw new PlanRevisionConflictError(
+        `The plan is at revision ${plan.revision}, not ${baseRevision}: it changed since you read it. Read it again with plan_get.`,
+        baseRevision,
+        plan.revision
+      )
+    }
     const { plan: edited, changed } = applyOps(plan, ops, this.lockedTask(projectPath, id))
     if (ops.some((op) => op.op === 'set' && op.orchestrator !== undefined) && edited.orchestrator?.cli) {
       const cliErr = this.manager.checkHeadlessCli(edited.orchestrator.cli)
@@ -673,7 +690,7 @@ export class PlanService extends EventEmitter {
   }
 
   /** Start or continue the autopilot of the active plan. Throws when it cannot. */
-  async run(projectPath: string, options: { planId?: string; note?: string; redecide?: boolean } = {}): Promise<void> {
+  async run(projectPath: string, options: { planId?: string; note?: string; redecide?: boolean } = {}): Promise<string> {
     const refusal = this.env.runRefusal?.(projectPath) ?? null
     if (refusal) throw new Error(refusal)
     const id = this.resolveId(projectPath, options.planId)
@@ -725,9 +742,10 @@ export class PlanService extends EventEmitter {
       } finally {
         this.finishOp(projectPath, slot)
       }
-      return
+      return id
     }
     void this.decide(projectPath, id)
+    return id
   }
 
   /** Hold the plan: at once when the Orchestrator is deciding, after the running step otherwise. */

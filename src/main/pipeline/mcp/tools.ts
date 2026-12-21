@@ -1,7 +1,7 @@
 import type { ToolContext, ToolDefinition, ToolResult } from './protocol'
 import { logEvent } from '../../diagnostics'
 import { orchestrators } from '../orchestrators'
-import { clip, inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
+import { inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
 import type { PipelineManager } from '../manager'
 import type { SmokeResult } from '../smoke'
 import { SpillStore, pageText, validatePagination } from './spill'
@@ -19,7 +19,7 @@ import { buildFileTreeTools, type FileTreeToolEnvironment } from './fileTreeTool
 import { buildAgentTools, type AgentToolEnvironment } from './agentTools'
 import { buildSubagentTools, type SubagentToolEnvironment } from './subagentTools'
 import { buildAppTools, type AppToolEnvironment } from './appTools'
-import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, toolFeature, type FeatureSet } from '../../../shared/features'
+import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureSet } from '../../../shared/features'
 
 /**
  * Pipeline MCP tools — the orchestrator's interface to AIDE (plan §4.2).
@@ -201,13 +201,13 @@ function eventDeliveryText(launcherPath: string, plans: boolean = true): string 
   const passedOn = ' — one the Orchestrator of a plan passed on carries its reason and proposal in "orchestrator"'
   return [
     'Waiting for runs, cheapest first:',
-    '1. Stay in one turn and block: pass `wait` to pipeline_start / pipeline_answer / pipeline_resume (they act, then return the next event), or call pipeline_wait. The event comes back as the call result — no output files, no extra turns. When the user types in your terminal, the wait returns early with type "user_input", so their message reaches you right away; handle it, then wait again.',
+    `1. Stay in one turn and block: pass \`wait\` to pipeline_start / pipeline_answer / pipeline_resume${plans ? ' / plan_run' : ''} (they act and return pure JSON with \`since\` and, when \`wait\` is passed, the next wait result in \`event\`), or call pipeline_wait (returns flat JSON: either a delivered event with \`id\`, or a \`user_input\`, \`timeout\` with action "wait_again", or \`short_cache\` with action "stop_waiting" object carrying \`since\`). The event comes back as the call result — no output files, no extra turns. When the user types in your terminal, the wait returns early with type "user_input", so their message reaches you right away; handle it, then wait again with the same \`since\`.`,
     `2. If your client cannot block on a tool call for long: a background command or monitor — "${launcherPath}" events --run <runId> --since <lastEventId> (one JSON line per event that needs you) or "${launcherPath}" wait --run <runId> --since <lastEventId> (prints the next one and exits). Each wake-up costs extra calls.`,
     '3. Last resort: poll pipeline_status.',
     ...(plans ? ['While a plan\'s autopilot is on, wait without runId: runs change, and pipeline_wait then covers every run and the plan. A wait for one run also returns plan_attention: a plan that needs you reaches every wait; events of other runs do not.'] : []),
     `Events that need you: ${plans ? planAttention : ''}escalation (a decision; answer with pipeline_answer${plans ? passedOn : ''}), run_paused / run_stopped (the run changed hands, possibly by the user or an AIDE restart; continue with pipeline_resume — reason "usage_limit" means a CLI hit its usage limit: the run resumes by itself at resumeAt when the message said when, keeping the step\'s session; when AIDE switches the CLI to another account of the user\'s pool and goes on, you are not told), run_finished / run_failed (the event carries the compact report; read all of it — when you wait in code, return the report whole rather than a few fields; recurring findings are your signal to plan a refactoring task). Step progress is not sent, nor are retries of a CLI that is temporarily unavailable (model at capacity, overloaded, network): AIDE retries the step every minute and sends an engine escalation only after 20 minutes.`,
     'Escalation kinds and their actions: step (a step asks for a decision, e.g. plan_wrong or a check failed outside any loop): continue / retry / stop; gate (approval): continue / reject / stop; limit (a loop used up its iterations): retry for one more / continue to accept as it is / stop; engine (a step could not run): retry continues the failed session / stop. stop ends the run for good; to hold a run without deciding, do not answer: it waits and survives AIDE restarts.',
-    `Pass the last event id you have seen as \`since\`, also when waiting without runId; ids continue across AIDE restarts, and after a restart AIDE re-announces a pending escalation or paused run, so nothing is lost. An event that has been dealt with since (the escalation answered, ${plans ? 'the plan continued, ' : ''}the run resumed) is not handed out again.`,
+    `Pass the last event id you have seen as \`since\` (start from the \`since\` returned by pipeline_start / pipeline_answer / pipeline_resume${plans ? ' / plan_run' : ''}, advance \`since\` to each delivered event's \`id\`, and keep the same \`since\` after \`timeout\` or \`user_input\`), also when waiting without runId; ids continue across AIDE restarts, and after a restart AIDE re-announces a pending escalation or paused run, so nothing is lost. An event that has been dealt with since (the escalation answered, ${plans ? 'the plan continued, ' : ''}the run resumed) is not handed out again.`,
     'If an event that needs you arrives while no wait covers it (you are not waiting, or you wait for another run) and your session is idle, AIDE types it into your terminal as a message starting with "AIDE pipeline:"; act on it as on a waited event, then wait again with the since it gives.',
     'Claude Code moves an MCP call that runs longer than 120 s to the background and delivers its result in the task notification: the event arrives there, with no output file to read. Clients that cut long calls: pass a wait shorter than their limit.'
   ].join('\n')
@@ -242,10 +242,9 @@ function ok(text: string): ToolResult {
   return { text }
 }
 
-/** Data as compact JSON, optionally after a line of text. */
-function data(value: unknown, lead?: string): ToolResult {
-  const body = JSON.stringify(value)
-  return { text: lead ? `${lead}\n${body}` : body }
+/** Data as compact JSON. */
+function data(value: unknown): ToolResult {
+  return { text: JSON.stringify(value) }
 }
 
 function fail(text: string): ToolResult {
@@ -261,7 +260,13 @@ const RUN_ID = { type: 'string', description: 'Run id; defaults to the active ru
 const DEFAULT_WAIT_SEC = 3000
 const MAX_WAIT_SEC = 3000
 
-type WaitResult = PipelineEvent | { type: 'user_input'; summary: string } | null
+export type WaitPayload =
+  | PipelineEvent
+  | { type: 'user_input'; since: number; summary: string }
+  | { type: 'timeout'; since: number; state: string | null; action: 'wait_again'; summary: string }
+  | { type: 'short_cache'; since: number; action: 'stop_waiting'; summary: string }
+
+type WaitResult = PipelineEvent | { type: 'user_input'; since: number; summary: string } | null
 
 /**
  * Next significant event after `since` that a wait scoped to `runId` covers.
@@ -292,15 +297,13 @@ function waitForEvent(context: ToolContext, runId: string | null, since: number,
         return true
       }
     })
-    const onInput = (inputTab: string): void => { if (tabId && inputTab === tabId) finish({ type: 'user_input', summary: 'The user sent you a message; it follows this result. Wait again afterwards with the same since.' }) }
+    const onInput = (inputTab: string): void => { if (tabId && inputTab === tabId) finish({ type: 'user_input', since, summary: 'The user sent you a message; it follows this result. Wait again afterwards with the same since.' }) }
     orchestrators.on('input', onInput)
     const onAbort = (): void => { ended(signal?.reason); finish(null) }
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => finish(null), timeoutSec * 1000)
   })
 }
-
-const lastEventId = (projectPath: string, runId: string): number => pipelineEvents.since(projectPath, runId, 0).at(-1)?.id ?? 0
 
 const lastProjectEventId = (projectPath: string): number => pipelineEvents.since(projectPath, null, 0).at(-1)?.id ?? 0
 
@@ -312,12 +315,20 @@ function waitSeconds(value: unknown, fallback: number): number {
 
 export const SHORT_CACHE_TEXT = 'Your prompt cache lives only 5 minutes now, so waiting keeps nothing warm and every wake-up rewrites your context. Stop waiting and end your turn: AIDE types each event into your terminal as a message.'
 
-/** Text for a wait that ended. A timeout is one line of state, so the agent has no reason to go and look. */
-function waitText(result: WaitResult, env: ToolEnvironment, projectPath: string, tabId: string | null): string {
-  if (result) return JSON.stringify(result)
-  if (env.cacheTtl?.(projectPath, tabId) === '5m') return SHORT_CACHE_TEXT
+/** Structured flat payload for a wait that ended (event, user_input, timeout, or short_cache). */
+function toWaitPayload(result: WaitResult, since: number, env: ToolEnvironment, projectPath: string, tabId: string | null): WaitPayload {
+  if (result) return result
+  if (env.cacheTtl?.(projectPath, tabId) === '5m') {
+    return { type: 'short_cache', since, action: 'stop_waiting', summary: SHORT_CACHE_TEXT }
+  }
   const state = env.plans?.tickLine(projectPath) ?? null
-  return `${state ? `${state}. ` : ''}No event: all is in order and nothing needs checking. Wait again with the same since.`
+  const summary = `${state ? `${state}. ` : ''}No event: all is in order and nothing needs checking. Wait again with the same since.`
+  return { type: 'timeout', since, state, action: 'wait_again', summary }
+}
+
+async function waitPayload(context: ToolContext, runId: string | null, since: number, timeoutSec: number, currentEnv: ToolEnvironment): Promise<WaitPayload> {
+  const result = await waitForEvent(context, runId, since, timeoutSec)
+  return toWaitPayload(result, since, currentEnv, context.projectPath, context.tabId)
 }
 
 function formatMemorySummaryLine(summary: MemorySummary): string | null {
@@ -336,10 +347,11 @@ function formatMemorySummaryLine(summary: MemorySummary): string | null {
 }
 
 export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[] {
+  const features = env().features ?? ALL_FEATURES_ON
   const tools: ToolDefinition[] = [
     {
       name: 'pipeline_hello',
-      description: ['Start here for pipeline orchestration.', workInstructionFor(env().workInstruction?.() ?? AIDE_WORK_INSTRUCTION, env().features ?? ALL_FEATURES_ON).trim(), 'Confirms the connection to AIDE and returns the rules for the Strategist and how to receive pipeline events.'].filter(Boolean).join(' '),
+      description: ['Start here for pipeline orchestration.', workInstructionFor(env().workInstruction?.() ?? AIDE_WORK_INSTRUCTION, features).trim(), 'Confirms the connection to AIDE and returns the rules for the Strategist and how to receive pipeline events.'].filter(Boolean).join(' '),
       inputSchema: OBJECT({}),
       handler: async (_args, context) => {
         const { aideVersion, launcherPath, manager: pipelines, memory, features = ALL_FEATURES_ON } = env()
@@ -382,7 +394,6 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
           const outdated = entry ? outdatedMachine(entry.machine) : null
           return { id: m.id, name: m.name, description: m.description, params: m.params ?? {}, source: m.source, valid: m.validation.errors.length === 0, errors: m.validation.errors, ...(outdated ? { outdated: `written for engine ${outdated.declared ?? '(not declared)'}, AIDE runs ${ENGINE_VERSION}` } : {}) }
         })
-        if (list.length === 0 && errors.length === 0) return ok('No machines yet. Machines live in aide/pipelines/*.json; call pipeline_guide to learn how to write them.')
         return data(errors.length ? { machines: list, unreadableFiles: errors } : { machines: list })
       }
     },
@@ -392,30 +403,45 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       inputSchema: OBJECT({ machineId: { type: 'string' } }),
       handler: async (args, { projectPath }) => {
         const { machines, errors } = manager().listMachines(projectPath)
-        const selected = typeof args.machineId === 'string' ? machines.filter((m) => m.id === args.machineId) : machines
-        if (typeof args.machineId === 'string' && selected.length === 0) return fail(`Unknown machine "${args.machineId}".`)
+        const targeted = typeof args.machineId === 'string'
+        const selected = targeted ? machines.filter((m) => m.id === args.machineId) : machines
+        if (targeted && selected.length === 0) return fail(`Unknown machine "${args.machineId}".`)
         const project = await manager().projectCheck(projectPath)
-        const result = { project, machines: selected.map((m) => ({ id: m.id, file: m.file, errors: m.validation.errors, warnings: m.validation.warnings })), unreadableFiles: errors }
-        const allValid = result.machines.every((m) => m.errors.length === 0) && errors.length === 0 && project.errors.length === 0
-        return data(result, allValid ? 'All valid.' : 'Problems found.')
+        const unreadableFiles = targeted ? [] : errors
+        const validatedMachines = selected.map((m) => ({ id: m.id, file: m.file, errors: m.validation.errors, warnings: m.validation.warnings }))
+        const valid = validatedMachines.every((m) => m.errors.length === 0) && unreadableFiles.length === 0 && project.errors.length === 0
+        return data({ valid, project, machines: validatedMachines, unreadableFiles })
       }
     },
     {
       name: 'pipeline_start',
-      description: 'Start a run of a machine with params: one concrete task, with or without a plan. Only one run per project can be active. Without planTask the run touches no plan. With planTask, the last commit marks that task done and adds the review findings to the plan\'s follow-ups. A machine written for an older pipeline engine is refused with the list of what changed since; review it with the user (or pass acceptOutdated: true to run it unchanged). With wait, blocks until the run\'s first event that needs you (usually its end) and returns it.',
-      inputSchema: OBJECT({ machine: { type: 'string', description: 'Machine id from pipeline_list.' }, params: { type: 'object', description: 'Values for the machine params.' }, planTask: OBJECT({ plan: { type: 'string' }, task: { type: 'string' } }, ['plan', 'task']), acceptOutdated: { type: 'boolean', description: 'Run a machine written for an older engine without reviewing it.' }, wait: WAIT_ARG }, ['machine']),
+      description: features.plans
+        ? 'Start a run of a machine with params: one concrete task, with or without a plan. Only one run per project can be active. Without planTask the run touches no plan. With planTask, the last commit marks that task done and adds the review findings to the plan\'s follow-ups. A machine written for an older pipeline engine is refused with the list of what changed since; review it with the user (or pass acceptOutdated: true to run it unchanged). With wait, blocks until the run\'s first event that needs you (usually its end) and returns it.'
+        : 'Start a run of a machine with params: one concrete task. Only one run per project can be active. A machine written for an older pipeline engine is refused with the list of what changed since; review it with the user (or pass acceptOutdated: true to run it unchanged). With wait, blocks until the run\'s first event that needs you (usually its end) and returns it.',
+      inputSchema: OBJECT({
+        machine: { type: 'string', description: 'Machine id from pipeline_list.' },
+        params: { type: 'object', description: 'Values for the machine params.' },
+        ...(features.plans ? { planTask: OBJECT({ plan: { type: 'string' }, task: { type: 'string' } }, ['plan', 'task']) } : {}),
+        acceptOutdated: { type: 'boolean', description: 'Run a machine written for an older engine without reviewing it.' },
+        wait: WAIT_ARG
+      }, ['machine']),
       handler: async (args, context) => {
-        const { projectPath, tabId } = context
+        const { projectPath } = context
         try {
+          const currentFeatures = env().features ?? ALL_FEATURES_ON
+          if (args.planTask !== undefined && !currentFeatures.plans) {
+            return fail(`${featureOffText('plans')} "planTask" cannot be used.`)
+          }
           const link = args.planTask as { plan?: unknown; task?: unknown } | undefined
           const planTask = link && typeof link.plan === 'string' && typeof link.task === 'string' ? { plan: link.plan, task: link.task } : undefined
           // Taken before the start, so a plan_attention raised earlier is not this run's next event, and the run's first event is not missed.
           const since = lastProjectEventId(projectPath)
           const { runId, warnings } = await manager().start(projectPath, String(args.machine), (args.params as Record<string, unknown>) ?? {}, { acceptOutdated: args.acceptOutdated === true, planTask })
-          const lines = [`Run ${runId} started.`, ...warnings.map((w) => `Warning: ${w}`)]
-          if (args.wait !== undefined) return ok([...lines, waitText(await waitForEvent(context, runId, since, waitSeconds(args.wait, DEFAULT_WAIT_SEC)), env(), projectPath, tabId)].join('\n'))
-          lines.push(`Wait for its events: pipeline_wait with runId "${runId}" (or "${env().launcherPath}" events --run ${runId} --since 0 in the background).`, 'Leave the working tree to the run while it executes.')
-          return ok(lines.join('\n'))
+          if (args.wait !== undefined) {
+            const event = await waitPayload(context, runId, since, waitSeconds(args.wait, DEFAULT_WAIT_SEC), env())
+            return data({ runId, since, ...(warnings.length ? { warnings } : {}), event })
+          }
+          return data({ runId, since, ...(warnings.length ? { warnings } : {}) })
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -429,22 +455,25 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
         const m = manager()
         const run = m.activeRun(projectPath)
         const runId = typeof args.runId === 'string' ? args.runId : run?.runId
-        if (!runId) return data({ active: false, recentRuns: m.runs(projectPath).slice(0, 5) }, 'No active run.')
+        if (!runId) return data({ active: false, recentRuns: m.runs(projectPath).slice(0, 5) })
         if (run && run.runId === runId) {
           const recent = pipelineEvents.since(projectPath, runId, 0).slice(-5).map((e) => ({ id: e.id, type: e.type, summary: e.data.summary }))
           return data({ ...run.describe(), recentEvents: recent })
         }
         const state = m.runState(projectPath, runId)
-        return state ? data({ runId, status: state.status, result: state.result }) : fail(`Unknown run ${runId}.`)
+        return state
+          ? data({ runId, machine: state.machineId, status: state.status, result: state.result, startedAt: state.startedAt, finishedAt: state.finishedAt })
+          : fail(`Unknown run ${runId}.`)
       }
     },
     {
       name: 'pipeline_wait',
-      description: `Block until the next event that needs you (escalation, pause, stop, end of a run, a plan asking for you), the user typing in your terminal (type "user_input"), or a timeout, which returns one line of state. The cheapest way to wait: the event is the result of this call. Without runId it covers the whole project: use that while a plan's autopilot is on.`,
+      description: `Block until the next event that needs you (escalation, pause, stop, end of a run, a plan asking for you), the user typing in your terminal (type "user_input"), a timeout (type "timeout"), or a 5-minute cache notice (type "short_cache"). Returns flat JSON. The cheapest way to wait: the event is the result of this call. Without runId it covers the whole project: use that while a plan's autopilot is on.`,
       inputSchema: OBJECT({ runId: { type: 'string', description: 'Only this run, and a plan asking for you (plan_attention reaches every wait); the whole project when absent.' }, since: { type: 'number', description: 'Last event id you have seen.' }, timeoutSec: { type: 'number', description: `Default ${DEFAULT_WAIT_SEC}, max ${MAX_WAIT_SEC}. Pass less if your client cuts tool calls earlier.` } }),
       handler: async (args, context) => {
-        const result = await waitForEvent(context, typeof args.runId === 'string' ? args.runId : null, Number(args.since ?? 0) || 0, waitSeconds(args.timeoutSec, DEFAULT_WAIT_SEC))
-        return ok(waitText(result, env(), context.projectPath, context.tabId))
+        const since = Number(args.since ?? 0) || 0
+        const payload = await waitPayload(context, typeof args.runId === 'string' ? args.runId : null, since, waitSeconds(args.timeoutSec, DEFAULT_WAIT_SEC), env())
+        return data(payload)
       }
     },
     {
@@ -452,14 +481,22 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       description: 'Answer a pending escalation. action: continue (go on after the step; approve a gate; leave an exhausted loop as if it passed), reject (reject a gate: repeats its loop; outside loops the run holds at the gate — pipeline_resume asks again), retry (run the step again — after an engine failure it continues the failed session; for an exhausted loop: one more iteration), stop (end the run for good; it cannot be resumed). To hold the run without deciding, do not answer: a run waiting on an escalation does nothing and survives AIDE restarts. Your text is shown to every later agent of the run.',
       inputSchema: OBJECT({ escalationId: { type: 'string' }, action: { type: 'string', enum: ['continue', 'retry', 'reject', 'stop'] }, text: { type: 'string', description: 'Your answer; shown to the later agents of the run.' }, params: { type: 'object', description: 'Change machine params for the rest of the run, e.g. {"stageId": "S5.7a"} after approving a split. Validated against the machine params; later templates, inputs and conditions use the new values.' }, runId: RUN_ID, wait: WAIT_ARG }, ['escalationId', 'action']),
       handler: async (args, context) => {
-        const { projectPath, tabId } = context
+        const { projectPath } = context
         try {
+          if (args.runId !== undefined && (typeof args.runId !== 'string' || !args.runId.trim())) {
+            return fail('"runId" must be a non-empty string.')
+          }
           const m = manager()
-          const runId = typeof args.runId === 'string' ? args.runId : m.activeRun(projectPath)?.runId
-          const since = runId ? lastEventId(projectPath, runId) : 0
-          await m.answer(projectPath, String(args.escalationId), { action: args.action as 'continue' | 'retry' | 'reject' | 'stop', text: String(args.text ?? ''), by: 'strategist', ...(args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? { params: args.params as Record<string, unknown> } : {}) }, typeof args.runId === 'string' ? args.runId : undefined)
-          if (args.wait !== undefined && runId) return ok(`Answer recorded.\n${waitText(await waitForEvent(context, runId, since, waitSeconds(args.wait, DEFAULT_WAIT_SEC)), env(), projectPath, tabId)}`)
-          return ok('Answer recorded; the run continues.')
+          const explicitRunId = typeof args.runId === 'string' ? args.runId : undefined
+          const since = lastProjectEventId(projectPath)
+          const beforeRunId = explicitRunId ?? m.activeRun?.(projectPath)?.runId ?? null
+          await m.answer(projectPath, String(args.escalationId), { action: args.action as 'continue' | 'retry' | 'reject' | 'stop', text: String(args.text ?? ''), by: 'strategist', ...(args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? { params: args.params as Record<string, unknown> } : {}) }, explicitRunId)
+          const runId = beforeRunId ?? m.activeRun?.(projectPath)?.runId ?? null
+          if (args.wait !== undefined) {
+            const event = await waitPayload(context, runId, since, waitSeconds(args.wait, DEFAULT_WAIT_SEC), env())
+            return data({ ok: true, runId, since, event })
+          }
+          return data({ ok: true, runId, since })
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -478,14 +515,14 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
         try {
           if (mode === 'pause') {
             manager().pause(projectPath, runId)
-            return ok('Done: pause.')
+            return data({ ok: true, mode })
           }
           if (mode === 'stop') {
             await manager().stop(projectPath, runId)
-            return ok('Done: stop.')
+            return data({ ok: true, mode })
           }
           const left = await manager().abandon(projectPath, String(args.reason ?? 'abandoned by the Strategist'), runId)
-          return ok(left.length ? `Done: abandon. Uncommitted changes left in the working tree (${left.length}): ${clip(left.join(', '), 2000)}` : 'Done: abandon. The working tree is clean.')
+          return data({ ok: true, mode, uncommitted: left, clean: left.length === 0 })
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -498,7 +535,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       handler: async (args, { projectPath }) => {
         try {
           const outcome = await manager().amend(projectPath, String(args.text ?? ''), 'strategist', typeof args.runId === 'string' ? args.runId : undefined)
-          return ok(outcome === 'restarted' ? 'Instruction added; the running step continues with it in its session.' : 'Instruction recorded; the later steps of the run will see it.')
+          return data({ ok: true, outcome })
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -511,7 +548,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       handler: (args, { projectPath }) => {
         try {
           const problems = manager().reload(projectPath, typeof args.runId === 'string' ? args.runId : undefined)
-          return problems.length ? fail(`Not reloaded:\n- ${problems.join('\n- ')}`) : ok('Reloaded; the coming steps use the edited machine.')
+          return problems.length ? { text: JSON.stringify({ error: 'Not reloaded', problems }), isError: true } : data({ ok: true })
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -522,14 +559,22 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       description: 'Continue a paused or stopped run from where it stopped. With wait, then blocks until its next event that needs you.',
       inputSchema: OBJECT({ runId: RUN_ID, wait: WAIT_ARG }),
       handler: async (args, context) => {
-        const { projectPath, tabId } = context
+        const { projectPath } = context
         try {
+          if (args.runId !== undefined && (typeof args.runId !== 'string' || !args.runId.trim())) {
+            return fail('"runId" must be a non-empty string.')
+          }
           const m = manager()
-          const runId = typeof args.runId === 'string' ? args.runId : m.activeRun(projectPath)?.runId
-          const since = runId ? lastEventId(projectPath, runId) : 0
-          m.resume(projectPath, typeof args.runId === 'string' ? args.runId : undefined)
-          if (args.wait !== undefined && runId) return ok(`Resumed.\n${waitText(await waitForEvent(context, runId, since, waitSeconds(args.wait, DEFAULT_WAIT_SEC)), env(), projectPath, tabId)}`)
-          return ok('Resumed.')
+          const explicitRunId = typeof args.runId === 'string' ? args.runId : undefined
+          const since = lastProjectEventId(projectPath)
+          const beforeRunId = explicitRunId ?? m.activeRun?.(projectPath)?.runId ?? null
+          m.resume(projectPath, explicitRunId)
+          const runId = beforeRunId ?? m.activeRun?.(projectPath)?.runId ?? null
+          if (args.wait !== undefined) {
+            const event = await waitPayload(context, runId, since, waitSeconds(args.wait, DEFAULT_WAIT_SEC), env())
+            return data({ ok: true, runId, since, event })
+          }
+          return data({ ok: true, runId, since })
         } catch (err) {
           return fail(err instanceof Error ? err.message : String(err))
         }
@@ -797,7 +842,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       enabledClis: env().enabledClis,
       lastEvent: lastProjectEventId,
       waitAfter: async (context, since, seconds) => {
-        return waitText(await waitForEvent(context, null, since, waitSeconds(seconds, DEFAULT_WAIT_SEC)), env(), context.projectPath, context.tabId)
+        return waitPayload(context, null, since, waitSeconds(seconds, DEFAULT_WAIT_SEC), env())
       }
     })),
     ...buildMemoryTools(() => ({ memory: env().memory })),
@@ -810,7 +855,6 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
   )
   // Feature switches: the tools of a feature that is off are not offered, and plan_run says
   // up front that it cannot run while pipelines are off.
-  const features = env().features ?? ALL_FEATURES_ON
   return tools
     .filter((tool) => { const feature = toolFeature(tool.name); return feature === null || features[feature] })
     .map((tool) => tool.name === 'plan_run' && !features.pipelines ? { ...tool, description: `${PLAN_RUN_OFF_TEXT} ${tool.description}`, handler: () => fail(PLAN_RUN_OFF_TEXT) } : tool)
