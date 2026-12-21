@@ -216,7 +216,7 @@ export interface EditorAPI {
   onPipelineMemoryChanged: (cb: () => void) => () => void
   // Plans
   planGet: () => Promise<unknown>
-  planControl: (action: 'run' | 'pause' | 'approve' | 'activate', options?: { planId?: string; note?: string; redecide?: boolean }) => Promise<string | null>
+  planControl: (action: 'run' | 'pause' | 'activate', options?: { planId?: string; note?: string; redecide?: boolean }) => Promise<string | null>
   planGetRunSnapshot: (runId: string) => Promise<unknown>
   planGetDecision: (planId: string, decision: number) => Promise<unknown>
   onPlanSnapshot: (cb: (snapshot: unknown) => void) => () => void

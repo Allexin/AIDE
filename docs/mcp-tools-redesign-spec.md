@@ -1,6 +1,6 @@
 # AIDE MCP Tools Redesign Specification
 
-Status: in-progress (Slices 1–2 implemented; Slices 3–4 planned as rolling-horizon milestones).
+Status: in-progress (Slices 1–3 implemented; Slice 4 planned as rolling-horizon milestone).
 Companion docs: `docs/plan-mode-spec.md`, `docs/pipeline-orchestration-plan.md`, `docs/aide-mcp-launch.md`.
 
 ## 1. Goals
@@ -151,10 +151,43 @@ Redesign AIDE's MCP tool surface for **LLM agents** as the primary consumer:
 
 ---
 
-## 5. Future Rolling-Horizon Slices (Milestones — Expanded from Ground Truth)
+## 5. Slice 3 — Remove `plan_approve` & Approved-by-Default Plans (Active)
 
-- **Slice 3 (`slice-3-remove-plan-approve`, milestone):**
-  - Remove `plan_approve` MCP tool; whitelist `newPlan()` fields in `planFile.ts` and default new plans to `state: "approved"`; add optional `activate?: boolean` to `plan_create` with partial-success `{ id, state, revision, tasks, active, activateError? }` (never `isError` after plan is created); auto-promote legacy `draft` files on explicit `activate` after busy check; update Desktop `PlanView.tsx`, Remote `pipelinePage.ts`, `resources/docs/plan-guide.md`, and `docs/plan-mode-spec.md`.
+### 5.1 Task (`mcp-remove-plan-approve`): Remove `plan_approve`, Whitelist `newPlan()`, Add `plan_create(activate)` & Update UI/Docs
+
+1. **Whitelist `newPlan()` & default to `approved` (`src/main/pipeline/plan/planFile.ts`):**
+   - Explicitly whitelist allowed creation fields (`id`, `title`, `goal`, `spec`, `orchestrator`, `tasks`) in `newPlan()` — never spread arbitrary `input` properties over `state`, `revision`, or `followups`, and never persist unknown creation options like `activate`.
+   - Default newly created plans to `state: 'approved'`, `revision: 1`, `followups: []`.
+   - Keep `'draft'` in `PLAN_STATES` and `PlanState` (`src/shared/plan.ts`) for backwards-compatible reading of legacy plan files on disk.
+
+2. **Legacy `draft` promotion & busy-check ordering (`src/main/pipeline/plan/planService.ts`):**
+   - In `activate(projectPath, planId)`:
+     - Accept `plan.state === 'approved' || plan.state === 'draft'` (continue rejecting `done` and `dropped`).
+     - Verify the current active plan's autopilot is not working **before** mutating any file on disk.
+     - If `plan.state === 'draft'`, promote it on disk to `{ ...plan, state: 'approved', revision: plan.revision + 1 }` before setting it active.
+   - In `run(projectPath, options)`:
+     - If an active legacy plan on disk is in `state === 'draft'`, promote it to `{ ...plan, state: 'approved', revision: plan.revision + 1 }` (after passing `runRefusal`, active-op, and active-run checks) rather than refusing to run.
+
+3. **Remove `plan_approve` & upgrade `plan_create` (`src/main/pipeline/mcp/planTools.ts`, `src/main/pipeline/mcp/tools.ts`):**
+   - Remove the `plan_approve` tool completely from `buildPlanTools()` (no hidden alias).
+   - Update `plan_create`:
+     - Description: instruct the Strategist that the plan is created ready to use (`state: "approved"`), to show it to the user before calling `plan_run`, and explain `activate`.
+     - Add optional `activate?: boolean` to `inputSchema` (validate strictly as boolean when provided; strip before calling `plans().create()`).
+     - Default activation behavior when `activate` is omitted: activate automatically if no plan is currently active (`!plans().snapshot(projectPath).activeId`), otherwise leave `active: false`.
+     - **Partial-success safety:** after `plans().create()` succeeds, wrap `plans().activate()` in `try/catch`; if activation fails (e.g., another plan's autopilot is busy), return a **non-error** JSON result `{ id, state, revision, tasks, active: false, activateError }` so the caller does not blindly retry `plan_create` and hit a duplicate-ID failure.
+     - On normal success, return pure JSON `{ id, state, revision, tasks, active }`.
+   - Update `ORCHESTRATOR_RULES` in `src/main/pipeline/mcp/tools.ts` to remove references to approving plans before activation.
+
+4. **Desktop & Remote UI + Documentation (`PlanView.tsx`, `pipelinePage.ts`, `plan-guide.md`, `plan-mode-spec.md`):**
+   - In `src/renderer/src/components/pipeline/PlanView.tsx` and `src/main/remote/pipelinePage.ts`:
+     - Remove the `Approve` button for plans; show `Activate` for both `approved` and legacy `draft` plans in the other-plans list (activating a legacy `draft` auto-promotes it), and allow `Run plan` when an active plan is `approved` or legacy `draft`.
+   - Update `resources/docs/plan-guide.md` and `docs/plan-mode-spec.md` to remove `plan_approve`, document `plan_create` defaulting to `approved` with optional `activate`, keep the instruction to show the plan to the user before `plan_run`, and note backwards-compatible auto-promotion of legacy `draft` files on activation.
+   - Update existing unit/live tests (`planFile.test.ts`, `planService.test.ts`, `planTools.test.ts`, `tools.test.ts`, `plan.live.test.ts`, `orchestratorPersistence.live.test.ts`) and add regression tests for: `newPlan()` field whitelisting, `plan_create` pure JSON + default/explicit `activate` + partial-success `activateError`, legacy `draft` promotion ordering against busy autopilot, and `plan_approve` removal.
+
+---
+
+## 6. Future Rolling-Horizon Slices (Milestones — Expanded from Ground Truth)
+
 - **Slice 4 (`slice-4-consolidate-and-rename`, milestone):**
   - Consolidate prose guides (`aide`, `pipeline`, `plan`, `toolbar`, `viewer`) into `aide_guide(topic)` with feature-filtered topic enum and deferred-discovery keywords (keeping `pipeline_schema` and `pipeline_validate` separate); trim `view_show` and `pipeline_hello` descriptions.
   - Merge `pipeline_runs` into `pipeline_status(runId?, recentLimit?)` (up to 20, works during active runs).

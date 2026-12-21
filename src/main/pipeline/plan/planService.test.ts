@@ -161,7 +161,6 @@ function approvedPlan(fx: Fixture, overrides: Record<string, unknown> = {}): voi
       { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
     ]
   })
-  fx.plans.approve(fx.dir, 'p')
   fx.plans.activate(fx.dir, 'p')
 }
 
@@ -179,18 +178,129 @@ async function call(fx: Fixture, name: string, args: Record<string, unknown> = {
 }
 
 describe('plan lifecycle', () => {
-  it('a draft cannot be activated; one plan is active and activating starts nothing', () => {
+  it('newly created plans are approved; one plan is active and activating starts nothing; done and dropped cannot be activated', () => {
     const fx = fixture()
-    fx.plans.create(fx.dir, { id: 'a', title: 'A', tasks: [] })
-    fx.plans.create(fx.dir, { id: 'b', title: 'B', tasks: [] })
-    expect(() => fx.plans.activate(fx.dir, 'a')).toThrow('only an approved plan')
-    fx.plans.approve(fx.dir, 'a')
-    fx.plans.approve(fx.dir, 'b')
+    const a = fx.plans.create(fx.dir, { id: 'a', title: 'A', tasks: [] })
+    const b = fx.plans.create(fx.dir, { id: 'b', title: 'B', tasks: [] })
+    expect(a.state).toBe('approved')
+    expect(b.state).toBe('approved')
     fx.plans.activate(fx.dir, 'a')
     fx.plans.activate(fx.dir, 'b')
     expect(fx.plans.snapshot(fx.dir).activeId).toBe('b')
     expect(fx.plans.snapshot(fx.dir).autopilot).toBeNull()
     expect(fx.orchestratorPrompts).toHaveLength(0)
+
+    for (const state of ['done', 'dropped'] as const) {
+      writeFileSync(
+        join(fx.dir, 'aide', 'plans', `p-${state}.json`),
+        JSON.stringify({ id: `p-${state}`, title: state, state, revision: 2, tasks: [], followups: [] }, null, 2) + '\n'
+      )
+      expect(() => fx.plans.activate(fx.dir, `p-${state}`)).toThrow(`Plan "p-${state}" is ${state}`)
+    }
+  })
+
+  it('activate() checks busy autopilot before mutating disk and auto-promotes legacy draft plans with a revision bump', async () => {
+    const fx = fixture()
+    let releaseImplement!: () => void
+    fx.holdImplement = new Promise<void>((resolve) => { releaseImplement = resolve })
+    approvedPlan(fx)
+
+    const draftPath = join(fx.dir, 'aide', 'plans', 'legacy.json')
+    writeFileSync(
+      draftPath,
+      JSON.stringify({ id: 'legacy', title: 'Legacy draft', state: 'draft', revision: 3, tasks: [], followups: [] }, null, 2) + '\n'
+    )
+
+    await fx.plans.run(fx.dir)
+    await until(() => fx.plans.snapshot(fx.dir).autopilot?.status === 'running')
+
+    // Busy autopilot must fail BEFORE mutating the legacy draft on disk.
+    expect(() => fx.plans.activate(fx.dir, 'legacy')).toThrow('is working; plan_pause it first')
+    const untouched = JSON.parse(readFileSync(draftPath, 'utf8')) as PlanFile
+    expect(untouched.state).toBe('draft')
+    expect(untouched.revision).toBe(3)
+    expect(fx.plans.snapshot(fx.dir).activeId).toBe('p')
+
+    // Once the active plan is paused and idle/held, activating legacy draft promotes it and increments revision.
+    fx.plans.pause(fx.dir, 'p')
+    releaseImplement()
+    await until(() => fx.plans.snapshot(fx.dir).autopilot?.status === 'held')
+
+    fx.plans.activate(fx.dir, 'legacy')
+    const promoted = JSON.parse(readFileSync(draftPath, 'utf8')) as PlanFile
+    expect(promoted.state).toBe('approved')
+    expect(promoted.revision).toBe(4)
+    expect(fx.plans.snapshot(fx.dir).activeId).toBe('legacy')
+  })
+
+  it('activate() also checks busy autopilot on same-ID activation of an active legacy draft without mutating disk', () => {
+    const fx = fixture()
+    mkdirSync(join(fx.dir, 'aide', 'plans'), { recursive: true })
+    mkdirSync(join(fx.dir, '.aide', 'plans', 'same-draft'), { recursive: true })
+    const draftPath = join(fx.dir, 'aide', 'plans', 'same-draft.json')
+    writeFileSync(
+      draftPath,
+      JSON.stringify({ id: 'same-draft', title: 'Active legacy draft', state: 'draft', revision: 5, tasks: [], followups: [] }, null, 2) + '\n'
+    )
+    writeFileSync(join(fx.dir, '.aide', 'plans', 'active.json'), JSON.stringify({ planId: 'same-draft' }))
+    writeFileSync(
+      join(fx.dir, '.aide', 'plans', 'same-draft', 'autopilot.json'),
+      JSON.stringify({
+        planId: 'same-draft',
+        status: 'deciding',
+        task: null,
+        runId: null,
+        lastCommits: {},
+        unreviewed: 0,
+        attention: null,
+        pending: null,
+        decisions: 1,
+        lastEventId: 0,
+        updatedAt: '2026-12-21T10:00:00.000Z'
+      })
+    )
+
+    expect(() => fx.plans.activate(fx.dir, 'same-draft')).toThrow('The autopilot of plan "same-draft" is working; plan_pause it first.')
+    const untouched = JSON.parse(readFileSync(draftPath, 'utf8')) as PlanFile
+    expect(untouched.state).toBe('draft')
+    expect(untouched.revision).toBe(5)
+  })
+
+  it('run() handles active legacy draft plans cleanly and only promotes after passing refusal and busy checks', async () => {
+    let refusal: string | null = 'Pipelines are turned off in Settings.'
+    const fx = fixture({ runRefusal: () => refusal })
+    mkdirSync(join(fx.dir, 'aide', 'plans'), { recursive: true })
+    mkdirSync(join(fx.dir, '.aide', 'plans'), { recursive: true })
+    const draftPath = join(fx.dir, 'aide', 'plans', 'legacy-run.json')
+    writeFileSync(
+      draftPath,
+      JSON.stringify({
+        id: 'legacy-run',
+        title: 'Legacy active draft',
+        state: 'draft',
+        revision: 2,
+        orchestrator: { cli: 'claude-code', prompt: 'CHECK-THIS' },
+        tasks: [{ id: 'one', title: 'First', status: 'pending', machine: 'feature' }],
+        followups: []
+      }, null, 2) + '\n'
+    )
+    writeFileSync(join(fx.dir, '.aide', 'plans', 'active.json'), JSON.stringify({ planId: 'legacy-run' }))
+
+    // Refused run must NOT mutate the legacy draft on disk.
+    await expect(fx.plans.run(fx.dir)).rejects.toThrow('Pipelines are turned off')
+    const beforeRun = JSON.parse(readFileSync(draftPath, 'utf8')) as PlanFile
+    expect(beforeRun.state).toBe('draft')
+    expect(beforeRun.revision).toBe(2)
+
+    // Once allowed, run() auto-promotes the active legacy draft and walks the plan cleanly.
+    refusal = null
+    await fx.plans.run(fx.dir)
+    const afterStart = JSON.parse(readFileSync(draftPath, 'utf8')) as PlanFile
+    expect(afterStart.state).toBe('approved')
+    expect(afterStart.revision).toBe(3)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+    const finished = JSON.parse(readFileSync(draftPath, 'utf8')) as PlanFile
+    expect(finished.state).toBe('done')
   })
 
   it('refuses an edit on an old revision, and names the current one', () => {
@@ -500,36 +610,84 @@ describe('runs outside the plan', () => {
 })
 
 describe('tools', () => {
-  it('creates, approves, activates, edits and reports a plan', async () => {
+  it('creates approved plans with default/explicit activate, edits, reports, and removes plan_approve', async () => {
     const fx = fixture()
     expect(JSON.parse((await call(fx, 'plan_list')).text)).toEqual({ plans: [] })
     expect((await call(fx, 'plan_guide')).text).toBe('guide')
-    expect((await call(fx, 'plan_create', { id: 'p', title: 'P', tasks: [{ id: 'a', title: 'A', machine: 'feature' }] })).text).toContain('draft')
+    const created = await call(fx, 'plan_create', { id: 'p', title: 'P', tasks: [{ id: 'a', title: 'A', machine: 'feature' }] })
+    expect(created.isError).toBeUndefined()
+    expect(JSON.parse(created.text)).toEqual({ id: 'p', state: 'approved', revision: 1, tasks: 1, active: true })
     const invalid = await call(fx, 'plan_create', { id: 'q', title: 'Q', tasks: [{ id: 'a', title: 'A', after: ['z'] }] })
     expect(invalid.isError).toBe(true)
     expect(existsSync(join(fx.dir, 'aide', 'plans', 'q.json'))).toBe(false)
-    expect((await call(fx, 'plan_activate', { planId: 'p' })).isError).toBe(true)
-    await call(fx, 'plan_approve', { planId: 'p' })
+    // plan_approve is completely removed (no hidden alias).
+    const approveResp = await fx.server.handle(
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'plan_approve', arguments: { planId: 'p' } } },
+      { projectPath: fx.dir, connectionId: 'c', tabId: null }
+    ) as { error?: { message: string } }
+    expect(approveResp.error?.message).toContain('Unknown tool')
+    // Second plan without explicit activate stays inactive because p is active.
+    const second = await call(fx, 'plan_create', { id: 'p2', title: 'P2', tasks: [{ id: 'x', title: 'X' }] })
+    expect(second.isError).toBeUndefined()
+    expect(JSON.parse(second.text)).toEqual({ id: 'p2', state: 'approved', revision: 1, tasks: 1, active: false })
     expect(JSON.parse((await call(fx, 'plan_activate', { planId: 'p' })).text)).toEqual({ ok: true, planId: 'p' })
     expect(JSON.parse((await call(fx, 'plan_list')).text)).toEqual({
-      plans: [expect.objectContaining({ id: 'p', title: 'P', state: 'approved', active: true })]
+      plans: expect.arrayContaining([
+        expect.objectContaining({ id: 'p', title: 'P', state: 'approved', active: true }),
+        expect.objectContaining({ id: 'p2', title: 'P2', state: 'approved', active: false })
+      ])
     })
-    const edited = JSON.parse((await call(fx, 'plan_edit', { baseRevision: 2, ops: [{ op: 'add', task: { id: 'b', title: 'B' } }] })).text)
-    expect(edited.revision).toBe(3)
+    const edited = JSON.parse((await call(fx, 'plan_edit', { baseRevision: 1, ops: [{ op: 'add', task: { id: 'b', title: 'B' } }] })).text)
+    expect(edited.revision).toBe(2)
     expect(edited.changed).toEqual([expect.objectContaining({ id: 'b' })])
-    const conflict = await call(fx, 'plan_edit', { baseRevision: 2, ops: [{ op: 'drop', id: 'b', reason: 'stale' }] })
+    const conflict = await call(fx, 'plan_edit', { baseRevision: 1, ops: [{ op: 'drop', id: 'b', reason: 'stale' }] })
     expect(conflict.isError).toBe(true)
     expect(JSON.parse(conflict.text)).toEqual({
-      error: expect.stringContaining('revision 3'),
+      error: expect.stringContaining('revision 2'),
       code: 'revision_conflict',
-      expectedRevision: 2,
-      currentRevision: 3
+      expectedRevision: 1,
+      currentRevision: 2
     })
     const status = JSON.parse((await call(fx, 'plan_status')).text)
-    expect(status).toMatchObject({ id: 'p', active: true, done: 0, total: 2, next: 'a', revision: 3 })
+    expect(status).toMatchObject({ id: 'p', active: true, done: 0, total: 2, next: 'a', revision: 2 })
     expect(JSON.parse((await call(fx, 'plan_get', { taskId: 'b' })).text).title).toBe('B')
     expect(JSON.parse((await call(fx, 'plan_pause')).text)).toEqual({ ok: true, outcome: 'not_running' })
     expect((await call(fx, 'plan_run')).isError).toBe(true) // no orchestrator prompt yet
+  })
+
+  it('plan_create with activate: true returns non-error partial-success JSON when another plan autopilot is busy', async () => {
+    const fx = fixture()
+    let releaseImplement!: () => void
+    fx.holdImplement = new Promise<void>((resolve) => { releaseImplement = resolve })
+    approvedPlan(fx)
+
+    await fx.plans.run(fx.dir)
+    await until(() => fx.plans.snapshot(fx.dir).autopilot?.status === 'running')
+
+    const created = await call(fx, 'plan_create', {
+      id: 'next-plan',
+      title: 'Next Plan',
+      tasks: [{ id: 't1', title: 'Task 1' }],
+      activate: true
+    })
+    expect(created.isError).toBeUndefined()
+    expect(JSON.parse(created.text)).toEqual({
+      id: 'next-plan',
+      state: 'approved',
+      revision: 1,
+      tasks: 1,
+      active: false,
+      activateError: expect.stringContaining('is working; plan_pause it first')
+    })
+    // Created file exists on disk without persisting `activate`.
+    const onDisk = readFileSync(join(fx.dir, 'aide', 'plans', 'next-plan.json'), 'utf8')
+    expect(onDisk).not.toContain('"activate"')
+    expect(JSON.parse(onDisk)).toMatchObject({ id: 'next-plan', state: 'approved', revision: 1 })
+    expect(fx.plans.snapshot(fx.dir).activeId).toBe('p')
+
+    fx.plans.pause(fx.dir, 'p')
+    releaseImplement()
+    await until(() => fx.plans.snapshot(fx.dir).autopilot?.status === 'held')
   })
 
   it('pipeline_wait without runId covers the plan, and a timeout gives flat JSON with state', async () => {
@@ -1260,7 +1418,6 @@ describe('hardening: orchestrator races & pre-apply freshness', () => {
     const fx = fixture()
     approvedPlan(fx)
     fx.plans.create(fx.dir, { id: 'q', title: 'Q', tasks: [{ id: 'a', title: 'A', machine: 'feature' }] })
-    fx.plans.approve(fx.dir, 'q')
     const held = holdOrchestrator(fx)
 
     const settled = nextSettled(fx)

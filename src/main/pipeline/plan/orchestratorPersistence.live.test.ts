@@ -206,7 +206,6 @@ describe.skipIf(!claude && !codex && !antigravity)('persistent Orchestrator shif
         { id: 'verify', title: 'Verify greeting artifact', machine: 'machine-b', after: ['create'], spec: 'docs/spec.md', acceptance: ['Write report.md with strict verification'] }
       ]
     })
-    plans.approve(dir, 'persist-demo')
     plans.activate(dir, 'persist-demo')
     await plans.run(dir)
 

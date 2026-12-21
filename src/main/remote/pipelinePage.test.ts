@@ -158,4 +158,13 @@ describe('makePipelineHtml', () => {
     expect(script).toContain('formatPlanProgress(active.done, active.total, active.milestones)')
     expect(script).toContain('planProgressPercent(active.done, active.total, active.milestones)')
   })
+
+  it('removes the plan Approve button and allows Activate/Run on both approved and legacy draft plans', () => {
+    const html = makePipelineHtml(4100, 'proj', 'Project')
+    const script = inlineScripts(html)[0]
+    expect(script).not.toContain("planControl('approve'")
+    expect(script).toContain("if (p.state === 'approved' || p.state === 'draft')")
+    expect(script).toContain("planControl('activate', { planId: p.id })")
+    expect(script).toContain("if (active.status === 'idle' && (active.state === 'approved' || active.state === 'draft'))")
+  })
 })

@@ -125,18 +125,35 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
     },
     {
       name: 'plan_create',
-      description: 'Create a plan as a draft in aide/plans/<id>.json. The user approves it (plan_approve, or the plan tab) before it can be activated.',
+      description: 'Create a plan in aide/plans/<id>.json, ready to use (state "approved"). Show it to the user before calling plan_run. Optional "activate" controls activation (defaults to true when no plan is currently active, false otherwise).',
       inputSchema: OBJECT({
         id: { type: 'string' },
         title: { type: 'string' },
         goal: { type: 'string' },
         spec: { type: 'string', description: 'The document that describes the intent of the whole plan; the Orchestrator reads it for the big picture.' },
         orchestrator: ORCHESTRATOR_SCHEMA,
-        tasks: { type: 'array', items: TASK_SCHEMA }
+        tasks: { type: 'array', items: TASK_SCHEMA },
+        activate: { type: 'boolean', description: 'Activate this plan immediately. Defaults to true when no plan is currently active, false otherwise.' }
       }, ['id', 'title', 'tasks']),
       handler: guarded((args, { projectPath }) => {
-        const plan = plans().create(projectPath, args)
-        return ok(`Plan ${plan.id} created as a draft, revision ${plan.revision}, ${plan.tasks.length} task(s). Show it to the user; plan_approve once they agree.`)
+        if (args.activate !== undefined && typeof args.activate !== 'boolean') {
+          return fail('"activate" must be a boolean.')
+        }
+        const { activate, ...createInput } = args
+        const service = plans()
+        const hadActive = activate === undefined ? Boolean(service.snapshot?.(projectPath)?.activeId) : false
+        const plan = service.create(projectPath, createInput)
+        const shouldActivate = activate ?? !hadActive
+        if (!shouldActivate) {
+          return ok(JSON.stringify({ id: plan.id, state: plan.state, revision: plan.revision, tasks: plan.tasks.length, active: false }))
+        }
+        try {
+          service.activate(projectPath, plan.id)
+          return ok(JSON.stringify({ id: plan.id, state: plan.state, revision: plan.revision, tasks: plan.tasks.length, active: true }))
+        } catch (err) {
+          const activateError = err instanceof Error ? err.message : String(err)
+          return ok(JSON.stringify({ id: plan.id, state: plan.state, revision: plan.revision, tasks: plan.tasks.length, active: false, activateError }))
+        }
       })
     },
     {
@@ -173,17 +190,8 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       })
     },
     {
-      name: 'plan_approve',
-      description: 'Move a draft to approved, once the user has agreed to it.',
-      inputSchema: OBJECT({ planId: PLAN_ID }),
-      handler: guarded((args, { projectPath }) => {
-        plans().approve(projectPath, optional(args.planId))
-        return ok('Approved.')
-      })
-    },
-    {
       name: 'plan_activate',
-      description: 'Make an approved plan the active one: the one views show and plan_run walks. Starts nothing. Other plans keep their progress. Refused while the autopilot of the current plan is working.',
+      description: 'Make a plan the active one: the one views show and plan_run walks. Starts nothing. Other plans keep their progress. Auto-promotes legacy draft plans to approved; refuses done or dropped plans, or while the current plan\'s autopilot is working.',
       inputSchema: OBJECT({ planId: { type: 'string' } }, ['planId']),
       handler: guarded((args, { projectPath }) => {
         const planId = String(args.planId)

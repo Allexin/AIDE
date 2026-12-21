@@ -17,8 +17,40 @@ function plan(): PlanFile {
 describe('plan validation', () => {
   it('fills the defaults of a new plan', () => {
     const created = plan()
-    expect(created).toMatchObject({ state: 'draft', revision: 1, followups: [] })
+    expect(created).toMatchObject({ state: 'approved', revision: 1, followups: [] })
     expect(created.tasks[0].status).toBe('pending')
+  })
+
+  it('whitelists creation fields, ignores state/revision/followups overrides and activate, and keeps legacy draft readable', () => {
+    const created = newPlan({
+      id: 'p',
+      title: 'P',
+      goal: 'Ship it',
+      spec: 'docs/spec.md',
+      state: 'done',
+      revision: 42,
+      followups: [{ id: 'f1', text: 'injected', from: 'a', at: '2026-01-01T00:00:00.000Z' }],
+      activate: true,
+      unknownTopLevel: 'ignored',
+      tasks: [{ id: 'a', title: 'A' }]
+    })
+    expect(created).toMatchObject({
+      id: 'p',
+      title: 'P',
+      goal: 'Ship it',
+      spec: 'docs/spec.md',
+      state: 'approved',
+      revision: 1,
+      followups: []
+    })
+    expect('activate' in (created as unknown as Record<string, unknown>)).toBe(false)
+    expect('unknownTopLevel' in (created as unknown as Record<string, unknown>)).toBe(false)
+    const serialized = serializePlan(created)
+    expect(serialized).not.toContain('"activate"')
+    expect(serialized).not.toContain('"unknownTopLevel"')
+
+    // Legacy draft plans on disk remain valid and readable.
+    expect(planProblems({ id: 'legacy', title: 'Legacy', state: 'draft', revision: 1, tasks: [], followups: [] })).toEqual([])
   })
 
   it('refuses what cannot be walked', () => {

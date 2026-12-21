@@ -723,11 +723,7 @@ ${HISTORY_STYLE}
       planView.plans.filter(function(p) { return !p.active }).forEach(function(p) {
         var line = el('div', 'followup')
         line.textContent = (p.title || p.id) + (p.state ? ' · ' + p.state + ' · ' + formatPlanProgress(p.done, p.total, p.milestones) : '') + (p.error ? ' · ' + p.error : '') + ' '
-        if (p.state === 'draft') {
-          var approve = el('button', 'chip', 'Approve')
-          approve.addEventListener('click', function() { planControl('approve', { planId: p.id }) })
-          line.appendChild(approve)
-        } else if (p.state === 'approved') {
+        if (p.state === 'approved' || p.state === 'draft') {
           var activate = el('button', 'chip', 'Activate')
           activate.addEventListener('click', function() { planControl('activate', { planId: p.id }) })
           line.appendChild(activate)
@@ -756,7 +752,7 @@ ${HISTORY_STYLE}
         pause.addEventListener('click', function() { planControl('pause') })
         controls.appendChild(pause)
       }
-      if (active.status === 'idle' && active.state === 'approved') {
+      if (active.status === 'idle' && (active.state === 'approved' || active.state === 'draft')) {
         var start = el('button', 'btn primary', 'Run the plan')
         start.addEventListener('click', function() { planControl('run') })
         controls.appendChild(start)

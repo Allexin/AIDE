@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { afterEach, describe, it, expect, vi } from 'vitest'
-import { AIDE_WORK_INSTRUCTION, CODEX_SESSION_CONTEXT_TOOL, SHORT_CACHE_TEXT, buildPipelineTools, codexDiscoveryCue, codexSessionContextText, codexSessionStartHookOutput, serverInstructions } from './tools'
+import { AIDE_WORK_INSTRUCTION, CODEX_SESSION_CONTEXT_TOOL, ORCHESTRATOR_RULES, SHORT_CACHE_TEXT, buildPipelineTools, codexDiscoveryCue, codexSessionContextText, codexSessionStartHookOutput, serverInstructions } from './tools'
 import { McpServer, type ToolContext } from './protocol'
 import { pipelineEvents } from '../events'
 import { orchestrators } from '../orchestrators'
@@ -890,5 +890,22 @@ describe('pure JSON contracts, flat pipeline_wait & cursors (§4.2)', () => {
       uncommitted: ['src/a.ts (modified)'],
       clean: false
     })
+  })
+
+  it('ORCHESTRATOR_RULES drops plan approval step and buildPipelineTools exposes no plan_approve alias', async () => {
+    const joined = ORCHESTRATOR_RULES.join(' ')
+    expect(joined).toContain('plan_create')
+    expect(joined).not.toContain('once approved')
+    expect(joined).not.toContain('plan_approve')
+
+    const tools = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', plans: {} as never }))
+    expect(tools.some((t) => t.name === 'plan_approve')).toBe(false)
+
+    const server = new McpServer({ name: 'aide', version: '1.0', instructions: '' }, () => tools)
+    const response = await server.handle(
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'plan_approve', arguments: {} } },
+      { projectPath: '/p', connectionId: 'c1', tabId: null }
+    ) as { error?: { code: number; message: string } }
+    expect(response.error?.message).toContain('Unknown tool')
   })
 })

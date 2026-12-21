@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AutopilotState, JournalEntry, PlanFile, PlanSnapshot } from '../../../../shared/plan'
-import { decisionShiftMetaFromSnapshot, planNeedsAttention, planSensorTitle, taskRowVisual } from './PlanView'
+import { canActivatePlanState, decisionShiftMetaFromSnapshot, planNeedsAttention, planSensorTitle, taskRowVisual } from './PlanView'
 
 function makePlan(persistent?: boolean): PlanFile {
   return {
@@ -124,5 +124,14 @@ describe('milestone Desktop UI helpers', () => {
       color: '#666',
       emptyHint: 'Not started yet.'
     })
+  })
+
+  it('allows Activate and Run plan on both approved plans and legacy draft plans, rejecting done and dropped', () => {
+    expect(canActivatePlanState('approved')).toBe(true)
+    expect(canActivatePlanState('draft')).toBe(true)
+    expect(canActivatePlanState('done')).toBe(false)
+    expect(canActivatePlanState('dropped')).toBe(false)
+    expect(canActivatePlanState(null)).toBe(false)
+    expect(canActivatePlanState(undefined)).toBe(false)
   })
 })

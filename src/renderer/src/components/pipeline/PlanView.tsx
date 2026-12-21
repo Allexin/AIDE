@@ -35,7 +35,12 @@ const TASK_COLOR: Record<PlanTask['status'], string> = { pending: '#666', done: 
 const buttonStyle: React.CSSProperties = { background: '#3c3c3c', color: '#ccc', border: '1px solid #555', borderRadius: 3, padding: '3px 10px', fontSize: 12, cursor: 'pointer' }
 const primaryStyle: React.CSSProperties = { ...buttonStyle, background: '#0e639c', color: '#fff', borderColor: '#0e639c' }
 
-type Control = (action: 'run' | 'pause' | 'approve' | 'activate', options?: { planId?: string; note?: string }) => Promise<void>
+type Control = (action: 'run' | 'pause' | 'activate', options?: { planId?: string; note?: string }) => Promise<void>
+
+/** Whether a plan in this state can be activated or started (approved plans and legacy drafts). */
+export function canActivatePlanState(state: PlanFile['state'] | null | undefined): boolean {
+  return state === 'approved' || state === 'draft'
+}
 
 function clock(iso: string): string {
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -104,8 +109,7 @@ export function PlanPanel(): React.ReactElement | null {
       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.plan?.title ?? entry.id}</span>
       {entry.plan && <span style={{ color: '#666', flexShrink: 0 }}>{entry.plan.state} · {formatPlanProgress(planProgress(entry.plan))}</span>}
       {entry.error && <span style={{ color: '#f48771' }} title={entry.error}>invalid file</span>}
-      {entry.plan?.state === 'draft' && <button style={{ ...buttonStyle, marginLeft: 'auto' }} onClick={() => void control('approve', { planId: entry.id })}>Approve</button>}
-      {entry.plan?.state === 'approved' && <button style={{ ...buttonStyle, marginLeft: 'auto' }} onClick={() => void control('activate', { planId: entry.id })}>Activate</button>}
+      {canActivatePlanState(entry.plan?.state) && <button style={{ ...buttonStyle, marginLeft: 'auto' }} onClick={() => void control('activate', { planId: entry.id })}>Activate</button>}
     </div>)}
   </div>
 }
@@ -127,8 +131,7 @@ function ActivePlan({ plan, journal, auto, control }: { plan: PlanFile; journal:
     <div style={{ height: 3, margin: '0 10px 6px', background: '#333' }}><div style={{ height: '100%', width: `${planProgressPercent(progress)}%`, background: '#4ec9b0' }} /></div>
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '0 10px 6px' }}>
       {(status === 'deciding' || status === 'running') && <button style={buttonStyle} title="Hold the plan after the running step" onClick={() => void control('pause')}>Pause plan</button>}
-      {status === 'idle' && plan.state === 'approved' && <button style={{ ...primaryStyle, ...(canRun ? {} : { opacity: 0.5, cursor: 'default' }) }} disabled={!canRun} title={canRun ? undefined : PLAN_RUN_OFF_TEXT} onClick={() => void control('run')}>Run plan</button>}
-      {plan.state === 'draft' && <button style={primaryStyle} onClick={() => void control('approve', { planId: plan.id })}>Approve</button>}
+      {status === 'idle' && canActivatePlanState(plan.state) && <button style={{ ...primaryStyle, ...(canRun ? {} : { opacity: 0.5, cursor: 'default' }) }} disabled={!canRun} title={canRun ? undefined : PLAN_RUN_OFF_TEXT} onClick={() => void control('run')}>Run plan</button>}
       {status === 'deciding' && auto && auto.decisions > 0 && <button style={buttonStyle} onClick={() => show({ kind: 'decision', planId: plan.id, number: auto.decisions })}>Orchestrator transcript</button>}
       {auto?.answering && <button style={buttonStyle} title={`The Orchestrator answers the ${auto.answering.kind} escalation at ${auto.answering.node}`} onClick={() => show({ kind: 'decision', planId: plan.id, number: auto.answering!.decision })}>Orchestrator answering</button>}
     </div>

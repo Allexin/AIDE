@@ -46,7 +46,6 @@ describe.skipIf(!live)('plan autopilot end to end (live)', () => {
         { id: 'note', title: 'Note file', machine: TINY_FEATURE.id, after: ['greeting'], acceptance: ['Create a file note.txt in the repository root containing exactly the text: greeting added. Do not change greeting.txt.'] }
       ]
     })
-    plans.approve(ws.repo, 'greet')
     plans.activate(ws.repo, 'greet')
     await plans.run(ws.repo)
 

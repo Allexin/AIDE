@@ -65,9 +65,20 @@ describe('plan MCP tool schemas', () => {
     expect(opProps?.task?.properties?.milestone).toMatchObject({ type: 'boolean' })
     expect(opProps?.into?.items?.properties?.milestone).toMatchObject({ type: 'boolean' })
   })
+  it('exposes optional boolean activate on plan_create and removes plan_approve completely', () => {
+    const tools = buildPlanTools(() => ({
+      waitAfter: dummyWait,
+      lastEvent: () => 0
+    }))
+    expect(tools.find((t) => t.name === 'plan_approve')).toBeUndefined()
+    const createTool = tools.find((t) => t.name === 'plan_create')!
+    expect(createTool.description).toContain('approved')
+    expect(createTool.description).toContain('plan_run')
+    expect((createTool.inputSchema as SchemaObj).properties?.activate).toMatchObject({ type: 'boolean' })
+  })
 })
 
-describe('plan MCP tool pure JSON contracts (§4.2)', () => {
+describe('plan MCP tool pure JSON contracts (§4.2 & §5)', () => {
   const ctx: ToolContext = { projectPath: '/projects/plan-json', connectionId: 'c1', tabId: null, clientInfo: null }
 
   it('plan_list returns { plans: [] } when empty and { plans: [...] } when populated', async () => {
@@ -169,5 +180,74 @@ describe('plan MCP tool pure JSON contracts (§4.2)', () => {
     const okEdit = await tool.handler({ baseRevision: 4, ops: [{ op: 'drop', id: 't1', reason: 'done' }] }, ctx)
     expect(okEdit.isError).toBeUndefined()
     expect(JSON.parse(okEdit.text)).toEqual({ revision: 5, changed: [] })
+  })
+
+  it('plan_create validates activate, strips it from create(), defaults activation when none active, and returns non-error partial-success JSON', async () => {
+    let activeId: string | null = null
+    let activateErr: Error | null = null
+    const create = vi.fn((_p: string, input: Record<string, unknown>) => ({
+      id: String(input.id),
+      title: String(input.title),
+      state: 'approved',
+      revision: 1,
+      tasks: Array.isArray(input.tasks) ? input.tasks : [],
+      followups: []
+    }))
+    const activate = vi.fn((_p: string, planId: string) => {
+      if (activateErr) throw activateErr
+      activeId = planId
+    })
+    const tool = buildPlanTools(() => ({
+      plans: {
+        create,
+        activate,
+        snapshot: () => ({ activeId })
+      } as never,
+      waitAfter: dummyWait,
+      lastEvent: () => 0
+    })).find((t) => t.name === 'plan_create')!
+
+    // Invalid activate type is rejected before create().
+    const badActivate = await tool.handler({ id: 'p0', title: 'P0', tasks: [], activate: 'yes' }, ctx)
+    expect(badActivate.isError).toBe(true)
+    expect(badActivate.text).toContain('"activate" must be a boolean')
+    expect(create).not.toHaveBeenCalled()
+
+    // Omitted activate when no plan is active -> auto-activates.
+    const first = await tool.handler({ id: 'p1', title: 'P1', tasks: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] }, ctx)
+    expect(first.isError).toBeUndefined()
+    expect(JSON.parse(first.text)).toEqual({ id: 'p1', state: 'approved', revision: 1, tasks: 2, active: true })
+    expect(create).toHaveBeenCalledWith(ctx.projectPath, { id: 'p1', title: 'P1', tasks: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] })
+    expect(activate).toHaveBeenCalledWith(ctx.projectPath, 'p1')
+
+    // Omitted activate when a plan is already active -> leaves active: false.
+    activate.mockClear()
+    const second = await tool.handler({ id: 'p2', title: 'P2', tasks: [{ id: 'a', title: 'A' }] }, ctx)
+    expect(second.isError).toBeUndefined()
+    expect(JSON.parse(second.text)).toEqual({ id: 'p2', state: 'approved', revision: 1, tasks: 1, active: false })
+    expect(activate).not.toHaveBeenCalled()
+
+    // Explicit activate: false when no plan is active -> leaves active: false and strips activate.
+    activeId = null
+    create.mockClear()
+    const explicitFalse = await tool.handler({ id: 'p3', title: 'P3', tasks: [], activate: false }, ctx)
+    expect(explicitFalse.isError).toBeUndefined()
+    expect(JSON.parse(explicitFalse.text)).toEqual({ id: 'p3', state: 'approved', revision: 1, tasks: 0, active: false })
+    expect(create).toHaveBeenCalledWith(ctx.projectPath, { id: 'p3', title: 'P3', tasks: [] })
+    expect(activate).not.toHaveBeenCalled()
+
+    // Explicit activate: true when activation fails -> non-error JSON with active: false and activateError.
+    activeId = 'p1'
+    activateErr = new Error('The autopilot of plan "p1" is working; plan_pause it first.')
+    const partial = await tool.handler({ id: 'p4', title: 'P4', tasks: [{ id: 'x', title: 'X' }], activate: true }, ctx)
+    expect(partial.isError).toBeUndefined()
+    expect(JSON.parse(partial.text)).toEqual({
+      id: 'p4',
+      state: 'approved',
+      revision: 1,
+      tasks: 1,
+      active: false,
+      activateError: 'The autopilot of plan "p1" is working; plan_pause it first.'
+    })
   })
 })

@@ -25,12 +25,21 @@ planning, leave that mode, then call `plan_create`.
 
 1. Read the project and agree the goal with the user.
 2. Make sure machines exist for the work (`pipeline_list`, `pipeline_guide`).
-3. `plan_create` with the tasks: the plan starts as a draft. Give it a `goal`
-   and, for more than a few tasks, a `spec`: the document that says where the
-   whole plan is going. The Orchestrator reads both with every decision.
-4. Show it to the user. Once they agree: `plan_approve`, `plan_activate`.
-5. `plan_run` with `wait`, or walk it by hand with `pipeline_start` and
-   `planTask`.
+3. `plan_create` with the tasks: the plan is created ready to use
+   (`state: "approved"`). Give it a `goal` and, for more than a few tasks, a
+   `spec`: the document that says where the whole plan is going. The
+   Orchestrator reads both with every decision. Pass `activate: true` or
+   `activate: false` to control activation; when omitted, AIDE activates the
+   new plan automatically if no plan is currently active (otherwise it stays
+   inactive and you can switch later with `plan_activate`). If activation
+   cannot proceed (for example, another plan's autopilot is busy), `plan_create`
+   still succeeds and returns `active: false` with `activateError`.
+4. Show the plan to the user before calling `plan_run`. If another plan was
+   active and you are ready to switch, call `plan_activate`. (Legacy plan files
+   on disk with `state: "draft"` are automatically promoted to `"approved"` on
+   activation or `plan_run`.)
+5. Once they agree: `plan_run` with `wait`, or walk it by hand with
+   `pipeline_start` and `planTask`.
 
 ### Tasks
 

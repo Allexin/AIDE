@@ -141,7 +141,17 @@ export function serializePlan(plan: PlanFile): string {
 /** A new plan from what the Strategist sent to `plan_create`; throws with the problems. */
 export function newPlan(input: Record<string, unknown>): PlanFile {
   const tasks = Array.isArray(input.tasks) ? input.tasks.map((t) => (isObject(t) ? { status: 'pending', ...t } : t)) : input.tasks
-  const plan = { state: 'draft', revision: 1, followups: [], ...input, tasks: tasks ?? [] } as unknown as PlanFile
+  const plan = {
+    id: input.id,
+    title: input.title,
+    ...(input.goal !== undefined ? { goal: input.goal } : {}),
+    ...(input.spec !== undefined ? { spec: input.spec } : {}),
+    state: 'approved',
+    revision: 1,
+    ...(input.orchestrator !== undefined ? { orchestrator: input.orchestrator } : {}),
+    tasks: tasks ?? [],
+    followups: []
+  } as unknown as PlanFile
   const problems = planProblems(plan)
   if (problems.length) throw new Error(`Invalid plan:\n- ${problems.join('\n- ')}`)
   return plan

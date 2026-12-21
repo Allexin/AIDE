@@ -543,7 +543,6 @@ export class PlanService extends EventEmitter {
     try {
       if (action === 'run') await this.run(projectPath, options)
       else if (action === 'pause') this.pause(projectPath, options.planId)
-      else if (action === 'approve') this.approve(projectPath, options.planId)
       else if (action === 'activate') this.activate(projectPath, options.planId ?? '')
       else return 'Unknown control.'
       return null
@@ -596,23 +595,21 @@ export class PlanService extends EventEmitter {
     return { revision: edited.revision, changed: edited.tasks.filter((t) => changed.includes(t.id)) }
   }
 
-  approve(projectPath: string, planId?: string): void {
-    const id = this.resolveId(projectPath, planId)
-    const store = this.store(projectPath)
-    const plan = store.read(id)
-    if (plan.state !== 'draft') throw new Error(`The plan is ${plan.state}, not a draft.`)
-    store.write({ ...plan, state: 'approved', revision: plan.revision + 1 })
-    this.emit('changed', projectPath)
-  }
-
   activate(projectPath: string, planId: string): void {
     const store = this.store(projectPath)
     const plan = store.read(planId)
-    if (plan.state !== 'approved') throw new Error(`Plan "${planId}" is ${plan.state}; only an approved plan can be active.`)
+    if (plan.state !== 'approved' && plan.state !== 'draft') {
+      throw new Error(`Plan "${planId}" is ${plan.state}; done or dropped plans cannot be activated.`)
+    }
     const current = store.activeId()
-    if (current && current !== planId) {
+    if (current) {
       const auto = store.readAutopilot(current)
-      if (this.activeOp.has(projectPath) || (auto && (auto.status === 'deciding' || auto.status === 'running'))) throw new Error(`The autopilot of plan "${current}" is working; plan_pause it first.`)
+      if (this.activeOp.has(projectPath) || (auto && (auto.status === 'deciding' || auto.status === 'running'))) {
+        throw new Error(`The autopilot of plan "${current}" is working; plan_pause it first.`)
+      }
+    }
+    if (plan.state === 'draft') {
+      store.write({ ...plan, state: 'approved', revision: plan.revision + 1 })
     }
     store.setActive(planId)
     this.emit('changed', projectPath)
@@ -696,8 +693,8 @@ export class PlanService extends EventEmitter {
     const id = this.resolveId(projectPath, options.planId)
     const store = this.store(projectPath)
     if (store.activeId() !== id) throw new Error(`Plan "${id}" is not active; plan_activate it first.`)
-    const plan = store.read(id)
-    if (plan.state !== 'approved') throw new Error(`Plan "${id}" is ${plan.state}, not approved.`)
+    let plan = store.read(id)
+    if (plan.state !== 'approved' && plan.state !== 'draft') throw new Error(`Plan "${id}" is ${plan.state}, not approved.`)
     if (!plan.orchestrator) throw new Error(`Plan "${id}" has no orchestrator prompt; add one with plan_edit (op "set").`)
     const activeOp = this.activeOp.get(projectPath)
     if (activeOp) {
@@ -709,6 +706,11 @@ export class PlanService extends EventEmitter {
     }
     const live = this.manager.activeRun(projectPath)
     if (live && !live.isFinal()) throw new Error(`Run ${live.runId} is still ${live.state.status}; the plan continues when it ends${live.state.planAuto ? '' : ' (plan_run then)'}.`)
+
+    if (plan.state === 'draft') {
+      plan = { ...plan, state: 'approved', revision: plan.revision + 1 }
+      store.write(plan)
+    }
 
     const auto = store.readAutopilot(id) ?? emptyAutopilot(id)
     if (options.note?.trim()) store.appendJournal(id, { kind: 'note', at: new Date().toISOString(), text: options.note.trim() })

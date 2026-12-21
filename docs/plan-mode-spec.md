@@ -67,7 +67,11 @@ shown as an error and AIDE refuses to write to it until it is fixed.
 }
 ```
 
-- `state`: `draft | approved | done | dropped`. A draft cannot be activated.
+- `state`: `draft | approved | done | dropped`. Newly created plans (`plan_create`) start in
+  `approved` (ready to use, with optional `activate?: boolean` defaulting to `true` when no plan
+  is active; show the plan to the user before calling `plan_run`). Legacy plan files on disk with
+  `state: "draft"` remain readable and are automatically promoted to `approved` (incrementing
+  `revision`) on `plan_activate` or `plan_run`; `done` and `dropped` plans cannot be activated.
 - Task `status`: `pending | done | blocked | dropped`, with an optional `reason`. Live states
   (running, waiting on a decision) are never in the file: they come from the run.
 - Task `milestone?: boolean`: marks an unexpanded coarse future slice placeholder for
@@ -353,8 +357,8 @@ the remote page show `persistent` (plus active `shift #N · M/K turns` while a s
 alive), and individual Orchestrator journal entries and decision headers show compact shift metadata
 when present (e.g. `shift #2 · turn 3 (resumed)` or `shift #2 · turn 1 (reset: plan revision changed)`).
 The remote pipeline page shows the same above the current run: tasks, their history, the step visits
-of each run, the transcript of any visit and any Orchestrator call, and it can continue, pause,
-approve and activate. Both desktop and remote views render pending milestones with `◇` in `#9cdcfe`,
+of each run, the transcript of any visit and any Orchestrator call, and it can continue, pause
+and activate (including auto-promoting legacy `draft` plans). Both desktop and remote views render pending milestones with `◇` in `#9cdcfe`,
 an inline `milestone` badge, and an expanded slice-expansion hint, treat `milestone` attention as
 non-quiet (`Milestone ready to expand`), format progress with open slices when `milestones > 0`, and
 apply the `99%` progress-bar cap while unexpanded slices remain.

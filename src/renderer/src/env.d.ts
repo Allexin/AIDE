@@ -307,7 +307,7 @@ interface EditorAPI {
   onPipelineMemoryChanged: (cb: () => void) => () => void
   // Plans
   planGet: () => Promise<import('../../shared/plan').PlanSnapshot | null>
-  planControl: (action: 'run' | 'pause' | 'approve' | 'activate', options?: { planId?: string; note?: string; redecide?: boolean }) => Promise<string | null>
+  planControl: (action: 'run' | 'pause' | 'activate', options?: { planId?: string; note?: string; redecide?: boolean }) => Promise<string | null>
   planGetRunSnapshot: (runId: string) => Promise<PipelineRunSnapshot | null>
   planGetDecision: (planId: string, decision: number) => Promise<{ entries: HistoryEntry[]; inputs: import('../../shared/pipelineMachine').AgentInputRecord[]; decision: unknown } | null>
   onPlanSnapshot: (cb: (snapshot: import('../../shared/plan').PlanSnapshot) => void) => () => void
