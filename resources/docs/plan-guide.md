@@ -59,6 +59,37 @@ planning, leave that mode, then call `plan_create`.
 - `checkpoint: true` wakes you after the task. Put one where a wrong turn would
   be expensive: the end of a phase, the first task of a new kind. The Orchestrator
   sees one step at a time and cannot notice a slow drift; you can.
+- `milestone: true` marks an unexpanded future slice placeholder. A milestone
+  must not set `machine`, `params`, or status `done` (`pending`, `blocked`, and
+  `dropped` are valid). When a milestone becomes the next task, AIDE holds with
+  `plan_attention` kind `milestone` without calling the Orchestrator so you
+  inspect ground truth and expand it with `plan_edit` (`split`). Open milestones
+  are counted separately in progress (`done/total (+N slices)`), and the
+  progress bar caps at `99%` while any open milestone remains.
+
+### Rolling-horizon planning (for larger work)
+
+For multi-phase or larger work, avoid planning dozens of fragile leaf tasks up
+front. Use a top-down rolling-horizon workflow:
+
+1. **Stable spec with `Non-Goals` and coarse slices**: write a top-level `spec`
+   document covering the overall goal, acceptance criteria, explicit
+   `Non-Goals` (what stays out of scope), and coarse vertical slices.
+2. **Concrete active slice + future milestones**: expand only the active slice
+   into 3–5 concrete tasks (`machine`, `spec`, `acceptance`). Represent future
+   slices as `milestone: true` tasks (no `machine` or `params`) chained via
+   `after`.
+3. **Ground-truth inspection before `split`**: when `plan_attention` kind
+   `milestone` arrives, read the actual codebase state (files, interfaces,
+   tests, and `followups`), update the spec if reality diverged, expand the
+   milestone with `plan_edit` op `split` (downstream `after` references rewire
+   automatically to the last generated child), and resume with `plan_run`.
+4. **Refusal → Regenerate tail**: if a step reports `plan_wrong` / `blocked`
+   due to a structural mismatch, or the Orchestrator wakes you because codebase
+   reality diverged from the remaining slice, do not patch stale tasks one by
+   one. Regenerate the remaining tail of the active slice atomically in a single
+   `plan_edit` batch (`drop` stale pending tasks with a reason + `add`/`split`
+   fresh tasks grounded in current code).
 
 ### The Orchestrator's prompt
 
@@ -126,8 +157,9 @@ and in-run escalations:
   settings change, the plan's `spec` file changes on disk, the task `phase`
   changes, `maxTurns` or `idleTtlMin` is reached, the CLI account switches or
   cannot be verified, the plan holds (`checkpoint`, `review_due`, `wake`,
-  `shadow`, `paused`, `outside_run`, `run_failed`, `orchestrator_failed`,
-  `stuck`, `finished`), `plan_run` runs with `redecide: true` or a superseded
+  `milestone`, `shadow`, `paused`, `outside_run`, `run_failed`,
+  `orchestrator_failed`, `stuck`, `finished`), `plan_run` runs with
+  `redecide: true` or a superseded
   shadow decision, a prior call crashed in flight, or a call outcome is
   discarded (cancelled, lost escalation race, rejected answer, stale decision,
   or mid-call account switch — discarded turns never overwrite `shiftNote`). If
@@ -146,8 +178,9 @@ checking: wait again. These reach you:
 | `escalation` | A decision inside a run: `pipeline_answer`, as always. One the Orchestrator passed on has `orchestrator` with its reason and proposal (`wouldAnswer` in shadow mode) |
 | `run_paused`, `run_stopped` | As always; the plan goes on when the run ends |
 
-`plan_attention` kinds: `wake` (the Orchestrator asks for you), `run_failed`,
-`checkpoint`, `review_due`, `no_machine`, `stuck`, `orchestrator_failed`, `shadow`,
+`plan_attention` kinds: `wake` (the Orchestrator asks for you), `milestone` (an
+unexpanded slice is ready to inspect and expand), `run_failed`, `checkpoint`,
+`review_due`, `no_machine`, `stuck`, `orchestrator_failed`, `shadow`,
 `finished`.
 
 ## Changing a plan
@@ -156,8 +189,13 @@ checking: wait again. These reach you:
 `set`, `dismiss`. A batch is validated at once and applied all or nothing, so
 errors come back in the call. You can edit at any time; only the task a running
 step works on is locked. `split` gives every new task the dependencies of the one
-it replaces, besides its own `after`. Read with `plan_status` first: `plan_get` with a `taskId`
-when you need more. The whole plan stays in your context.
+it replaces, besides its own `after`, and rewires downstream dependants to the
+last child; it does not copy `milestone: true` to children unless a child sets
+it explicitly (for example, concrete tasks plus a remaining follow-on
+milestone). To turn a milestone into a single concrete task, use `update` to
+clear `milestone: null` and set `machine`. Read with `plan_status` first:
+`plan_get` with a `taskId` when you need more. The whole plan stays in your
+context.
 
 Review findings land in the plan's `followups` by themselves. Go through them at
 checkpoints: turn them into tasks or `dismiss` them.

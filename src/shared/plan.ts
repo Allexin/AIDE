@@ -358,10 +358,15 @@ export function formatPlanProgress(progress: PlanProgress, options?: { compact?:
   return `${base} (+${progress.milestones} ${progress.milestones === 1 ? 'slice' : 'slices'})`
 }
 
-/** Completion percentage using `total + milestones` as denominator so unexpanded slices keep progress below 100%. */
+/**
+ * Completion percentage using `total + milestones` as denominator, capped at 99%
+ * while open milestones remain so rounding boundaries never display 100%.
+ */
 export function planProgressPercent(progress: PlanProgress): number {
   const denom = progress.total + progress.milestones
-  return denom ? Math.round((progress.done * 100) / denom) : 0
+  if (denom <= 0) return 0
+  const pct = Math.round((progress.done * 100) / denom)
+  return progress.milestones > 0 ? Math.min(99, pct) : pct
 }
 
 /** Who an escalation of a run waits for, as views say it. */

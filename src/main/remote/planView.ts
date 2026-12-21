@@ -13,13 +13,13 @@ export type RemoteTaskHistoryItem =
   | { kind: 'run'; at: string; runId: string; result: string; commits: string[]; costUsd: number; repos?: string[]; commitsSkipped?: string }
   | { kind: 'attention'; at: string; attentionKind: PlanAttention['kind']; reason: string; decision?: number }
 
-export interface RemotePlanTask extends Pick<PlanTask, 'id' | 'title' | 'status' | 'reason' | 'phase' | 'after' | 'machine' | 'spec' | 'acceptance' | 'checkpoint'> {
+export interface RemotePlanTask extends Pick<PlanTask, 'id' | 'title' | 'status' | 'reason' | 'phase' | 'after' | 'machine' | 'spec' | 'acceptance' | 'checkpoint' | 'milestone'> {
   live: boolean
   history: RemoteTaskHistoryItem[]
 }
 
 export interface RemotePlanView {
-  plans: Array<{ id: string; title: string | null; state: string | null; done: number; total: number; active: boolean; error: string | null }>
+  plans: Array<{ id: string; title: string | null; state: string | null; done: number; total: number; milestones: number; active: boolean; error: string | null }>
   active: null | {
     id: string
     title: string
@@ -28,6 +28,7 @@ export interface RemotePlanView {
     revision: number
     done: number
     total: number
+    milestones: number
     orchestratorCli: string | null
     shadow: boolean
     persistent?: boolean
@@ -97,7 +98,7 @@ export function buildRemotePlanView(snapshot: PlanSnapshot, options: { brief?: b
     id: p.id,
     title: p.plan?.title ?? null,
     state: p.plan?.state ?? null,
-    ...(p.plan ? planProgress(p.plan) : { done: 0, total: 0 }),
+    ...(p.plan ? planProgress(p.plan) : { done: 0, total: 0, milestones: 0 }),
     active: p.id === snapshot.activeId,
     error: p.error
   }))
@@ -140,6 +141,7 @@ export function buildRemotePlanView(snapshot: PlanSnapshot, options: { brief?: b
         spec: task.spec,
         acceptance: task.acceptance,
         checkpoint: task.checkpoint,
+        milestone: task.milestone,
         live: task.id === working,
         history: history.get(task.id) ?? []
       })),

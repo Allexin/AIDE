@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDecisionShiftMeta, SHIFT_RESET_LABELS } from '../../shared/plan'
+import { formatDecisionShiftMeta, formatPlanProgress, planProgressPercent, SHIFT_RESET_LABELS } from '../../shared/plan'
 import { makePipelineHtml } from './pipelinePage'
 
 function inlineScripts(html: string): string[] {
@@ -26,6 +26,22 @@ function extractShiftHelpers(script: string): {
   return {
     formatShiftMeta: (item) => factory({ planView: null, openVisit: null }).formatShiftMeta(item),
     visitShiftMeta: ({ planView, openVisit, record }) => factory({ planView, openVisit }).visitShiftMeta(record)
+  }
+}
+
+/** Extract and evaluate the page's plan progress helpers from the inline script. */
+function extractProgressHelpers(script: string): {
+  formatPlanProgress: (done: number, total: number, milestones?: number) => string
+  planProgressPercent: (done: number, total: number, milestones?: number) => number
+} {
+  const fmtMatch = script.match(/function formatPlanProgress\(done, total, milestones\) \{[\s\S]*?\n    \}/)
+  const pctMatch = script.match(/function planProgressPercent\(done, total, milestones\) \{[\s\S]*?\n    \}/)
+  if (!fmtMatch || !pctMatch) throw new Error('Could not locate progress helpers in pipelinePage script')
+  return new Function(
+    `${fmtMatch[0]}\n${pctMatch[0]}\nreturn { formatPlanProgress: formatPlanProgress, planProgressPercent: planProgressPercent };`
+  )() as {
+    formatPlanProgress: (done: number, total: number, milestones?: number) => string
+    planProgressPercent: (done: number, total: number, milestones?: number) => number
   }
 }
 
@@ -103,5 +119,43 @@ describe('makePipelineHtml', () => {
     expect(script).toContain("planMeta += ' · shift #' + active.shift.shiftId + ' · ' + active.shift.turns + '/' + active.shift.maxTurns + ' turns'")
     expect(script).toContain("'Orchestrator · call ' + openVisit.visit")
     expect(script).toContain('var shiftMeta = visitShiftMeta(record)')
+  })
+
+  it('formats plan progress and caps progress bar at 99% when milestones remain in lockstep with shared helpers', () => {
+    const html = makePipelineHtml(4100, 'proj', 'Project')
+    const script = inlineScripts(html)[0]
+    const helpers = extractProgressHelpers(script)
+
+    const cases = [
+      { done: 0, total: 0, milestones: 0 },
+      { done: 1, total: 3, milestones: 0 },
+      { done: 199, total: 199, milestones: 0 },
+      { done: 0, total: 0, milestones: 1 },
+      { done: 1, total: 2, milestones: 1 },
+      { done: 2, total: 2, milestones: 2 },
+      { done: 199, total: 199, milestones: 1 },
+      { done: 500, total: 500, milestones: 1 }
+    ]
+    for (const c of cases) {
+      expect(helpers.formatPlanProgress(c.done, c.total, c.milestones)).toBe(formatPlanProgress(c))
+      expect(helpers.planProgressPercent(c.done, c.total, c.milestones)).toBe(planProgressPercent(c))
+    }
+    expect(helpers.planProgressPercent(199, 199, 1)).toBe(99)
+    expect(helpers.planProgressPercent(199, 199, 0)).toBe(100)
+    expect(helpers.formatPlanProgress(1, 2, undefined)).toBe('1/2')
+    expect(helpers.planProgressPercent(1, 2, undefined)).toBe(50)
+  })
+
+  it('renders milestone attention title, pending milestone icon/color, badge, and expanded hint', () => {
+    const html = makePipelineHtml(4100, 'proj', 'Project')
+    const script = inlineScripts(html)[0]
+    expect(script).toContain("milestone: 'Milestone ready to expand'")
+    expect(script).toContain("isMilestone && task.status === 'pending' ? '◇'")
+    expect(script).toContain("isMilestone && task.status === 'pending' ? '#9cdcfe'")
+    expect(script).toContain("el('span', 'task-badge', 'milestone')")
+    expect(script).toContain('Milestone: unexpanded slice — expand with plan_edit (split) when ready.')
+    expect(script).toContain('formatPlanProgress(p.done, p.total, p.milestones)')
+    expect(script).toContain('formatPlanProgress(active.done, active.total, active.milestones)')
+    expect(script).toContain('planProgressPercent(active.done, active.total, active.milestones)')
   })
 })

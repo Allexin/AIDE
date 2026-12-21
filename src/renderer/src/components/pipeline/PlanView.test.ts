@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AutopilotState, JournalEntry, PlanFile, PlanSnapshot } from '../../../../shared/plan'
-import { decisionShiftMetaFromSnapshot } from './PlanView'
+import { decisionShiftMetaFromSnapshot, planNeedsAttention, planSensorTitle, taskRowVisual } from './PlanView'
 
 function makePlan(persistent?: boolean): PlanFile {
   return {
@@ -86,5 +86,43 @@ describe('decisionShiftMetaFromSnapshot', () => {
       shift: { ...baseAuto.shift!, shiftId: 1, sessionId: null, turns: 1, inFlight: { decision: 1, startedAt: '2026-12-21T10:00:00.000Z' } }
     }
     expect(decisionShiftMetaFromSnapshot(makeSnapshot([], freshInFlight), 'demo', 1)).toBe('shift #1 · turn 1')
+  })
+})
+
+describe('milestone Desktop UI helpers', () => {
+  it('treats milestone attention as non-quiet', () => {
+    expect(planNeedsAttention({ kind: 'milestone', reason: 'Expand slice 2', task: 'm2', at: '2026-12-21T10:00:00.000Z' })).toBe(true)
+    expect(planNeedsAttention({ kind: 'paused', reason: 'Paused', at: '2026-12-21T10:00:00.000Z' })).toBe(false)
+    expect(planNeedsAttention({ kind: 'finished', reason: 'Done', at: '2026-12-21T10:00:00.000Z' })).toBe(false)
+  })
+
+  it('includes open milestone count in PlanSensor tooltip only when milestones > 0', () => {
+    expect(planSensorTitle('Demo plan', 0, 'running')).toBe('Plan: Demo plan — Running')
+    expect(planSensorTitle('Demo plan', 1, 'held')).toBe('Plan: Demo plan · 1 open slice — Held')
+    expect(planSensorTitle('Demo plan', 2, 'idle')).toBe('Plan: Demo plan · 2 open slices — Autopilot off')
+    expect(planSensorTitle('Demo plan', 1)).toBe('Plan: Demo plan · 1 open slice')
+  })
+
+  it('renders pending milestones with ◇ in #9cdcfe and slice expansion hint while preserving dropped/blocked icons', () => {
+    expect(taskRowVisual({ status: 'pending', milestone: true }, false)).toEqual({
+      icon: '◇',
+      color: '#9cdcfe',
+      emptyHint: 'Milestone: unexpanded slice — expand with plan_edit (split) when ready.'
+    })
+    expect(taskRowVisual({ status: 'blocked', milestone: true }, false)).toEqual({
+      icon: '!',
+      color: '#f48771',
+      emptyHint: 'Milestone: unexpanded slice — expand with plan_edit (split) when ready.'
+    })
+    expect(taskRowVisual({ status: 'dropped', milestone: true }, false)).toEqual({
+      icon: '–',
+      color: '#666',
+      emptyHint: 'Milestone: unexpanded slice — expand with plan_edit (split) when ready.'
+    })
+    expect(taskRowVisual({ status: 'pending' }, false)).toEqual({
+      icon: '○',
+      color: '#666',
+      emptyHint: 'Not started yet.'
+    })
   })
 })

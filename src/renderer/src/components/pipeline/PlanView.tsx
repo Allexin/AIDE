@@ -5,7 +5,7 @@ import { shownFeatures, useFeatureStore } from '../../store/useFeatureStore'
 import { PLAN_RUN_OFF_TEXT } from '../../../../shared/features'
 import { TranscriptView } from '../history/TranscriptView'
 import { journalCommitsText, skippedLabel } from '../../../../shared/pipelineCommits'
-import { formatDecisionShiftMeta, formatPlanPersistentStatus, planProgress, type AttentionKind, type AutopilotState, type JournalEntry, type PlanAttention, type PlanFile, type PlanSnapshot, type PlanTask } from '../../../../shared/plan'
+import { formatDecisionShiftMeta, formatPlanPersistentStatus, formatPlanProgress, planProgress, planProgressPercent, type AttentionKind, type AutopilotState, type JournalEntry, type PlanAttention, type PlanFile, type PlanSnapshot, type PlanTask } from '../../../../shared/plan'
 
 /**
  * The plan as the parent of the pipeline in the pipeline tab (docs/plan-mode-spec.md):
@@ -45,6 +45,21 @@ export function planNeedsAttention(attention: PlanAttention | null | undefined):
   return !!attention && !QUIET.has(attention.kind)
 }
 
+export function planSensorTitle(title: string, milestones: number, status?: AutopilotState['status']): string {
+  const milestoneNote = milestones > 0 ? ` · ${milestones} open ${milestones === 1 ? 'slice' : 'slices'}` : ''
+  return `Plan: ${title}${milestoneNote}${status ? ` — ${AUTOPILOT_LABEL[status]}` : ''}`
+}
+
+export function taskRowVisual(task: Pick<PlanTask, 'status' | 'milestone'>, live: boolean): { icon: string; color: string; emptyHint: string } {
+  const isMilestone = task.milestone === true
+  const icon = live ? '●' : isMilestone && task.status === 'pending' ? '◇' : TASK_ICON[task.status]
+  const color = live ? '#4ec9b0' : isMilestone && task.status === 'pending' ? '#9cdcfe' : TASK_COLOR[task.status]
+  const emptyHint = isMilestone
+    ? 'Milestone: unexpanded slice — expand with plan_edit (split) when ready.'
+    : 'Not started yet.'
+  return { icon, color, emptyHint }
+}
+
 /** Compact shift metadata for one numbered Orchestrator call from the current plan snapshot. */
 export function decisionShiftMetaFromSnapshot(snapshot: PlanSnapshot | null, planId: string, decisionNumber: number): string | null {
   if (!snapshot || snapshot.activeId !== planId) return null
@@ -63,11 +78,11 @@ export function PlanSensor({ style }: { style: React.CSSProperties }): React.Rea
   const plansOn = useFeatureStore((s) => shownFeatures(s).plans)
   const active = snapshot?.plans.find((p) => p.id === snapshot.activeId)?.plan
   if (!active || !plansOn) return null
-  const { done, total } = planProgress(active)
+  const progress = planProgress(active)
   const auto = snapshot?.autopilot
   const attention = planNeedsAttention(auto?.attention)
-  return <span style={{ ...style, ...(attention ? { color: '#f0a500' } : {}) }} title={`Plan: ${active.title}${auto ? ` — ${AUTOPILOT_LABEL[auto.status]}` : ''}`}>
-    Plan {done}/{total}{auto?.status === 'running' && auto.task ? ` · ${auto.task}` : ''}{attention ? ' !' : ''}
+  return <span style={{ ...style, ...(attention ? { color: '#f0a500' } : {}) }} title={planSensorTitle(active.title, progress.milestones, auto?.status)}>
+    Plan {formatPlanProgress(progress, { compact: true })}{auto?.status === 'running' && auto.task ? ` · ${auto.task}` : ''}{attention ? ' !' : ''}
   </span>
 }
 
@@ -87,7 +102,7 @@ export function PlanPanel(): React.ReactElement | null {
     {others.length > 0 && <div style={{ padding: '10px 10px 2px', color: '#888', fontSize: 11, textTransform: 'uppercase', letterSpacing: 1 }}>Other plans</div>}
     {others.map((entry) => <div key={entry.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', color: '#999' }}>
       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.plan?.title ?? entry.id}</span>
-      {entry.plan && <span style={{ color: '#666', flexShrink: 0 }}>{entry.plan.state} · {planProgress(entry.plan).done}/{planProgress(entry.plan).total}</span>}
+      {entry.plan && <span style={{ color: '#666', flexShrink: 0 }}>{entry.plan.state} · {formatPlanProgress(planProgress(entry.plan))}</span>}
       {entry.error && <span style={{ color: '#f48771' }} title={entry.error}>invalid file</span>}
       {entry.plan?.state === 'draft' && <button style={{ ...buttonStyle, marginLeft: 'auto' }} onClick={() => void control('approve', { planId: entry.id })}>Approve</button>}
       {entry.plan?.state === 'approved' && <button style={{ ...buttonStyle, marginLeft: 'auto' }} onClick={() => void control('activate', { planId: entry.id })}>Activate</button>}
@@ -96,7 +111,7 @@ export function PlanPanel(): React.ReactElement | null {
 }
 
 function ActivePlan({ plan, journal, auto, control }: { plan: PlanFile; journal: JournalEntry[]; auto: AutopilotState | null; control: Control }): React.ReactElement {
-  const { done, total } = planProgress(plan)
+  const progress = planProgress(plan)
   const status = auto?.status ?? 'idle'
   const persistentStatus = formatPlanPersistentStatus(plan, auto)
   const show = usePlanStore.getState().showDetail
@@ -106,10 +121,10 @@ function ActivePlan({ plan, journal, auto, control }: { plan: PlanFile; journal:
   return <>
     <div style={{ padding: '2px 10px 4px' }}>
       <div style={{ fontSize: 13, fontWeight: 600 }}>{plan.title}</div>
-      <div style={{ color: '#888' }}>{done}/{total} · {AUTOPILOT_LABEL[status]}{plan.orchestrator?.shadow ? ' · shadow' : ''}{persistentStatus ? ` · ${persistentStatus}` : ''}{plan.state !== 'approved' ? ` · ${plan.state}` : ''}</div>
+      <div style={{ color: '#888' }}>{formatPlanProgress(progress)} · {AUTOPILOT_LABEL[status]}{plan.orchestrator?.shadow ? ' · shadow' : ''}{persistentStatus ? ` · ${persistentStatus}` : ''}{plan.state !== 'approved' ? ` · ${plan.state}` : ''}</div>
       {plan.goal && <div style={{ color: '#999', marginTop: 2 }}>{plan.goal}</div>}
     </div>
-    <div style={{ height: 3, margin: '0 10px 6px', background: '#333' }}><div style={{ height: '100%', width: `${total ? Math.round(done * 100 / total) : 0}%`, background: '#4ec9b0' }} /></div>
+    <div style={{ height: 3, margin: '0 10px 6px', background: '#333' }}><div style={{ height: '100%', width: `${planProgressPercent(progress)}%`, background: '#4ec9b0' }} /></div>
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '0 10px 6px' }}>
       {(status === 'deciding' || status === 'running') && <button style={buttonStyle} title="Hold the plan after the running step" onClick={() => void control('pause')}>Pause plan</button>}
       {status === 'idle' && plan.state === 'approved' && <button style={{ ...primaryStyle, ...(canRun ? {} : { opacity: 0.5, cursor: 'default' }) }} disabled={!canRun} title={canRun ? undefined : PLAN_RUN_OFF_TEXT} onClick={() => void control('run')}>Run plan</button>}
@@ -157,10 +172,13 @@ function TaskRow({ task, live, entries, planId }: { task: PlanTask; live: boolea
   const show = usePlanStore.getState().showDetail
   const isShown = (candidate: PlanDetail): boolean => JSON.stringify(detail) === JSON.stringify(candidate)
   const rowStyle = (selected: boolean): React.CSSProperties => ({ marginTop: 4, padding: '4px 7px', background: selected ? '#37373d' : '#252526', borderRadius: 3, cursor: 'pointer' })
+  const isMilestone = task.milestone === true
+  const visual = taskRowVisual(task, live)
   return <div style={{ borderLeft: `2px solid ${live ? '#4ec9b0' : 'transparent'}`, background: live ? '#2a2d2e' : undefined }}>
     <div onClick={() => setOpen(!open)} style={{ display: 'flex', alignItems: 'baseline', gap: 8, padding: '3px 10px', cursor: 'pointer' }}>
-      <span style={{ width: 14, textAlign: 'center', flexShrink: 0, color: live ? '#4ec9b0' : TASK_COLOR[task.status] }} className={live ? 'pipeline-pulse' : undefined}>{live ? '●' : TASK_ICON[task.status]}</span>
+      <span style={{ width: 14, textAlign: 'center', flexShrink: 0, color: visual.color }} className={live ? 'pipeline-pulse' : undefined}>{visual.icon}</span>
       <span style={{ color: task.status === 'done' || task.status === 'dropped' ? '#888' : '#ccc', overflowWrap: 'anywhere' }}>{task.title}</span>
+      {isMilestone && <span style={{ fontSize: 10, padding: '0 5px', borderRadius: 3, background: '#1e3240', color: '#9cdcfe', border: '1px solid #2f4d62', flexShrink: 0 }}>milestone</span>}
       {entries.length > 0 && <span style={{ marginLeft: 'auto', color: '#777', fontSize: 11, flexShrink: 0 }}>{entries.length} {open ? '⌄' : '›'}</span>}
     </div>
     {open && <div style={{ padding: '2px 10px 8px 32px', color: '#999', overflowWrap: 'anywhere' }}>
@@ -192,7 +210,7 @@ function TaskRow({ task, live, entries, planId }: { task: PlanTask; live: boolea
         </div>
       })}
       {live && <div onClick={() => show(null)} style={rowStyle(detail === null)}><span style={{ color: '#4ec9b0', fontWeight: 600 }}>Run in progress</span></div>}
-      {!entries.length && !live && <div>Not started yet.</div>}
+      {!entries.length && !live && <div>{visual.emptyHint}</div>}
     </div>}
   </div>
 }

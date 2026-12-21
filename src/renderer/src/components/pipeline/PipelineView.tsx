@@ -9,7 +9,7 @@ import { DecisionDetail, PlanPanel, planNeedsAttention, usePastRun } from './Pla
 import { LessonsView, lessonMutationDisabledReason } from './LessonsView'
 import { hasPlans, usePlanStore } from '../../store/usePlanStore'
 import { shownFeatures, useFeatureStore } from '../../store/useFeatureStore'
-import { escalationAudience, planProgress } from '../../../../shared/plan'
+import { escalationAudience, formatPlanProgress, planProgress } from '../../../../shared/plan'
 import { commitLine, hasSeveralRepos, reportHasSeveralRepos, setupSkipReason, skippedCommitReason, skippedLabel } from '../../../../shared/pipelineCommits'
 
 /**
@@ -97,7 +97,7 @@ export function PipelineTabButton({ isActive, onSelect }: { isActive: boolean; o
   const color = attention ? (dim ? '#555' : '#f0a500') : isActive ? '#d4d4d4' : '#858585'
   const closeBtn = <span onClick={(e) => { e.stopPropagation(); dismissTab() }} title="Close tab" style={{ fontSize: 14, lineHeight: 1, color: '#858585', cursor: 'pointer', flexShrink: 0, padding: '0 2px' }}>×</span>
   const tabStyle: React.CSSProperties = { background: isActive ? '#1e1e1e' : '#2d2d2d', color, fontSize: 12, padding: '4px 6px 4px 8px', borderRadius: '3px 3px 0 0', cursor: 'pointer', border: '1px solid #3d3d3d', borderBottom: isActive ? '1px solid #1e1e1e' : 'none', whiteSpace: 'nowrap', lineHeight: 1.5, flexShrink: 0, userSelect: 'none', display: 'flex', alignItems: 'center', gap: 6 }
-  const planLabel = activePlan ? `${planProgress(activePlan).done}/${planProgress(activePlan).total}` : null
+  const planLabel = activePlan ? formatPlanProgress(planProgress(activePlan), { compact: true }) : null
   if (!run || !status) {
     return <div onClick={onSelect} title={activePlan ? `Plan: ${activePlan.title}` : 'Plans & Pipelines'} style={tabStyle}>
       <span>{plans ? `Plan${planLabel ? ` ${planLabel}` : ''}` : 'Plans & Pipelines'}</span>

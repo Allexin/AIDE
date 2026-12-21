@@ -153,4 +153,16 @@ describe('planProgress, formatPlanProgress, and planProgressPercent', () => {
     expect(formatPlanProgress(empty)).toBe('0/0')
     expect(planProgressPercent(empty)).toBe(0)
   })
+
+  it('caps progress at 99% when open milestones remain and preserves exact rounding without milestones', () => {
+    // Rounding boundary: 199 / 200 = 99.5% -> Math.round gives 100, capped to 99 while a milestone is open.
+    expect(planProgressPercent({ done: 199, total: 199, milestones: 1 })).toBe(99)
+    expect(planProgressPercent({ done: 500, total: 500, milestones: 1 })).toBe(99)
+    expect(planProgressPercent({ done: 0, total: 0, milestones: 1 })).toBe(0)
+
+    // Without milestones, preserve exact Math.round(done * 100 / total).
+    expect(planProgressPercent({ done: 199, total: 199, milestones: 0 })).toBe(100)
+    expect(planProgressPercent({ done: 1, total: 1, milestones: 0 })).toBe(100)
+    expect(planProgressPercent({ done: 2, total: 3, milestones: 0 })).toBe(67)
+  })
 })

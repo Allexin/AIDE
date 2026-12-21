@@ -1,6 +1,6 @@
 # Rolling-Horizon Hierarchical Planning in AIDE Plans
 
-Status: draft.
+Status: implemented.
 Companion docs: `docs/plan-mode-spec.md`, `resources/docs/plan-guide.md`.
 
 ## 1. Goal
@@ -74,8 +74,9 @@ Formatting and percentage helpers in `src/shared/plan.ts`:
   - When `progress.milestones > 0` and not compact: `${progress.done}/${progress.total} (+${progress.milestones} ${progress.milestones === 1 ? 'slice' : 'slices'})`.
 - `planProgressPercent(progress: PlanProgress): number`
   - `const denom = progress.total + progress.milestones`
-  - Returns `denom ? Math.round((progress.done * 100) / denom) : 0`.
-  - Prevents the progress bar from showing 100% when the active slice finishes while unexpanded milestones remain, and stays identical to `Math.round(done * 100 / total)` when `milestones === 0`.
+  - When `denom === 0`, returns `0`.
+  - When `progress.milestones > 0`, returns `Math.min(99, Math.round((progress.done * 100) / denom))` (capping at `99` so rounding boundaries such as `199` done + `1` open milestone never display `100%` while unexpanded slices remain).
+  - When `progress.milestones === 0`, returns `Math.round((progress.done * 100) / progress.total)` (identical to previous behavior).
 
 ### 3.4 Autopilot & Attention (`src/shared/plan.ts`, `src/main/pipeline/plan/planService.ts`)
 
@@ -131,7 +132,7 @@ All UI strings strictly in English:
 - `RemotePlanView`: include `milestones: number` (from `...planProgress(...)`, default `0` for unreadable plans) on `plans[]` items and `active`.
 - `pipelinePage.ts`:
   - Add `milestone: 'Milestone ready to expand'` to `ATTENTION_TITLE`.
-  - Format plan header and other-plan progress using the same `+N slice` / `+N slices` suffix when `milestones > 0`, and use `total + milestones` as the progress bar denominator.
+  - Format plan header and other-plan progress using the same `+N slice` / `+N slices` suffix when `milestones > 0`, and compute the progress bar percentage with the same rule as `planProgressPercent()` (`denom = total + milestones`, capped at `99%` whenever `milestones > 0`).
   - Render milestone tasks with `◇` icon (`#9cdcfe`) when pending, a subtle `milestone` badge, and the expanded milestone hint.
 
 ### 4.3 Agent Guide and Spec Docs (`resources/docs/plan-guide.md`, `docs/plan-mode-spec.md`)

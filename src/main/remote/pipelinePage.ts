@@ -132,6 +132,7 @@ export function makePipelineHtml(port: number, projectId: string, projectName: s
     .task-head { display: flex; align-items: baseline; gap: 8px; padding: 4px 12px; cursor: pointer; }
     .task-head .leaf-id { flex-shrink: 0; color: #888; font-size: 11px; }
     .task-title { min-width: 0; color: #ccc; overflow-wrap: anywhere; }
+    .task-badge { flex-shrink: 0; padding: 0 5px; border-radius: 3px; background: #1e3240; color: #9cdcfe; border: 1px solid #2f4d62; font-size: 10px; }
     .task.done .task-title, .task.dropped .task-title { color: #888; }
     .task-count { margin-left: auto; flex-shrink: 0; color: #777; font-size: 11px; }
     .task-body { padding: 2px 12px 8px 34px; font-size: 12px; overflow-wrap: anywhere; }
@@ -224,8 +225,22 @@ ${HISTORY_STYLE}
     var TASK_ICON = { pending: '○', done: '✓', blocked: '!', dropped: '–' }
     var TASK_COLOR = { pending: '#666', done: '#4ec9b0', blocked: '#f48771', dropped: '#666' }
     var AUTOPILOT_LABEL = { idle: 'Autopilot off', deciding: 'Orchestrator deciding', running: 'Running', held: 'Held', finished: 'Finished' }
-    var ATTENTION_TITLE = { run_failed: 'A run failed', wake: 'The Orchestrator asks for you', checkpoint: 'Checkpoint', review_due: 'Time for a review', no_machine: 'A task cannot start', stuck: 'No task can start', finished: 'The plan is finished', shadow: 'Shadow mode: decision to confirm', orchestrator_failed: 'The Orchestrator failed', paused: 'Paused', outside_run: 'Held for a run outside the plan' }
+    var ATTENTION_TITLE = { run_failed: 'A run failed', wake: 'The Orchestrator asks for you', checkpoint: 'Checkpoint', review_due: 'Time for a review', no_machine: 'A task cannot start', stuck: 'No task can start', finished: 'The plan is finished', shadow: 'Shadow mode: decision to confirm', orchestrator_failed: 'The Orchestrator failed', paused: 'Paused', outside_run: 'Held for a run outside the plan', milestone: 'Milestone ready to expand' }
     var SHIFT_RESET_LABELS = ${safeJsJson(SHIFT_RESET_LABELS)}
+
+    function formatPlanProgress(done, total, milestones) {
+      var base = done + '/' + total
+      var m = milestones || 0
+      if (m <= 0) return base
+      return base + ' (+' + m + ' ' + (m === 1 ? 'slice' : 'slices') + ')'
+    }
+    function planProgressPercent(done, total, milestones) {
+      var m = milestones || 0
+      var denom = total + m
+      if (denom <= 0) return 0
+      var pct = Math.round(done * 100 / denom)
+      return m > 0 ? Math.min(99, pct) : pct
+    }
 
     function formatShiftMeta(item) {
       if (!item || typeof item.shiftId !== 'number') return ''
@@ -668,12 +683,16 @@ ${HISTORY_STYLE}
       return block
     }
     function taskBlock(task, active) {
+      var isMilestone = task.milestone === true
       var node = el('div', 'task ' + task.status + (task.live ? ' live' : ''))
       var head = el('div', 'task-head')
-      var icon = el('span', 'leaf-icon' + (task.live ? ' pulse' : ''), task.live ? '●' : TASK_ICON[task.status] || '·')
-      icon.style.color = task.live ? '#4ec9b0' : TASK_COLOR[task.status] || '#888'
+      var iconText = task.live ? '●' : isMilestone && task.status === 'pending' ? '◇' : TASK_ICON[task.status] || '·'
+      var iconColor = task.live ? '#4ec9b0' : isMilestone && task.status === 'pending' ? '#9cdcfe' : TASK_COLOR[task.status] || '#888'
+      var icon = el('span', 'leaf-icon' + (task.live ? ' pulse' : ''), iconText)
+      icon.style.color = iconColor
       head.appendChild(icon)
       head.appendChild(el('span', 'task-title', task.title))
+      if (isMilestone) head.appendChild(el('span', 'task-badge', 'milestone'))
       head.appendChild(el('span', 'leaf-id', task.id))
       if (task.history.length) head.appendChild(el('span', 'task-count', task.history.length + ' ›'))
       head.addEventListener('click', function() { openTasks[task.id] = !openTasks[task.id]; renderPlan() })
@@ -687,7 +706,7 @@ ${HISTORY_STYLE}
       if (task.acceptance && task.acceptance.length) body.appendChild(el('div', 'task-line', 'Acceptance: ' + task.acceptance.join('; ')))
       task.history.forEach(function(item) { body.appendChild(historyBlock(item, active)) })
       if (task.live && active.runId) body.appendChild(runBlock(active.runId, 'Run in progress', '#4ec9b0', ''))
-      if (!task.history.length && !task.live) body.appendChild(el('div', 'task-line', 'Not started yet.'))
+      if (!task.history.length && !task.live) body.appendChild(el('div', 'task-line', isMilestone ? 'Milestone: unexpanded slice — expand with plan_edit (split) when ready.' : 'Not started yet.'))
       node.appendChild(body)
       return node
     }
@@ -703,7 +722,7 @@ ${HISTORY_STYLE}
       var active = planView.active
       planView.plans.filter(function(p) { return !p.active }).forEach(function(p) {
         var line = el('div', 'followup')
-        line.textContent = (p.title || p.id) + (p.state ? ' · ' + p.state + ' · ' + p.done + '/' + p.total : '') + (p.error ? ' · ' + p.error : '') + ' '
+        line.textContent = (p.title || p.id) + (p.state ? ' · ' + p.state + ' · ' + formatPlanProgress(p.done, p.total, p.milestones) : '') + (p.error ? ' · ' + p.error : '') + ' '
         if (p.state === 'draft') {
           var approve = el('button', 'chip', 'Approve')
           approve.addEventListener('click', function() { planControl('approve', { planId: p.id }) })
@@ -718,7 +737,7 @@ ${HISTORY_STYLE}
       if (!active) return
       var head = el('div', 'plan-head')
       head.appendChild(el('span', 'plan-title', active.title))
-      var planMeta = active.done + '/' + active.total + ' · ' + (AUTOPILOT_LABEL[active.status] || active.status) + (active.shadow ? ' · shadow' : '')
+      var planMeta = formatPlanProgress(active.done, active.total, active.milestones) + ' · ' + (AUTOPILOT_LABEL[active.status] || active.status) + (active.shadow ? ' · shadow' : '')
       if (active.persistent) {
         planMeta += ' · persistent'
         if (active.shift) planMeta += ' · shift #' + active.shift.shiftId + ' · ' + active.shift.turns + '/' + active.shift.maxTurns + ' turns'
@@ -728,7 +747,7 @@ ${HISTORY_STYLE}
       if (active.goal) box.appendChild(el('div', 'plan-goal', active.goal))
       var bar = el('div', 'plan-bar')
       var fill = el('div')
-      fill.style.width = (active.total ? Math.round(active.done * 100 / active.total) : 0) + '%'
+      fill.style.width = planProgressPercent(active.done, active.total, active.milestones) + '%'
       bar.appendChild(fill)
       box.appendChild(bar)
       var controls = el('div', 'plan-controls')

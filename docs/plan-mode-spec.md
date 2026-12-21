@@ -70,6 +70,11 @@ shown as an error and AIDE refuses to write to it until it is fixed.
 - `state`: `draft | approved | done | dropped`. A draft cannot be activated.
 - Task `status`: `pending | done | blocked | dropped`, with an optional `reason`. Live states
   (running, waiting on a decision) are never in the file: they come from the run.
+- Task `milestone?: boolean`: marks an unexpanded coarse future slice placeholder for
+  rolling-horizon planning (`docs/rolling-horizon-planning-spec.md`). A milestone task must not
+  set `machine`, `params`, or `status: "done"` (`pending`, `blocked`, and `dropped` are valid).
+  In `planOutline()` / `planDetail()`, pending milestones render with `[◇]` instead of `[ ]` and
+  carry a `[milestone]` tag.
 - `revision` counts edits by the Strategist and the user. AIDE's own status writes and follow-ups
   do not count, so a run finishing never fails the next `plan_edit`.
 - Long reasoning does not belong in JSON. `spec` points at a document: on a task, the
@@ -104,17 +109,20 @@ once (unique ids, known dependencies, no cycles), so there is no separate valida
 | `add` | Add a task, optionally `before` another |
 | `update` | Change fields of a task, including its status |
 | `move` | Change a task's position |
-| `split` | Replace a task with several; each inherits its dependencies besides its own `after`, its dependants wait for the last one |
+| `split` | Replace a task with several; each inherits its dependencies besides its own `after`, its dependants wait for the last one. Does not copy `milestone: true` to children unless a child sets it explicitly |
 | `drop` | Set `dropped` with a reason |
 | `set` | Change `title`, `goal`, `spec`, `orchestrator` |
 | `dismiss` | Remove a follow-up |
 
-The task a running step works on cannot be changed. The result carries the new revision and the
+The task a running step works on cannot be changed. To turn a milestone into a single concrete task,
+use `update` to clear `milestone: null` and set `machine`. The result carries the new revision and the
 changed tasks, not the whole plan.
 
 ## Progress: facts, not self-reports
 
-`pipeline_start` takes an optional `planTask: {plan, task}`. For a run linked this way:
+`pipeline_start` takes an optional `planTask: {plan, task}`. Linking directly to a task with
+`milestone: true` is rejected until the Strategist expands it with `plan_edit` (`split`) or clears
+`milestone`. For a concrete task linked this way:
 
 - The last commit step of the machine marks the task `done` and adds the run's non-blocking
   findings to `followups` in the working tree, and gives the task's commit a
@@ -122,6 +130,17 @@ changed tasks, not the whole plan.
   plan bookkeeping.
 - If the run ends with success without such a commit, the task is marked `done` in the working
   tree.
+
+Progress counts concrete non-dropped tasks in `done` and `total`, and counts open milestones
+(`milestone: true`, status neither `dropped` nor `done`) separately in `milestones`:
+
+- When `milestones === 0`, progress displays as `done/total` and percentage is
+  `Math.round(done * 100 / total)` (or `0` when `total === 0`).
+- When `milestones > 0`, progress displays as `done/total (+N slice)` / `done/total (+N slices)`
+  (or compact `done/total (+N)` in narrow surfaces such as the status bar sensor and pipeline tab),
+  and percentage uses `denom = total + milestones` capped at `99%`
+  (`Math.min(99, Math.round(done * 100 / denom))`) so rounding boundaries never show `100%` while
+  unexpanded slices remain.
 
 ## Autopilot
 
@@ -136,10 +155,33 @@ plan_run ─▶ Orchestrator (new session) ─▶ next ─▶ pipeline of the ta
 ```
 
 **Code can only wake the Strategist; only the model can say continue.** AIDE holds the plan and
-sends `plan_attention`, without a model call, when a run failed; the next task has no machine, or
-its machine is unknown or invalid; a task with `checkpoint: true` ended; `maxUnreviewed` tasks
-(default 5) ended in a row since the Strategist last acted; or no task is left. A failed or invalid
-Orchestrator answer also wakes it. Escalations inside a run go to the Strategist as before.
+sends `plan_attention`, without a model call, when a run failed; the next task has `milestone: true`
+(`milestone` attention); the next task has no machine, or its machine is unknown or invalid; a task
+with `checkpoint: true` ended; `maxUnreviewed` tasks (default 5) ended in a row since the
+Strategist last acted (deferring to `milestone` when the next ready task is a milestone, while an
+explicit `checkpoint: true` on the finished task still fires first); or no task is left. A failed
+or invalid Orchestrator answer also wakes it. Escalations inside a run go to the Strategist as
+before.
+
+### Rolling-horizon planning
+
+Plans support rolling-horizon hierarchical planning (`docs/rolling-horizon-planning-spec.md`) on top
+of the flat ordered `tasks[]` array without changing pipeline machines or `ENGINE_VERSION`:
+
+1. **Stable top-level `spec`**: capture the overall goal, acceptance criteria, explicit `Non-Goals`,
+   and coarse vertical slices.
+2. **Concrete active slice + future milestones**: expand only the currently active slice into 3–5
+   concrete tasks (`machine`, `spec`, `acceptance`) and represent future slices as `milestone: true`
+   placeholders chained via `after`.
+3. **Ground-truth expansion**: when autopilot reaches a milestone, AIDE holds with non-quiet
+   `plan_attention` kind `milestone` without invoking the Orchestrator. The Strategist inspects the
+   real codebase state, updates the spec if needed, expands the milestone via `plan_edit` (`split`),
+   and resumes with `plan_run`.
+4. **Refusal → Regenerate tail**: the Orchestrator role instructs it not to treat `[milestone]`
+   entries as missing `machine`, and to `wake` / `escalate` instead of forcing workarounds when
+   codebase reality contradicts the remaining tasks of the active slice. On structural refusal
+   (`plan_wrong` / `blocked`) or mismatch wake, the Strategist regenerates the remaining tail of
+   the slice atomically (`drop` stale pending tasks + `add`/`split` fresh tasks).
 
 ### The Orchestrator's call
 
@@ -242,8 +284,9 @@ a single journal `note` explaining why.
   idle time exceeded `idleTtlMin`, or the CLI account check (`accountSnapshot` via
   `currentAccount`/`lastAccountSwitch`) is unreliable or switched accounts.
 - AIDE also immediately clears `shift.sessionId = null` (never resetting `unreviewed`) on any
-  `hold()` (`checkpoint`, `review_due`, `wake`, `run_failed`, `paused`, `outside_run`, `shadow`,
-  `orchestrator_failed`, `stuck`, `finished`), on `plan_run` with `redecide: true` or a superseded
+  `hold()` (`checkpoint`, `review_due`, `wake`, `milestone`, `run_failed`, `paused`, `outside_run`,
+  `shadow`, `orchestrator_failed`, `stuck`, `finished`), on `plan_run` with `redecide: true` or a
+  superseded
   shadow decision, and on any non-transactional outcome (cancelled call, lost escalation race,
   rejected escalation answer, stale `next` decision, or post-call account switch during the call).
   On non-transactional discards, `lastShiftNote` is never overwritten with the discarded turn's note.
@@ -306,7 +349,10 @@ alive), and individual Orchestrator journal entries and decision headers show co
 when present (e.g. `shift #2 · turn 3 (resumed)` or `shift #2 · turn 1 (reset: plan revision changed)`).
 The remote pipeline page shows the same above the current run: tasks, their history, the step visits
 of each run, the transcript of any visit and any Orchestrator call, and it can continue, pause,
-approve and activate.
+approve and activate. Both desktop and remote views render pending milestones with `◇` in `#9cdcfe`,
+an inline `milestone` badge, and an expanded slice-expansion hint, treat `milestone` attention as
+non-quiet (`Milestone ready to expand`), format progress with open slices when `milestones > 0`, and
+apply the `99%` progress-bar cap while unexpanded slices remain.
 
 ## Measurements behind the wait
 

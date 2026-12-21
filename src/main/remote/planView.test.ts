@@ -135,3 +135,70 @@ describe('buildRemotePlanView persistent shift metadata', () => {
     expect('shift' in view.active!).toBe(false)
   })
 })
+
+describe('buildRemotePlanView milestone fields and progress', () => {
+  it('exposes milestones count on plans and active, milestone flag on tasks, and 0 for unreadable plans', () => {
+    const activePlan: PlanFile = {
+      ...makePlan(),
+      tasks: [
+        { id: 't1', title: 'Done concrete', status: 'done' },
+        { id: 't2', title: 'Pending concrete', status: 'pending' },
+        { id: 'm1', title: 'Future slice', status: 'pending', milestone: true },
+        { id: 'm2', title: 'Blocked slice', status: 'blocked', milestone: true },
+        { id: 'm3', title: 'Dropped slice', status: 'dropped', milestone: true }
+      ]
+    }
+    const otherPlan: PlanFile = {
+      ...makePlan(),
+      id: 'p2',
+      title: 'Other Plan',
+      tasks: [
+        { id: 'o1', title: 'Concrete', status: 'done' },
+        { id: 'om1', title: 'Next slice', status: 'pending', milestone: true }
+      ]
+    }
+    const snapshot: PlanSnapshot = {
+      plans: [
+        { id: 'p1', file: 'aide/plans/p1.json', plan: activePlan, error: null },
+        { id: 'p2', file: 'aide/plans/p2.json', plan: otherPlan, error: null },
+        { id: 'broken', file: 'aide/plans/broken.json', plan: null, error: 'invalid json' }
+      ],
+      activeId: 'p1',
+      autopilot: makeAutopilot({
+        status: 'held',
+        runId: null,
+        attention: { kind: 'milestone', reason: 'Expand m1', task: 'm1', at: '2026-12-21T10:10:00.000Z' }
+      }),
+      journal: []
+    }
+
+    const view = buildRemotePlanView(snapshot) as RemotePlanView
+    expect(view.plans).toEqual([
+      { id: 'p1', title: 'Plan One', state: 'approved', done: 1, total: 2, milestones: 2, active: true, error: null },
+      { id: 'p2', title: 'Other Plan', state: 'approved', done: 1, total: 1, milestones: 1, active: false, error: null },
+      { id: 'broken', title: null, state: null, done: 0, total: 0, milestones: 0, active: false, error: 'invalid json' }
+    ])
+    expect(view.active?.done).toBe(1)
+    expect(view.active?.total).toBe(2)
+    expect(view.active?.milestones).toBe(2)
+    expect(view.active?.tasks.find((t) => t.id === 't1')?.milestone).toBeUndefined()
+    expect(view.active?.tasks.find((t) => t.id === 'm1')?.milestone).toBe(true)
+
+    const brief = buildRemotePlanView(snapshot, { brief: true })
+    expect(brief).toEqual({ title: 'Plan One', needsAttention: true })
+  })
+
+  it('keeps milestones at 0 and milestone undefined for plans without milestones', () => {
+    const plan = makePlan()
+    const snapshot: PlanSnapshot = {
+      plans: [{ id: plan.id, file: 'aide/plans/p1.json', plan, error: null }],
+      activeId: plan.id,
+      autopilot: makeAutopilot(),
+      journal: []
+    }
+    const view = buildRemotePlanView(snapshot) as RemotePlanView
+    expect(view.plans[0]).toMatchObject({ done: 0, total: 1, milestones: 0 })
+    expect(view.active).toMatchObject({ done: 0, total: 1, milestones: 0 })
+    expect(view.active?.tasks[0].milestone).toBeUndefined()
+  })
+})
