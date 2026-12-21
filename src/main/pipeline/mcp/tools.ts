@@ -129,7 +129,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.webView ? ['web view (web_view)'] : []),
     'file tree (filetree_highlight)',
     'apps (app_*)',
-    ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (agent_spawn)'] : []),
+    ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (subagent_*)'] : []),
     'guides (aide_guide)'
   ]
   const intro = [
@@ -138,7 +138,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.pipelines ? ['Project lessons (memory_list, memory_proposals, memory_apply): inspect approved pipeline lessons and Curator proposals, and approve, update, revalidate, or dismiss them.'] : []),
     ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; aide_guide(topic: "plan") says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
-    ...(features.agents ? ['Subagents (agent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use agent_wait for results.'] : []),
+    ...(features.agents ? ['Subagents (subagent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use subagent_wait for results.'] : []),
     'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.',
     ...(features.webView ? ['Web view (web_view): open or close AIDE\'s built-in browser panel/window for local web apps or web pages (full web context with WebSockets, localStorage, WebAudio, autoplay, and media permissions).'] : []),
     'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
@@ -171,7 +171,7 @@ export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): strin
     '`view_show`',
     ...(features.webView ? ['`web_view`'] : []),
     '`filetree_highlight`',
-    ...(features.agents ? ['`agent_list`'] : []),
+    ...(features.agents ? ['`agent_list`', '`subagent_spawn`'] : []),
     '`app_list`'
   ]
   return `AIDE MCP tools are deferred under the \`mcp__aide\` namespace. When a task calls for any AIDE tool or guide named above, discover \`mcp__aide\` and the relevant named tool (such as ${examples.join(', ')}) through your tool-discovery interface before calling it.`

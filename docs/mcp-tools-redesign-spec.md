@@ -1,6 +1,6 @@
 # AIDE MCP Tools Redesign Specification
 
-Status: in-progress (Slices 1–3 and §6.1 implemented; §6.2 remaining).
+Status: implemented.
 Companion docs: `docs/plan-mode-spec.md`, `docs/pipeline-orchestration-plan.md`, `docs/aide-mcp-launch.md`.
 
 ## 1. Goals

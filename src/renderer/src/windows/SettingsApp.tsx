@@ -71,7 +71,7 @@ const TABS: { id: TabId; label: string }[] = [
 const FEATURE_NOTE: Record<FeatureName, string> = {
   pipelines: 'The Pipeline tab and the pipeline_* tools of agents.',
   plans: 'The plan views, the plan sensor in the status bar and the plan_* tools. Plans run through pipelines: with pipelines off, the plan autopilot cannot run.',
-  agents: 'Inter-agent messaging across AIDE windows and headless subagents (agent_spawn) in this project.',
+  agents: 'Inter-agent messaging across AIDE windows and headless subagents (subagent_*) in this project.',
   webView: 'Built-in Web View panel/window for local web apps and web pages, plus the web_view agent tool.'
 }
 

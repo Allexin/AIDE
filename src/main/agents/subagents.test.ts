@@ -91,7 +91,7 @@ describe('headless subagents', () => {
     const { id } = service.spawn(owner, options)
 
     expect(service.status(owner, id)).toMatchObject({ state: 'running', canMessage: false })
-    const reply = await mcpCaller(service)('agent_message', { id, message: 'Focus on the IPC boundary' })
+    const reply = await mcpCaller(service)('subagent_message', { id, message: 'Focus on the IPC boundary' })
     expect(reply.isError).toBe(true)
     expect(JSON.parse(reply.content[0].text)).toMatchObject({ status: 'unavailable' })
     expect(start).toHaveBeenCalledTimes(1)
@@ -110,27 +110,27 @@ describe('headless subagents', () => {
     const call = mcpCaller(service)
     const { cli, task } = options
 
-    const invalid = await call('agent_spawn', { cli, task, permissions: 'unknown' })
+    const invalid = await call('subagent_spawn', { cli, task, permissions: 'unknown' })
     expect(invalid.isError).toBe(true)
     expect(start).not.toHaveBeenCalled()
 
     const restrictedCall = mcpCaller(service, () => ['open-code'])
-    const disabled = await restrictedCall('agent_spawn', { cli: 'codex', task })
+    const disabled = await restrictedCall('subagent_spawn', { cli: 'codex', task })
     expect(disabled.isError).toBe(true)
     expect(disabled.content[0].text).toContain('CLI "codex" is not enabled in AIDE Settings')
     expect(start).not.toHaveBeenCalled()
 
-    const inspect = await call('agent_spawn', { cli, task })
+    const inspect = await call('subagent_spawn', { cli, task })
     expect(JSON.parse(inspect.content[0].text)).toMatchObject({ permissions: 'read-only' })
     expect(start).toHaveBeenLastCalledWith(cli, expect.objectContaining({ permissions: 'read-only' }))
 
-    const implement = await call('agent_spawn', { cli, task: 'Implement the fix and run tests', permissions: 'write' })
+    const implement = await call('subagent_spawn', { cli, task: 'Implement the fix and run tests', permissions: 'write' })
     const writable = JSON.parse(implement.content[0].text)
     expect(writable).toMatchObject({ permissions: 'write' })
     expect(start).toHaveBeenLastCalledWith(cli, expect.objectContaining({ permissions: 'write' }))
-    await call('agent_wait', { ids: [writable.id] })
+    await call('subagent_wait', { ids: [writable.id] })
 
-    const followup = await call('agent_resume', { id: writable.id, task: 'Address the review findings' })
+    const followup = await call('subagent_resume', { id: writable.id, task: 'Address the review findings' })
     expect(JSON.parse(followup.content[0].text)).toMatchObject({ permissions: 'write' })
     expect(start).toHaveBeenLastCalledWith(cli, expect.objectContaining({ permissions: 'write', resumeSessionId: 'session-1' }))
   })
@@ -148,7 +148,7 @@ describe('headless subagents', () => {
     expect(await service.message(owner, id, 'Check the error path')).toEqual({ status: 'accepted' })
     expect(sendMessage).toHaveBeenCalledWith('Check the error path')
     expect(first.run.cancel).not.toHaveBeenCalled()
-    expect(() => service.resume(owner, id, 'Follow-up')).toThrow('still active')
+    expect(() => service.resume(owner, id, 'Follow-up')).toThrow('Use subagent_wait or subagent_message.')
     first.finish(success)
     await service.wait(owner, [id], 1000)
 
@@ -230,9 +230,10 @@ describe('headless subagents', () => {
     await new Promise((r) => setTimeout(r, 10))
     expect(submitted).toHaveLength(1)
     expect(submitted[0]).toContain(a1.id)
+    expect(submitted[0]).toContain('subagent_status(id)')
     expect(service.getTabUiState(owner.projectPath, owner.tabId).pendingFinished).toEqual([])
 
-    // When a caller is already in agent_wait, no PTY injection happens
+    // When a caller is already in subagent_wait, no PTY injection happens
     const a2 = service.spawn(owner, options)
     const waiting = service.wait(owner, [a2.id], 1000)
     p2.finish(success)
@@ -242,7 +243,7 @@ describe('headless subagents', () => {
     expect(mcpNotifications).toHaveLength(2)
   })
 
-  it('does not inject into PTY while waiting in agent_wait and returns other finished subagents in waitDetailed', async () => {
+  it('does not inject into PTY while waiting in subagent_wait and returns other finished subagents in waitDetailed', async () => {
     const p1 = pending()
     const p2 = pending()
     const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
@@ -260,7 +261,7 @@ describe('headless subagents', () => {
     const a1 = service.spawn(owner, options)
     const a2 = service.spawn(owner, options)
 
-    // Parent is waiting on a1; a2 finishes while agent_wait is active -> must NOT inject
+    // Parent is waiting on a1; a2 finishes while subagent_wait is active -> must NOT inject
     const waiting = service.waitDetailed(owner, [a1.id], 1000)
     p2.finish(success)
     await new Promise((r) => setTimeout(r, 10))
@@ -275,7 +276,7 @@ describe('headless subagents', () => {
     expect(submitted).toHaveLength(0)
   })
 
-  it('persists full result.txt before waking waiters and pages results via agent_status', async () => {
+  it('persists full result.txt before waking waiters and pages results via subagent_status', async () => {
     const p1 = pending()
     const p2 = pending()
     const capturedDirs: string[] = []
@@ -306,11 +307,11 @@ describe('headless subagents', () => {
     expect(ready.result).toBe(fullText.slice(0, 8000))
     expect(ready.attemptId).toBe(spawned.attemptId)
 
-    // Page through the entire result via agent_status(id, offset, maxChars).
+    // Page through the entire result via subagent_status(id, offset, maxChars).
     let collected = ''
     let offset: number | null = 0
     while (offset !== null) {
-      const res = await call('agent_status', { id: spawned.id, offset, maxChars: 3000 })
+      const res = await call('subagent_status', { id: spawned.id, offset, maxChars: 3000 })
       expect(res.isError).toBeUndefined()
       const page = JSON.parse(res.content[0].text)
       expect(page.totalChars).toBe(fullText.length)
@@ -330,7 +331,7 @@ describe('headless subagents', () => {
       { id: spawned.id, maxChars: 50_001 },
       { id: spawned.id, maxChars: 12.3 }
     ]) {
-      const badReply = await call('agent_status', bad)
+      const badReply = await call('subagent_status', bad)
       expect(badReply.isError).toBe(true)
     }
 
@@ -380,7 +381,7 @@ describe('headless subagents', () => {
     expect(reportError).toHaveBeenCalled()
 
     // Remaining page is still served from in-memory fullResult.
-    const page2Reply = await call('agent_status', { id, offset: 8000, maxChars: 2000 })
+    const page2Reply = await call('subagent_status', { id, offset: 8000, maxChars: 2000 })
     expect(page2Reply.isError).toBeUndefined()
     const page2 = JSON.parse(page2Reply.content[0].text)
     expect(page2.result).toBe('X'.repeat(1000))
@@ -459,7 +460,7 @@ describe('headless subagents', () => {
     expect(existsSync(runningDir)).toBe(false)
   })
 
-  it('redacts shell command arguments in describeToolBlock and exposes liveness in agent_status and agent_wait stillRunning', async () => {
+  it('redacts shell command arguments in describeToolBlock and exposes liveness in subagent_status and subagent_wait stillRunning', async () => {
     expect(redactShellCommand('git status --short')).toBe('git status')
     expect(redactShellCommand('git commit -m "Authorization: Bearer super-secret"')).toBe('git commit')
     expect(redactShellCommand('git push https://ghp_secretToken@github.com/org/repo.git main')).toBe('git push')
@@ -535,20 +536,20 @@ describe('headless subagents', () => {
       }]
     })
 
-    const runningStatus = JSON.parse((await call('agent_status', { id: spawned.id })).content[0].text)
+    const runningStatus = JSON.parse((await call('subagent_status', { id: spawned.id })).content[0].text)
     expect(runningStatus.latestActivity).toBe('Run: npm test')
     expect(runningStatus.latestActivity).not.toContain('topsecret')
     expect(runningStatus.latestActivity).not.toContain('xyz')
     expect(typeof runningStatus.elapsedSec).toBe('number')
 
-    // On user_input abort when ready is empty, agent_wait returns stillRunning with liveness pulse.
+    // On user_input abort when ready is empty, subagent_wait returns stillRunning with liveness pulse.
     const onNewListener = (event: string | symbol): void => {
       if (event !== 'input') return
       orchestrators.off('newListener', onNewListener)
       queueMicrotask(() => orchestrators.emit('input', owner.tabId))
     }
     orchestrators.on('newListener', onNewListener)
-    const waited = JSON.parse((await call('agent_wait', { ids: [spawned.id], timeoutSec: 5 })).content[0].text)
+    const waited = JSON.parse((await call('subagent_wait', { ids: [spawned.id], timeoutSec: 5 })).content[0].text)
     expect(waited.ready).toEqual([])
     expect(waited.reason).toBe('user_input')
     expect(waited.stillRunning).toEqual([
@@ -565,11 +566,11 @@ describe('headless subagents', () => {
     // Once completed, latestActivity is omitted from status.
     p.finish(success)
     await service.wait(owner, [spawned.id], 1000)
-    const finishedStatus = JSON.parse((await call('agent_status', { id: spawned.id })).content[0].text)
+    const finishedStatus = JSON.parse((await call('subagent_status', { id: spawned.id })).content[0].text)
     expect(finishedStatus.latestActivity).toBeUndefined()
   })
 
-  it('enforces the global serialized agent_wait budget with resultOmitted and omittedResultIds', async () => {
+  it('enforces the global serialized subagent_wait budget with resultOmitted and omittedResultIds', async () => {
     const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
     const service = new SubagentService(() => runRoot, start, vi.fn())
     const call = mcpCaller(service)
@@ -587,7 +588,7 @@ describe('headless subagents', () => {
     }
     await Promise.all(ids.map((id) => service.wait(owner, [id], 1000)))
 
-    const reply = await call('agent_wait', { ids, timeoutSec: 5 })
+    const reply = await call('subagent_wait', { ids, timeoutSec: 5 })
     expect(reply.isError).toBeUndefined()
     const raw = reply.content[0].text
     expect(raw.length).toBeLessThanOrEqual(WAIT_RESPONSE_BUDGET_CHARS)
@@ -728,7 +729,7 @@ describe('headless subagents', () => {
       failedReady.slice(0, 8).map((item) => ({ id: item.id, state: item.state }))
     )
 
-    // Regression: 24 long-path completed results + 1 unrelated completion through agent_wait
+    // Regression: 24 long-path completed results + 1 unrelated completion through subagent_wait
     // delivers the unrelated completion's id & state within the 24,000-char budget.
     const longPathRoot = join(runRoot, 'nested-segment-'.repeat(3), 'sub')
     const longStart = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
@@ -775,8 +776,8 @@ describe('headless subagents', () => {
     expect(longWithUnrelated.otherFinished).toEqual([{ id: unrelated.id, state: 'completed' }])
     expect(longWithUnrelated.otherFinishedOmittedCount).toBeUndefined()
 
-    // End-to-end MCP agent_wait delivers the unrelated completion within budget.
-    const wait24Reply = await longCall('agent_wait', { ids: trackedIds, timeoutSec: 5 })
+    // End-to-end MCP subagent_wait delivers the unrelated completion within budget.
+    const wait24Reply = await longCall('subagent_wait', { ids: trackedIds, timeoutSec: 5 })
     expect(wait24Reply.isError).toBeUndefined()
     expect(wait24Reply.content[0].text.length).toBeLessThanOrEqual(WAIT_RESPONSE_BUDGET_CHARS)
     const wait24 = JSON.parse(wait24Reply.content[0].text) as {
@@ -814,20 +815,20 @@ describe('headless subagents', () => {
     expect(nextWait.otherFinished).toMatchObject([{ id: t2.id, state: 'completed' }])
   })
 
-  it('returns missing[] for unknown or evicted IDs in agent_wait and errors only when all IDs are missing', async () => {
+  it('returns missing[] for unknown or evicted IDs in subagent_wait and errors only when all IDs are missing', async () => {
     const p = pending()
     const service = new SubagentService(() => runRoot, () => p.run, vi.fn())
     const call = mcpCaller(service)
 
     // All missing -> error
-    const allMissingSingle = await call('agent_wait', { ids: ['unknown-1'] })
+    const allMissingSingle = await call('subagent_wait', { ids: ['unknown-1'] })
     expect(allMissingSingle.isError).toBe(true)
-    const allMissingMulti = await call('agent_wait', { ids: ['unknown-1', 'unknown-2'] })
+    const allMissingMulti = await call('subagent_wait', { ids: ['unknown-1', 'unknown-2'] })
     expect(allMissingMulti.isError).toBe(true)
 
     // Mixed valid + missing -> succeeds with missing[] alongside ready
     const { id } = service.spawn(owner, options)
-    const waitPromise = call('agent_wait', { ids: [id, 'evicted-id', 'unknown-id'], timeoutSec: 5 })
+    const waitPromise = call('subagent_wait', { ids: [id, 'evicted-id', 'unknown-id'], timeoutSec: 5 })
     p.finish(success)
     const reply = await waitPromise
     expect(reply.isError).toBeUndefined()
@@ -836,7 +837,7 @@ describe('headless subagents', () => {
     expect(parsed.missing).toEqual(['evicted-id', 'unknown-id'])
   })
 
-  it('removes permissions default from agent_spawn schema and triggers rich capability discovery when cli and task are omitted', async () => {
+  it('removes permissions default from subagent_spawn schema and triggers rich capability discovery when cli and task are omitted', async () => {
     const start = vi.fn(() => pending().run)
     const service = new SubagentService(() => runRoot, start, vi.fn())
     const capabilities: SubagentCliCapability[] = [
@@ -849,15 +850,23 @@ describe('headless subagents', () => {
       installedClis: async () => capabilities
     })
 
-    // Schema must NOT declare a default on permissions.
+    // Expose only subagent_* tools (no hidden agent_* aliases) and do NOT declare a default on permissions.
     const tools = await listTools()
-    const spawnTool = tools.find((t) => t.name === 'agent_spawn')
+    expect(tools.map((t) => t.name)).toEqual([
+      'subagent_spawn',
+      'subagent_status',
+      'subagent_wait',
+      'subagent_message',
+      'subagent_resume',
+      'subagent_stop'
+    ])
+    const spawnTool = tools.find((t) => t.name === 'subagent_spawn')
     expect(spawnTool).toBeDefined()
     const props = (spawnTool!.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties
     expect(props.permissions.default).toBeUndefined()
 
     // Discovery with empty args
-    const emptyDiscovery = await call('agent_spawn', {})
+    const emptyDiscovery = await call('subagent_spawn', {})
     expect(emptyDiscovery.isError).toBeUndefined()
     expect(JSON.parse(emptyDiscovery.content[0].text)).toEqual({
       clis: [
@@ -867,7 +876,7 @@ describe('headless subagents', () => {
     })
 
     // Discovery when a client auto-fills permissions default (cli and task still undefined)
-    const autoFilledDiscovery = await call('agent_spawn', { permissions: 'read-only' })
+    const autoFilledDiscovery = await call('subagent_spawn', { permissions: 'read-only' })
     expect(autoFilledDiscovery.isError).toBeUndefined()
     expect(JSON.parse(autoFilledDiscovery.content[0].text)).toEqual({
       clis: [
@@ -878,7 +887,7 @@ describe('headless subagents', () => {
     expect(start).not.toHaveBeenCalled()
   })
 
-  it('sets isError: true on agent_message when unavailable and leaves it unset when accepted', async () => {
+  it('sets isError: true on subagent_message when unavailable and leaves it unset when accepted', async () => {
     const sendMessage = vi.fn(async () => {})
     const pSupported = pending(sendMessage)
     const pUnsupported = pending()
@@ -889,20 +898,22 @@ describe('headless subagents', () => {
     const call = mcpCaller(service)
 
     const a1 = service.spawn(owner, options)
-    const accepted = await call('agent_message', { id: a1.id, message: 'Please focus on tests' })
+    const accepted = await call('subagent_message', { id: a1.id, message: 'Please focus on tests' })
     expect(accepted.isError).toBeUndefined()
     expect(JSON.parse(accepted.content[0].text)).toEqual({ status: 'accepted' })
 
-    // Once finished, messaging becomes unavailable with isError: true.
+    // Once finished, messaging becomes unavailable with isError: true and points to subagent_resume.
     pSupported.finish(success)
     await service.wait(owner, [a1.id], 1000)
-    const afterDone = await call('agent_message', { id: a1.id, message: 'Too late' })
+    const afterDone = await call('subagent_message', { id: a1.id, message: 'Too late' })
     expect(afterDone.isError).toBe(true)
-    expect(JSON.parse(afterDone.content[0].text)).toMatchObject({ status: 'unavailable' })
+    const afterDonePayload = JSON.parse(afterDone.content[0].text)
+    expect(afterDonePayload).toMatchObject({ status: 'unavailable' })
+    expect(afterDonePayload.reason).toContain('subagent_resume')
 
     // Running adapter without native sendMessage -> unavailable with isError: true.
     const a2 = service.spawn(owner, options)
-    const unsupported = await call('agent_message', { id: a2.id, message: 'Hello' })
+    const unsupported = await call('subagent_message', { id: a2.id, message: 'Hello' })
     expect(unsupported.isError).toBe(true)
     expect(JSON.parse(unsupported.content[0].text)).toMatchObject({ status: 'unavailable' })
     expect(dirname(service.status(owner, a1.id).resultPath!)).toContain(a1.id)

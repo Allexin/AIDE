@@ -47,6 +47,8 @@ describe('work instruction', () => {
     expect(firstSentence).toContain('aide_guide')
     expect(firstSentence).toContain('plan_*')
     expect(firstSentence).toContain('pipeline_*')
+    expect(firstSentence).toContain('subagent_*')
+    expect(firstSentence).not.toContain('agent_spawn')
   })
 
   it('initialize reads instructions given as a function at every call', async () => {

@@ -385,7 +385,7 @@ export function formatSubagentCompletionMessage(finished: ReadonlyArray<Pick<Sub
     const detail = agent.error?.message ? `${agent.state}: ${clip(agent.error.message, 160)}` : agent.state
     lines.push(`- ${agent.id} (${label}): ${detail}`)
   }
-  lines.push('Call agent_status(id) to read the full result.')
+  lines.push('Call subagent_status(id) to read the full result.')
   return lines.join('\n')
 }
 
@@ -456,7 +456,7 @@ export class SubagentService {
         status: 'unavailable',
         reason: agent.state === 'running'
           ? 'This CLI adapter does not support sending a message to the active turn. The subagent was not interrupted.'
-          : 'The subagent is not accepting messages. Wait for it or use agent_resume for a follow-up.'
+          : 'The subagent is not accepting messages. Wait for it or use subagent_resume for a follow-up.'
       }
     }
     await agent.run.sendMessage(message)
@@ -465,7 +465,7 @@ export class SubagentService {
 
   resume(owner: SubagentOwner, id: string, task: string): SubagentSnapshot {
     const agent = this.get(owner, id)
-    if (active(agent)) throw new Error('The subagent is still active. Use agent_wait or agent_message.')
+    if (active(agent)) throw new Error('The subagent is still active. Use subagent_wait or subagent_message.')
     if (!agent.sessionId) throw new Error('The subagent has no session to continue.')
     this.checkCapacity(owner)
     this.run(agent, task)

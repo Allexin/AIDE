@@ -68,6 +68,12 @@ describe('feature switches: helpers', () => {
       ['plan_run', 'plans'],
       ['agent_list', 'agents'],
       ['agent_send', 'agents'],
+      ['subagent_spawn', 'agents'],
+      ['subagent_status', 'agents'],
+      ['subagent_wait', 'agents'],
+      ['subagent_message', 'agents'],
+      ['subagent_resume', 'agents'],
+      ['subagent_stop', 'agents'],
       ['web_view', 'webView'],
       ['aide_guide', null]
     ]

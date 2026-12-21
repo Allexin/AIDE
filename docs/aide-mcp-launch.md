@@ -53,7 +53,7 @@ server before it opens any project.
 
 With **Agent messaging** enabled, an AIDE CLI tab can delegate a task to an
 installed headless CLI without opening another tab or running a pipeline.
-Calling `agent_spawn` without `cli` and `task` (including when a client
+Calling `subagent_spawn` without `cli` and `task` (including when a client
 auto-fills optional arguments such as `permissions`) returns capabilities for
 headless CLIs that are both enabled in Settings and installed:
 `{ clis: [{ id, name, supportsMessage, supportsResume }] }`. Passing `cli` and
@@ -81,11 +81,11 @@ evicted past the per-tab retention limit (32) and when its owning tab closes.
 
 | Tool | What it does |
 |---|---|
-| `agent_status` | Gets state, `attemptId`, `elapsedSec`, live `latestActivity` (while running, with shell arguments redacted to the executable and safe subcommand), and paged result by `id` (`offset` >= 0, `maxChars` 1..50,000, default 8,000), returning `truncated`, `totalChars`, `offset`, `nextOffset`, and `resultPath` (or `resultPersistError`). Invalid pagination args return `isError: true`. Omit `id` to list the calling tab's subagents without results. |
-| `agent_wait` | Waits for any of the given ids to finish and returns the ready results within a 24,000-character global serialized response budget (omitting overflow results with `resultOmitted: true`, `totalChars`, `resultPath`, and `omittedResultIds`, and compacting oversized metadata if needed). Unknown or evicted ids are returned in `missing` instead of aborting the wait (erroring only if all requested ids are missing). When `ready` is empty (timeout or `user_input`), includes `stillRunning` (`{ id, cli, model?, state, elapsedSec, latestActivity? }`). A timeout, cancelled MCP call, or user input does not stop the work. |
-| `agent_message` | Sends input to an active turn only if the adapter implements `HeadlessRun.sendMessage`. Returns `{ status: "unavailable", reason }` with `isError: true` when unsupported or the subagent is inactive. Current headless adapters report `canMessage: false`; AIDE never interrupts or restarts a turn to deliver a message. |
-| `agent_stop` | Requests cancellation and preserves any partial `finalText` to `<runDir>/result.txt`. Wait for the terminal state before resuming. |
-| `agent_resume` | Starts a follow-up turn (with a new `attemptId`) in the same CLI session and original permissions once the subagent is inactive and reports `canResume: true`. |
+| `subagent_status` | Gets state, `attemptId`, `elapsedSec`, live `latestActivity` (while running, with shell arguments redacted to the executable and safe subcommand), and paged result by `id` (`offset` >= 0, `maxChars` 1..50,000, default 8,000), returning `truncated`, `totalChars`, `offset`, `nextOffset`, and `resultPath` (or `resultPersistError`). Invalid pagination args return `isError: true`. Omit `id` to list the calling tab's subagents without results. |
+| `subagent_wait` | Waits for any of the given ids to finish and returns the ready results within a 24,000-character global serialized response budget (omitting overflow results with `resultOmitted: true`, `totalChars`, `resultPath`, and `omittedResultIds`, and compacting oversized metadata if needed). Unknown or evicted ids are returned in `missing` instead of aborting the wait (erroring only if all requested ids are missing). When `ready` is empty (timeout or `user_input`), includes `stillRunning` (`{ id, cli, model?, state, elapsedSec, latestActivity? }`). A timeout, cancelled MCP call, or user input does not stop the work. |
+| `subagent_message` | Sends input to an active turn only if the adapter implements `HeadlessRun.sendMessage`. Returns `{ status: "unavailable", reason }` with `isError: true` when unsupported or the subagent is inactive. Current headless adapters report `canMessage: false`; AIDE never interrupts or restarts a turn to deliver a message. |
+| `subagent_stop` | Requests cancellation and preserves any partial `finalText` to `<runDir>/result.txt`. Wait for the terminal state before resuming. |
+| `subagent_resume` | Starts a follow-up turn (with a new `attemptId`) in the same CLI session and original permissions once the subagent is inactive and reports `canResume: true`. |
 
 Subagent ids and results belong to the calling tab; closing it cancels running
 subagents and removes their per-agent run directories. Results are not restored

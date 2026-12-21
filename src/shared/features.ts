@@ -108,7 +108,7 @@ export const PLAN_RUN_OFF_TEXT = 'The plan autopilot is unavailable: plans run t
 export function toolFeature(toolName: string): FeatureName | null {
   if (toolName.startsWith('pipeline_') || toolName.startsWith('memory_')) return 'pipelines'
   if (toolName.startsWith('plan_')) return 'plans'
-  if (toolName.startsWith('agent_')) return 'agents'
+  if (toolName.startsWith('agent_') || toolName.startsWith('subagent_')) return 'agents'
   if (toolName === 'web_view') return 'webView'
   return null
 }

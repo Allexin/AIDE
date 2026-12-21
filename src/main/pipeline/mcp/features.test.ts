@@ -57,9 +57,32 @@ describe('feature switches in the MCP server', () => {
     const allOn = buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'L', features: ALL_FEATURES_ON }))
     expect(allOn.map((t) => [t.name, t.description])).toEqual(plain.map((t) => [t.name, t.description]))
     const { tools, instructions } = await session(server(() => ALL_FEATURES_ON))
-    for (const prefix of ['pipeline_', 'plan_', 'agent_']) expect(tools.some((t) => t.startsWith(prefix))).toBe(true)
-    for (const removed of ['pipeline_guide', 'plan_guide', 'toolbar_guide', 'pipeline_runs']) {
+    for (const prefix of ['pipeline_', 'plan_', 'agent_', 'subagent_']) expect(tools.some((t) => t.startsWith(prefix))).toBe(true)
+    for (const removed of [
+      'pipeline_guide',
+      'plan_guide',
+      'toolbar_guide',
+      'pipeline_runs',
+      'agent_spawn',
+      'agent_status',
+      'agent_wait',
+      'agent_message',
+      'agent_resume',
+      'agent_stop'
+    ]) {
       expect(tools).not.toContain(removed)
+    }
+    for (const kept of [
+      'agent_list',
+      'agent_send',
+      'subagent_spawn',
+      'subagent_status',
+      'subagent_wait',
+      'subagent_message',
+      'subagent_resume',
+      'subagent_stop'
+    ]) {
+      expect(tools).toContain(kept)
     }
     expect(tools).toContain('pipeline_schema')
     expect(tools).toContain('pipeline_validate')
@@ -67,12 +90,14 @@ describe('feature switches in the MCP server', () => {
     expect(instructions).toContain('pipeline_hello')
     expect(instructions).toContain('aide_guide')
     expect(instructions).toContain('agent_list')
+    expect(instructions).toContain('subagent_spawn')
+    expect(instructions).toContain('subagent_wait')
 
     // Compact leading index sentence must stay <= 240 chars (Codex CLI truncates around ~250 chars)
     // while keeping every enabled domain visible before truncation.
     const firstSentence = instructions.slice(0, instructions.indexOf('. ') + 1)
     expect(firstSentence.length).toBeLessThanOrEqual(240)
-    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'agent_list', 'agent_spawn', 'aide_guide']) {
+    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'agent_list', 'subagent_*', 'aide_guide']) {
       expect(firstSentence).toContain(token)
     }
   })
@@ -142,14 +167,26 @@ describe('feature switches in the MCP server', () => {
     expect(workInstructionFor(AIDE_WORK_INSTRUCTION, ALL_FEATURES_ON)).toBe(AIDE_WORK_INSTRUCTION)
   })
 
-  it('agents off: no agent_* tools and no agent messaging text in instructions', async () => {
+  it('agents off: no agent_* or subagent_* tools and no agent messaging or subagent text in instructions', async () => {
     const mcp = server(() => off('agents'))
     const { tools, instructions } = await session(mcp)
-    expect(tools.filter((t) => t.startsWith('agent_'))).toEqual([])
+    expect(tools.filter((t) => t.startsWith('agent_') || t.startsWith('subagent_'))).toEqual([])
     expect(instructions).not.toContain('agent_list')
     expect(instructions).not.toContain('Agent messaging')
-    expect(await call(mcp, 'agent_list')).toEqual({ text: 'Agent messaging is turned off in Settings.', isError: true })
-    expect(await call(mcp, 'agent_spawn')).toEqual({ text: 'Agent messaging is turned off in Settings.', isError: true })
+    expect(instructions).not.toContain('subagent_')
+    expect(instructions).not.toContain('Subagents')
+    for (const toolName of [
+      'agent_list',
+      'agent_send',
+      'subagent_spawn',
+      'subagent_status',
+      'subagent_wait',
+      'subagent_message',
+      'subagent_resume',
+      'subagent_stop'
+    ]) {
+      expect(await call(mcp, toolName)).toEqual({ text: 'Agent messaging is turned off in Settings.', isError: true })
+    }
   })
 
   it('webView off: no web_view tool and no web view text in instructions', async () => {
@@ -206,6 +243,7 @@ describe('feature switches in the MCP server', () => {
     expect(allOut.hookSpecificOutput.additionalContext).toContain('`pipeline_hello`')
     expect(allOut.hookSpecificOutput.additionalContext).toContain('`aide_guide`')
     expect(allOut.hookSpecificOutput.additionalContext).toContain('`agent_list`')
+    expect(allOut.hookSpecificOutput.additionalContext).toContain('`subagent_spawn`')
 
     const noPlansOut = JSON.parse((await call(mcp, CODEX_SESSION_CONTEXT_TOOL, 'no-plans')).text) as { hookSpecificOutput: { additionalContext: string } }
     expect(noPlansOut.hookSpecificOutput.additionalContext).not.toMatch(/\bplans?\b/i)
@@ -217,6 +255,7 @@ describe('feature switches in the MCP server', () => {
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('pipeline_')
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('plan_')
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('agent_')
+    expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('subagent_')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('mcp__aide')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`aide_guide`')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`view_show`')

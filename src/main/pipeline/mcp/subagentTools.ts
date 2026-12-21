@@ -267,7 +267,7 @@ export function formatWaitResponse(
   }
   if (!skeletonFits()) {
     // Drop resultPath from trailing items first so as many items as fit retain their path
-    // (omitted paths remain retrievable via agent_status(id)).
+    // (omitted paths remain retrievable via subagent_status(id)).
     for (let i = items.length - 1; i >= 0 && !skeletonFits(); i--) {
       items[i] = dropResultPath(items[i])
     }
@@ -326,7 +326,7 @@ export function formatWaitResponse(
   return makePayload(items, omittedIds)
 }
 
-const ID = { type: 'string', description: 'Subagent id returned by agent_spawn.' }
+const ID = { type: 'string', description: 'Subagent id returned by subagent_spawn.' }
 const IDS = { type: 'array', items: ID, minItems: 1, maxItems: 32 }
 const idOf = (value: unknown) => requiredText(value, 'id', 64)
 const data = (value: unknown) => ({ text: JSON.stringify(value) })
@@ -343,7 +343,7 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
 
   return [
     {
-      name: 'agent_spawn',
+      name: 'subagent_spawn',
       description: 'Start a headless subagent in this project using a different CLI if desired. Returns an id immediately. Use permissions: "write" for implementation or commands that change state; otherwise defaults to "read-only". Give it a self-contained task, not your conversation. Call without cli and task to discover enabled and installed headless CLIs.',
       inputSchema: object({
         cli: { type: 'string', description: 'Enabled AIDE CLI id (omit cli and task to list available CLIs and capabilities).' },
@@ -383,7 +383,7 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
       }
     },
     {
-      name: 'agent_status',
+      name: 'subagent_status',
       description: 'Check a headless subagent and get its final result if ready (supports offset and maxChars pagination). Omit id to list your tab’s subagents without their results. Does not block.',
       inputSchema: object({
         id: ID,
@@ -402,7 +402,7 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
       }
     },
     {
-      name: 'agent_wait',
+      name: 'subagent_wait',
       description: 'Wait for any of the given headless subagents to finish, fail, or stop; return all that are then ready with bounded results (and omittedResultIds if the global response budget is reached). When none are ready, returns stillRunning liveness info. Prefer this to polling status. A timeout or user input does not stop the subagents.',
       inputSchema: object({
         ids: IDS,
@@ -437,7 +437,7 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
       }
     },
     {
-      name: 'agent_message',
+      name: 'subagent_message',
       description: 'Send a message inside a running subagent’s current turn. Only available when its CLI supports this natively (canMessage in status). Never interrupts, restarts, or queues a follow-up.',
       inputSchema: object({ id: ID, message: { type: 'string', maxLength: 8000 } }, ['id', 'message']),
       handler: async (args, context) => {
@@ -449,7 +449,7 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
       }
     },
     {
-      name: 'agent_resume',
+      name: 'subagent_resume',
       description: 'Start a follow-up turn in the same CLI session and with the original permissions. The subagent must be inactive and report canResume: true.',
       inputSchema: object({ id: ID, task: { type: 'string', maxLength: 32000 } }, ['id', 'task']),
       handler: (args, context) => {
@@ -458,8 +458,8 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
       }
     },
     {
-      name: 'agent_stop',
-      description: 'Request a stop for a headless subagent. Use agent_wait to wait for the stop to finish. Its CLI session can be continued with agent_resume if canResume is true.',
+      name: 'subagent_stop',
+      description: 'Request a stop for a headless subagent. Use subagent_wait to wait for the stop to finish. Its CLI session can be continued with subagent_resume if canResume is true.',
       inputSchema: object({ id: ID }, ['id']),
       handler: (args, context) => {
         const { runtime, owner } = scope(context)
