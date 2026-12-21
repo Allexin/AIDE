@@ -836,7 +836,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
               '',
               'Where to look first:',
               '- `README.md` — user-facing overview of AIDE features and UI',
-              '- `AGENTS.md` — architecture, panels, config paths, and conventions',
+              '- `docs/development.md` — architecture, project structure, build commands, and doc links',
               '- `docs/` — feature specs (remote access, self-update, file viewer, crash diagnostics, etc.)',
               '- `src/main/` and `src/renderer/src/` — exact implementation, shortcuts, settings, and UI',
               '',
