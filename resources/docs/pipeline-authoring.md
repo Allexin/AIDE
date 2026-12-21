@@ -247,6 +247,20 @@ AIDE composes the prompt; you only write the role file and the step fields.
   `## Project lessons` section appended after the stable role, pipeline context,
   and output contract prefix. Existing machines without `lessons` are completely
   unaffected.
+  - After a run ends (`run_finished` / `run_failed`) for a machine that opts
+    into `lessons` (or when explicitly enabled in config), AIDE runs an
+    asynchronous, read-only **Curator** off the critical path when deterministic
+    friction is detected (`>= 3` finished visits to any step, any escalation,
+    any reported `pipelineIssues`, or run failure); unconfigured non-opt-in
+    machines and clean single-pass runs trigger zero Curator calls. Proposals
+    are written only to local per-user
+    `.aide/users/<user>/memory/candidates.jsonl` (only when the run ended with a
+    confirmed passing fix verified by checks or review) or
+    `pipeline-notes.jsonl`, never to committed `aide/memory/lessons.json`.
+    Configure, enable, or disable it in `aide/config.json` (shared) or
+    `.aide/users/<user>/settings.json` (personal override) with
+    `"curator": false`, `"curator": true`, or
+    `"curator": { "enabled": true, "cli": "...", "model": "...", "effort": "...", "timeoutMin": 5 }`.
 - **Feedback** of the loops it is in, from the second iteration on (§2).
 - **Output contract**: the schema named by `output`. Built-ins:
   - `implementerReport`: `status` (`done` | `blocked` | `plan_wrong`), `summary`, `docsChanged`, `pipelineIssues[]`

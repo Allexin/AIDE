@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events'
+import { existsSync, readFileSync } from 'fs'
 import { dirname, join } from 'path'
 import type { HistoryEntry } from '../pty/cliTools/types'
 import { logEvent } from '../diagnostics'
@@ -9,7 +10,7 @@ import { validateMachine, type ValidationResult } from './engine/validate'
 import { outdatedMessage } from './engine/compat'
 import type { Actor, Escalation, EscalationAnswer, OrchestratorHandling, MachineDefinition, PlanTaskLink, RunState } from './engine/types'
 import { machineUsesLessons, walkSteps, type AgentInputRecord } from '../../shared/pipelineMachine'
-import type { LessonsSnapshot } from '../../shared/pipelineMemory'
+import type { CuratorConfig, LessonsSnapshot } from '../../shared/pipelineMemory'
 import type { RunVisitInfo } from '../../shared/plan'
 import type { HeadlessRun } from './headless/types'
 import type { AgentRequest } from './engine/runner'
@@ -17,6 +18,7 @@ import { pipelineEvents, type PipelineEventType } from './events'
 import type { ShadowStore } from './shadow'
 import { GitConfigError, commitSkipReason, describeGitSetup, resolveCommitRepos, rootSetup, type GitSetup } from './gitConfig'
 import { MemoryStore } from './memory/memoryStore'
+import { PipelineCurator, resolveCuratorConfig } from './memory/curator'
 
 /**
  * Owns pipeline runs per project: the machine library, the single active run,
@@ -45,6 +47,10 @@ export interface ManagerEnvironment {
    * Absent (tests): the project root's repo, as before git modes existed.
    */
   gitSetup?(projectPath: string): Promise<GitSetup>
+  /** Optional Curator config override (`false` disables the async Curator). */
+  curatorConfig?(projectPath: string): boolean | CuratorConfig | undefined
+  /** Optional lookup for the plan's Orchestrator CLI used as Curator default. */
+  planOrchestratorCli?(projectPath: string, planId?: string): string | undefined
 }
 
 export interface RunSnapshot {
@@ -93,14 +99,26 @@ export interface PlanHooks {
   claimEscalation(projectPath: string, run: RunState, escalation: Escalation): boolean
 }
 
+const SAFE_PLAN_ID_RE = /^[A-Za-z0-9_-]+$/
+
 export class PipelineManager extends EventEmitter {
   private readonly active = new Map<string, PipelineRun>()
   /** Tracks a run in the startup window between registration and `run.run()` so intervening `pause`/`stop`/`resume` stay single-flight. */
   private readonly starting = new Map<string, { run: PipelineRun; paused: boolean; resumed: boolean }>()
   private planHooks: PlanHooks | null = null
+  readonly curator: PipelineCurator
 
   constructor(private readonly env: ManagerEnvironment) {
     super()
+    this.curator = new PipelineCurator({
+      runStore: (projectPath) => this.store(projectPath),
+      memoryStore: (projectPath) => this.memoryStore(projectPath),
+      memoryDir: (projectPath) => this.memoryDirPath(projectPath),
+      startAgent: (projectPath, request) => this.startAgent(projectPath, request),
+      checkHeadlessCli: (cli) => this.checkHeadlessCli(cli),
+      resolveConfig: (projectPath) => resolveCuratorConfig(projectPath, dirname(this.memoryDirPath(projectPath)), this.env.curatorConfig?.(projectPath)),
+      planOrchestratorCli: (projectPath, planId) => this.resolvePlanOrchestratorCli(projectPath, planId)
+    })
   }
 
   setPlanHooks(hooks: PlanHooks): void {
@@ -125,9 +143,38 @@ export class PipelineManager extends EventEmitter {
     return new RunStore(this.env.runsRoot(projectPath))
   }
 
+  private memoryDirPath(projectPath: string): string {
+    return this.env.memoryDir ? this.env.memoryDir(projectPath) : join(dirname(this.env.runsRoot(projectPath)), 'memory')
+  }
+
   private memoryStore(projectPath: string): MemoryStore {
-    const userDir = this.env.memoryDir ? this.env.memoryDir(projectPath) : join(dirname(this.env.runsRoot(projectPath)), 'memory')
-    return new MemoryStore(projectPath, userDir)
+    return new MemoryStore(projectPath, this.memoryDirPath(projectPath))
+  }
+
+  private resolvePlanOrchestratorCli(projectPath: string, planId?: string): string | undefined {
+    const provided = this.env.planOrchestratorCli?.(projectPath, planId)
+    if (provided?.trim()) return provided.trim()
+    let targetPlanId = planId
+    if (!targetPlanId) {
+      const activePath = join(dirname(this.memoryDirPath(projectPath)), 'plans', 'active.json')
+      if (existsSync(activePath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(activePath, 'utf8')) as { planId?: unknown }
+          if (typeof parsed.planId === 'string' && parsed.planId.trim()) targetPlanId = parsed.planId.trim()
+        } catch { /* ignore unreadable active plan marker */ }
+      }
+    }
+    if (!targetPlanId || !SAFE_PLAN_ID_RE.test(targetPlanId)) return undefined
+    const planPath = join(projectPath, 'aide', 'plans', `${targetPlanId}.json`)
+    if (!existsSync(planPath)) return undefined
+    try {
+      const parsed = JSON.parse(readFileSync(planPath, 'utf8')) as { orchestrator?: { cli?: unknown } }
+      return typeof parsed.orchestrator?.cli === 'string' && parsed.orchestrator.cli.trim()
+        ? parsed.orchestrator.cli.trim()
+        : undefined
+    } catch {
+      return undefined
+    }
   }
 
   private library(projectPath: string): LibraryEntry[] {
@@ -220,6 +267,9 @@ export class PipelineManager extends EventEmitter {
         const { event, delivery } = pipelineEvents.publish(projectPath, runId, type, data)
         try { store.appendEvent(runId, event as unknown as Record<string, unknown>) } catch { /* run dir removed */ }
         this.emit('event', projectPath, runId, type, data, event.id, delivery)
+        if (type === 'run_finished' || type === 'run_failed') {
+          this.curator.enqueue(projectPath, runId)
+        }
       },
       planCommit: (link, findings) => this.planHooks?.planCommit(projectPath, link, findings) ?? Promise.resolve(() => {}),
       onStateChange: (state: RunState) => {
@@ -374,10 +424,12 @@ export class PipelineManager extends EventEmitter {
 
   /** Before AIDE kills child processes on quit. */
   prepareShutdown(): void {
+    this.curator.shutdown()
     for (const run of this.active.values()) run.markInterrupting()
   }
 
   forget(projectPath: string): void {
+    this.curator.cancelProject(projectPath)
     const run = this.active.get(projectPath)
     if (run && (run.state.status === 'running' || run.state.status === 'pausing')) {
       // Closing the project: interrupt so state is saved consistently; it resumes as paused next time.

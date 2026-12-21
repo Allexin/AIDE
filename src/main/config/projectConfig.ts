@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { ensureProjectUserDirectory, getProjectUserPath } from './projectUserData'
 import type { FeatureLayer } from '../../shared/features'
 import type { GalleryMode } from '../../shared/mediaTypes'
+import type { CuratorConfig } from '../../shared/pipelineMemory'
 import type { WebViewMode } from '../../shared/webView'
 import type { EditorSaveMode } from './appConfig'
 
@@ -30,6 +31,8 @@ export interface ProjectSettings {
   webViewWidth?: number
   /** Last URL opened in this project's Web View. */
   webViewLastUrl?: string
+  /** Per-user override for the async pipeline Curator (`false` disables it). */
+  curator?: boolean | CuratorConfig
 }
 
 export interface ViewerBounds {

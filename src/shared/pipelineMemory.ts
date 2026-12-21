@@ -146,6 +146,43 @@ export interface CuratedRunsFile {
   runs: string[]
 }
 
+// ── Async Curator config & output contract (§2.3) ────────────────────────────
+
+export interface CuratorConfig {
+  /** Enable/disable the asynchronous friction-driven Curator (omitted: auto-enabled only for lessons opt-in machines). */
+  enabled?: boolean
+  /** Headless CLI id to invoke (defaults to plan orchestrator CLI or machine default CLI). */
+  cli?: string
+  /** Optional model override for the Curator CLI. */
+  model?: string
+  /** Optional reasoning effort override for the Curator CLI. */
+  effort?: string
+  /** Bounded execution timeout in minutes (default: 5, clamped to 15 max). */
+  timeoutMin?: number
+}
+
+export type CuratorOutcome = 'NOOP' | 'LESSON_CANDIDATE' | 'PIPELINE_ISSUE'
+
+export interface CuratorLessonProposal {
+  title: string
+  rule: string
+  steps: string[]
+  linkedFiles: string[]
+  reason: string
+}
+
+export interface CuratorPipelineIssueProposal {
+  summary: string
+  suggestion: string
+  evidence: string
+}
+
+export interface CuratorOutput {
+  outcome: CuratorOutcome
+  lesson: CuratorLessonProposal
+  pipelineIssue: CuratorPipelineIssueProposal
+}
+
 /** Canonical single-line rendering of a lesson bullet used for both budget checks and prompt injection. */
 export function formatLessonLine(lesson: Pick<LessonSnapshotItem, 'id' | 'title' | 'rule'>): string {
   return `- **${lesson.title.trim()}** (${lesson.id.trim()}): ${lesson.rule.trim()}`
