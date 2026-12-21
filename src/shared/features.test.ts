@@ -62,6 +62,9 @@ describe('feature switches: helpers', () => {
   it('tools belong to a switch by name prefix; other tools to none', () => {
     const expected: Array<[string, FeatureName | null]> = [
       ['pipeline_hello', 'pipelines'],
+      ['memory_list', 'pipelines'],
+      ['memory_proposals', 'pipelines'],
+      ['memory_apply', 'pipelines'],
       ['plan_run', 'plans'],
       ['agent_list', 'agents'],
       ['agent_send', 'agents'],

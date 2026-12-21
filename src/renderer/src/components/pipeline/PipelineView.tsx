@@ -1,9 +1,12 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { isRunActive, liveKey, usePipelineStore, type VisitRef } from '../../store/usePipelineStore'
+import { logManager } from '../../store/useLogStore'
 import { TranscriptView } from '../history/TranscriptView'
 import { blockTitle, machineClis, walkSteps, type AgentInputRecord, type Step } from '../../../../shared/pipelineMachine'
+import type { MemoryApplyOp, MemorySnapshot } from '../../../../shared/pipelineMemory'
 import { AccountLabel, UsageLabel, useAccountUsage } from '../cli/AccountUsage'
 import { DecisionDetail, PlanPanel, planNeedsAttention, usePastRun } from './PlanView'
+import { LessonsView, lessonMutationDisabledReason } from './LessonsView'
 import { hasPlans, usePlanStore } from '../../store/usePlanStore'
 import { shownFeatures, useFeatureStore } from '../../store/useFeatureStore'
 import { escalationAudience, planProgress } from '../../../../shared/plan'
@@ -118,16 +121,118 @@ export default function PipelineView(): React.ReactElement | null {
   const features = useFeatureStore(shownFeatures)
   const plans = usePlanStore(hasPlans) && features.plans
   const detail = usePlanStore((s) => s.detail)
+  const [subView, setSubView] = useState<'run' | 'lessons'>('run')
+  const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshot | null>(null)
+  const [memoryLoading, setMemoryLoading] = useState(false)
+  const memoryReqSeqRef = useRef(0)
+
+  // Selecting a task run or Orchestrator decision from the Plan panel switches back to the Run view.
+  useEffect(() => {
+    if (detail !== null) setSubView('run')
+  }, [detail])
+
+  const loadMemory = useCallback(async () => {
+    const seq = ++memoryReqSeqRef.current
+    if (!features.pipelines) {
+      setMemorySnapshot(null)
+      setMemoryLoading(false)
+      return
+    }
+    setMemoryLoading(true)
+    try {
+      const snap = await window.editorApi.pipelineMemoryGet()
+      if (seq === memoryReqSeqRef.current) setMemorySnapshot(snap)
+    } catch (err: unknown) {
+      if (seq === memoryReqSeqRef.current) {
+        logManager.append('Pipeline', `Could not read project lessons: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    } finally {
+      if (seq === memoryReqSeqRef.current) setMemoryLoading(false)
+    }
+  }, [features.pipelines])
+
+  useEffect(() => {
+    if (!features.pipelines) {
+      memoryReqSeqRef.current += 1
+      setMemorySnapshot(null)
+      setMemoryLoading(false)
+      setSubView('run')
+      return
+    }
+    void loadMemory()
+    const off = window.editorApi.onPipelineMemoryChanged(() => { void loadMemory() })
+    return () => {
+      memoryReqSeqRef.current += 1
+      off()
+    }
+  }, [features.pipelines, loadMemory])
+
+  const applyMemory = useCallback(async (ops: MemoryApplyOp[], baseRevision?: number): Promise<string | null> => {
+    try {
+      const res = await window.editorApi.pipelineMemoryApply(ops, baseRevision)
+      if (!res.ok) return res.error
+      await loadMemory()
+      return null
+    } catch (err: unknown) {
+      return err instanceof Error ? err.message : String(err)
+    }
+  }, [loadMemory])
+
   // With pipelines off the tab shows the plans only: no run, past or current (§10 of the tracker implementation doc).
   const past = usePastRun(detail?.kind === 'run' && features.pipelines ? detail.runId : null)
   const shownRun = detail?.kind === 'run' ? past : current
-  const pane = detail?.kind === 'decision' ? <DecisionDetail key={detail.number} planId={detail.planId} number={detail.number} />
+  const pendingCount = (memorySnapshot?.candidates.length ?? 0) + (memorySnapshot?.notes.length ?? 0)
+  const lessonsList = memorySnapshot?.lessons ?? []
+  const needsReviewCount = lessonsList.filter(
+    (entry) => entry.validation.status === 'needs_review' || lessonMutationDisabledReason(lessonsList, entry) !== null
+  ).length
+  const approvedCount = lessonsList.length
+
+  const runPane = detail?.kind === 'decision' ? <DecisionDetail key={detail.number} planId={detail.planId} number={detail.number} />
     : !features.pipelines ? <div style={{ padding: 16, color: '#777', fontSize: 12, fontFamily: 'Segoe UI, sans-serif' }}>Pipelines are turned off in Settings. Runs and their history are kept and come back when pipelines are on again.</div>
     : shownRun ? <RunView key={shownRun.runId} run={shownRun} past={detail?.kind === 'run' && current?.runId !== shownRun.runId} withPlan={plans} />
       : <div style={{ padding: 16, color: '#777', fontSize: 12, fontFamily: 'Segoe UI, sans-serif' }}>{detail?.kind === 'run' ? 'Loading…' : plans ? 'No run yet. Open a task to see what happened to it.' : 'No plans or pipeline runs yet.'}</div>
+
+  const pane = features.pipelines && subView === 'lessons'
+    ? <LessonsView snapshot={memorySnapshot} loading={memoryLoading} onRefresh={() => void loadMemory()} onApply={applyMemory} />
+    : runPane
+
+  const subTabStyle = (active: boolean): React.CSSProperties => ({
+    padding: '3px 10px',
+    fontSize: 12,
+    cursor: 'pointer',
+    border: 'none',
+    borderBottom: active ? '2px solid #0e639c' : '2px solid transparent',
+    background: 'transparent',
+    color: active ? '#e0e0e0' : '#858585',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6
+  })
+
   return <div style={{ position: 'absolute', inset: 0, display: 'flex', background: '#1e1e1e' }}>
     {plans && <PlanPanel />}
-    <div style={{ flex: 1, minWidth: 0, position: 'relative' }}>{pane}</div>
+    <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+      {features.pipelines && (
+        <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 4, padding: '0 8px', background: '#252526', borderBottom: '1px solid #333', fontFamily: 'Segoe UI, sans-serif' }}>
+          <button type="button" style={subTabStyle(subView === 'run')} onClick={() => setSubView('run')}>
+            Run
+          </button>
+          <button
+            type="button"
+            style={subTabStyle(subView === 'lessons')}
+            onClick={() => { setSubView('lessons'); void loadMemory() }}
+            title="Approved project lessons, pending Curator candidates, and pipeline health notes"
+          >
+            <span>Lessons</span>
+            {approvedCount > 0 && <span style={{ fontSize: 11, color: '#888' }}>{approvedCount}</span>}
+            {pendingCount > 0 && <span style={{ fontSize: 10, padding: '0 5px', borderRadius: 8, background: '#1b3832', color: '#4ec9b0' }}>{pendingCount} pending</span>}
+            {needsReviewCount > 0 && <span style={{ fontSize: 10, padding: '0 5px', borderRadius: 8, background: '#4a3d1a', color: '#f0c674' }}>{needsReviewCount} review</span>}
+          </button>
+        </div>
+      )}
+      <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>{pane}</div>
+    </div>
   </div>
 }
 

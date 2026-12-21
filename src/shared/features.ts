@@ -106,7 +106,7 @@ export const PLAN_RUN_OFF_TEXT = 'The plan autopilot is unavailable: plans run t
 
 /** MCP tools that belong to a switch, by name prefix; other tools (toolbar_guide) have none. */
 export function toolFeature(toolName: string): FeatureName | null {
-  if (toolName.startsWith('pipeline_')) return 'pipelines'
+  if (toolName.startsWith('pipeline_') || toolName.startsWith('memory_')) return 'pipelines'
   if (toolName.startsWith('plan_')) return 'plans'
   if (toolName.startsWith('agent_')) return 'agents'
   if (toolName === 'web_view') return 'webView'

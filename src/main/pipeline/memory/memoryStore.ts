@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { hostname } from 'os'
 import { dirname, isAbsolute, join, relative, resolve } from 'path'
 import {
@@ -240,11 +240,12 @@ async function withFileLock<T>(lockPath: string, fn: () => Promise<T> | T, optio
 
 let atomicSeq = 0
 
-async function writeAtomic(filePath: string, content: string): Promise<void> {
+async function writeAtomic(filePath: string, content: string | Buffer): Promise<void> {
   mkdirSync(dirname(filePath), { recursive: true })
   const temp = `${filePath}.${process.pid}.${Date.now()}.${++atomicSeq}.tmp`
   try {
-    writeFileSync(temp, content, 'utf8')
+    if (typeof content === 'string') writeFileSync(temp, content, 'utf8')
+    else writeFileSync(temp, content)
     for (let attempt = 0; ; attempt++) {
       try {
         renameSync(temp, filePath)
@@ -587,15 +588,52 @@ function readJsonlFile<T>(filePath: string): T[] {
   })
 }
 
+function serializeJsonl<T>(items: T[]): string {
+  return items.length ? items.map((item) => JSON.stringify(item)).join('\n') + '\n' : ''
+}
+
 async function writeJsonlAtomic<T>(filePath: string, items: T[]): Promise<void> {
-  const content = items.length ? items.map((item) => JSON.stringify(item)).join('\n') + '\n' : ''
-  await writeAtomic(filePath, content)
+  await writeAtomic(filePath, serializeJsonl(items))
 }
 
 export interface RunLessonsEvaluation {
   snapshot: LessonsSnapshot
   validation: LessonValidationMap
   invalidCount: number
+}
+
+export type MemoryWriteTarget = 'lessons' | 'candidates' | 'notes' | 'validation'
+
+export interface MemoryTransactionCommit {
+  lessons?: {
+    file: LessonsFile
+    expectedRevision?: number
+    expectedSha256?: string | null
+  }
+  candidates?: LessonCandidate[]
+  notes?: PipelineNote[]
+  validation?: LessonValidationMap
+}
+
+export interface MemoryTransactionOptions extends LockOptions {
+  /** Optional hook invoked immediately before each target file write in `tx.commit`. */
+  beforeWrite?: (target: MemoryWriteTarget, filePath: string) => Promise<void> | void
+}
+
+export interface MemoryTransactionContext {
+  lessonsExist(): boolean
+  validationExists(): boolean
+  readLessonsWithMeta(): { file: LessonsFile; revision: number; sha256: string | null }
+  readCandidates(): LessonCandidate[]
+  readPipelineNotes(): PipelineNote[]
+  readUsage(): LessonUsageMap
+  readValidation(): LessonValidationMap
+  /**
+   * Persist all modified targets as an all-or-nothing batch under the active locks.
+   * Snapshots every target's pre-image bytes beforehand and rolls back already-written
+   * files in reverse order if any subsequent write fails.
+   */
+  commit(writes: MemoryTransactionCommit): Promise<{ lessonsFile?: LessonsFile }>
 }
 
 export class MemoryStore {
@@ -629,6 +667,163 @@ export class MemoryStore {
 
   lessonsExist(): boolean {
     return existsSync(this.lessonsPath())
+  }
+
+  validationExists(): boolean {
+    return existsSync(this.validationPath())
+  }
+
+  /**
+   * Run an atomic read-modify-write transaction over per-user local memory files
+   * and (when `lockLessons` is true) committed `aide/memory/lessons.json`.
+   *
+   * Lock order is always `lessonsLock` -> `localLock`, matching every other
+   * `MemoryStore` method and serializing against concurrent Curator appends.
+   */
+  async runTransaction<T>(
+    lockLessons: boolean,
+    fn: (tx: MemoryTransactionContext) => Promise<T> | T,
+    options?: MemoryTransactionOptions
+  ): Promise<T> {
+    const lockOpts = this.lockOptions(options)
+    const beforeWrite = options?.beforeWrite
+    const runInner = (): Promise<T> =>
+      withFileLock(this.localLockPath(), async () => {
+        const tx: MemoryTransactionContext = {
+          lessonsExist: () => this.lessonsExist(),
+          validationExists: () => this.validationExists(),
+          readLessonsWithMeta: () => this.readLessonsWithMeta(),
+          readCandidates: () => readJsonlFile<LessonCandidate>(this.candidatesPath()),
+          readPipelineNotes: () => readJsonlFile<PipelineNote>(this.pipelineNotesPath()),
+          readUsage: () => this.readUsage(),
+          readValidation: () => this.readValidation(),
+          commit: async (writes) => {
+            interface PlannedWrite {
+              target: MemoryWriteTarget
+              filePath: string
+              content: string
+              cleanupEmptyParentDir?: string
+            }
+            interface FileBackup {
+              filePath: string
+              existed: boolean
+              content: Buffer | null
+              parentDirExisted: boolean
+              cleanupEmptyParentDir?: string
+            }
+
+            const planned: PlannedWrite[] = []
+            let nextLessonsFile: LessonsFile | undefined
+
+            if (writes.lessons) {
+              if (!lockLessons) {
+                throw new Error('Cannot write lessons.json in a local-only memory transaction.')
+              }
+              const current = this.readLessonsWithMeta()
+              if (writes.lessons.expectedRevision !== undefined && current.revision !== writes.lessons.expectedRevision) {
+                throw new LessonsConflictError(
+                  `${LESSONS_FILE} changed on disk (expected revision ${writes.lessons.expectedRevision}, found ${current.revision}). Reload and retry.`,
+                  writes.lessons.expectedRevision,
+                  current.revision
+                )
+              }
+              if (writes.lessons.expectedSha256 !== undefined && current.sha256 !== writes.lessons.expectedSha256) {
+                throw new LessonsConflictError(
+                  `${LESSONS_FILE} changed on disk since it was read. Reload and retry.`,
+                  writes.lessons.expectedRevision,
+                  current.revision
+                )
+              }
+              nextLessonsFile = {
+                version: LESSONS_SCHEMA_VERSION,
+                revision: current.revision + 1,
+                lessons: writes.lessons.file.lessons
+              }
+              const lessonsFilePath = this.lessonsPath()
+              planned.push({
+                target: 'lessons',
+                filePath: lessonsFilePath,
+                content: serializeLessonsFile(nextLessonsFile),
+                cleanupEmptyParentDir: dirname(lessonsFilePath)
+              })
+            }
+
+            if (writes.candidates !== undefined) {
+              planned.push({
+                target: 'candidates',
+                filePath: this.candidatesPath(),
+                content: serializeJsonl(writes.candidates)
+              })
+            }
+            if (writes.notes !== undefined) {
+              planned.push({
+                target: 'notes',
+                filePath: this.pipelineNotesPath(),
+                content: serializeJsonl(writes.notes)
+              })
+            }
+            if (writes.validation !== undefined) {
+              planned.push({
+                target: 'validation',
+                filePath: this.validationPath(),
+                content: JSON.stringify(writes.validation, null, 2) + '\n'
+              })
+            }
+
+            if (planned.length === 0) return {}
+
+            // Capture exact byte pre-images before modifying any file so a mid-batch write failure can roll back cleanly.
+            const backups: FileBackup[] = planned.map((entry) => {
+              const existed = existsSync(entry.filePath)
+              return {
+                filePath: entry.filePath,
+                existed,
+                content: existed ? readFileSync(entry.filePath) : null,
+                parentDirExisted: entry.cleanupEmptyParentDir ? existsSync(entry.cleanupEmptyParentDir) : true,
+                cleanupEmptyParentDir: entry.cleanupEmptyParentDir
+              }
+            })
+
+            const committed: FileBackup[] = []
+            try {
+              for (let i = 0; i < planned.length; i++) {
+                const entry = planned[i]
+                await beforeWrite?.(entry.target, entry.filePath)
+                await writeAtomic(entry.filePath, entry.content)
+                committed.push(backups[i])
+              }
+            } catch (writeErr) {
+              const rollbackErrors: string[] = []
+              for (let i = committed.length - 1; i >= 0; i--) {
+                const backup = committed[i]
+                try {
+                  if (backup.existed && backup.content !== null) {
+                    await writeAtomic(backup.filePath, backup.content)
+                  } else {
+                    rmSync(backup.filePath, { force: true })
+                    if (backup.cleanupEmptyParentDir && !backup.parentDirExisted) {
+                      try { rmdirSync(backup.cleanupEmptyParentDir) } catch { /* directory not empty or already gone */ }
+                    }
+                  }
+                } catch (rbErr) {
+                  rollbackErrors.push(`${backup.filePath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`)
+                }
+              }
+              if (rollbackErrors.length > 0) {
+                const origMsg = writeErr instanceof Error ? writeErr.message : String(writeErr)
+                throw new Error(`Memory transaction failed (${origMsg}); rollback also encountered errors: ${rollbackErrors.join('; ')}`)
+              }
+              throw writeErr
+            }
+
+            return { ...(nextLessonsFile ? { lessonsFile: nextLessonsFile } : {}) }
+          }
+        }
+        return fn(tx)
+      }, lockOpts)
+
+    if (!lockLessons) return runInner()
+    return withFileLock(this.lessonsLockPath(), runInner, lockOpts)
   }
 
   /**
@@ -842,6 +1037,9 @@ export class MemoryStore {
   /**
    * Validate `aide/memory/lessons.json`, persist local `validation.json`, and build
    * a bounded deeply frozen `LessonsSnapshot` matching `machineId` (without recording usage yet).
+   * Runs under `lessonsLock` (and `localLock` only when lessons or a validation cache exist)
+   * so an in-progress `memory_apply` transaction (including one that rolls back) can never
+   * expose uncommitted lessons, while a clean run with no lessons never creates `userDir`.
    * Never writes to or creates `<project>/aide/memory/`.
    */
   async evaluateLessonsForRun(
@@ -850,44 +1048,60 @@ export class MemoryStore {
     options: { now?: string; maxLessons?: number; maxChars?: number } & LockOptions = {}
   ): Promise<RunLessonsEvaluation> {
     const now = options.now ?? new Date().toISOString()
-    const hasLessonsFile = this.lessonsExist()
-    const { lessons: rawLessons } = this.readLessons()
-
-    const validation: LessonValidationMap = {}
-    const validLessons: ProjectLesson[] = []
-    const seenIds = new Set<string>()
-    let invalidCount = 0
-
-    for (const raw of rawLessons) {
-      const checked = validateLessonEntry(raw, this.projectPath, gitSetup, now)
-      if (!checked.id) {
-        invalidCount += 1
-        continue
+    const lockOpts = this.lockOptions(options)
+    return withFileLock(this.lessonsLockPath(), async () => {
+      const hasLessonsFile = this.lessonsExist()
+      const hasValidationFile = this.validationExists()
+      if (!hasLessonsFile && !hasValidationFile) {
+        return {
+          snapshot: buildLessonsSnapshot([], machineId, {
+            capturedAt: now,
+            maxLessons: options.maxLessons,
+            maxChars: options.maxChars
+          }),
+          validation: {},
+          invalidCount: 0
+        }
       }
-      if (seenIds.has(checked.id)) {
-        invalidCount += 1
-        continue
-      }
-      seenIds.add(checked.id)
-      if (checked.validation) defineOwn(validation, checked.id, checked.validation)
-      if (checked.lesson && checked.validation?.status === 'ok') {
-        validLessons.push(checked.lesson)
-      } else {
-        invalidCount += 1
-      }
-    }
 
-    if (hasLessonsFile || existsSync(this.validationPath())) {
-      await this.writeValidation(validation, options)
-    }
+      return withFileLock(this.localLockPath(), async () => {
+        const { file } = this.readLessonsWithMeta()
 
-    const snapshot = buildLessonsSnapshot(validLessons, machineId, {
-      capturedAt: now,
-      maxLessons: options.maxLessons,
-      maxChars: options.maxChars
-    })
+        const validation: LessonValidationMap = {}
+        const validLessons: ProjectLesson[] = []
+        const seenIds = new Set<string>()
+        let invalidCount = 0
 
-    return { snapshot, validation, invalidCount }
+        for (const raw of file.lessons) {
+          const checked = validateLessonEntry(raw, this.projectPath, gitSetup, now)
+          if (!checked.id) {
+            invalidCount += 1
+            continue
+          }
+          if (seenIds.has(checked.id)) {
+            invalidCount += 1
+            continue
+          }
+          seenIds.add(checked.id)
+          if (checked.validation) defineOwn(validation, checked.id, checked.validation)
+          if (checked.lesson && checked.validation?.status === 'ok') {
+            validLessons.push(checked.lesson)
+          } else {
+            invalidCount += 1
+          }
+        }
+
+        await writeAtomic(this.validationPath(), JSON.stringify(validation, null, 2) + '\n')
+
+        const snapshot = buildLessonsSnapshot(validLessons, machineId, {
+          capturedAt: now,
+          maxLessons: options.maxLessons,
+          maxChars: options.maxChars
+        })
+
+        return { snapshot, validation, invalidCount }
+      }, lockOpts)
+    }, lockOpts)
   }
 
   /**

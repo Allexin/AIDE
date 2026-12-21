@@ -26,6 +26,8 @@ import { commitIndex, commitsSince, headSha, stagedDiff, stagedRecordPaths, stat
 import { checkRepos, resolveGitSetup } from './gitConfig'
 import { ShadowStore } from './shadow'
 import { PlanService } from './plan/planService'
+import { MemoryService } from './memory/memoryService'
+import { LESSONS_FILE } from '../../shared/pipelineMemory'
 import { tabCacheTtl } from './promptCache'
 import { smokeTestMachine } from './smoke'
 import { ptyRegistry } from '../pty/registry'
@@ -99,6 +101,12 @@ export const planService = new PlanService(pipelineManager, {
   commitsSince,
   // Plans run through pipelines: with pipelines off the autopilot cannot start (§10 of the tracker implementation doc).
   runRefusal: (projectPath) => projectFeatures(projectPath).pipelines ? null : PLAN_RUN_OFF_TEXT
+})
+
+/** Project lessons and Curator proposals; MCP memory_* tools and the Pipeline tab Lessons view work through this. */
+export const memoryService = new MemoryService({
+  memoryDir: (projectPath) => getProjectUserPath(projectPath, 'memory'),
+  gitSetup: (projectPath) => resolveGitSetup(projectPath)
 })
 
 /**
@@ -236,6 +244,7 @@ export async function startPipelineServer(): Promise<void> {
           authoringGuide,
           smoke: (projectPath, machineId, pingAgents) => smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents, isCliEnabled),
           plans: planService,
+          memory: memoryService,
           planGuide,
           toolbarGuide,
           workInstruction,
@@ -326,16 +335,21 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
   planService.on('changed', onPlanChanged)
   const onDecisionEntry = (path: string, planId: string, decision: number): void => { if (path === projectPath) send('plan:decision-entry', { planId, decision }) }
   planService.on('decision-entry', onDecisionEntry)
+  const onMemoryChanged = (path: string): void => { if (path === projectPath) send('pipeline-memory:changed', undefined) }
+  memoryService.on('changed', onMemoryChanged)
+  pipelineManager.on('memory-changed', onMemoryChanged)
   const onSubagentUi = (path: string, state: TabSubagentsState): void => { if (path === projectPath) send('subagent:state', state) }
   subagentUiListeners.add(onSubagentUi)
   // aide/config.json may carry the project layer of the feature switches (put there by hand):
   // the window reads its switches again, as it does after Settings saves them.
   const stopConfigWatch = addFsChangeObserver((path, fullPath) => {
     if (path !== projectPath) return
-    const inProject = relative(projectPath, fullPath)
-    if (inProject.split(sep).join('/') === 'aide/config.json') {
+    const rel = relative(projectPath, fullPath).split(sep).join('/')
+    if (rel === 'aide/config.json') {
       webViewService.closeIfDisabled(projectPath)
       send('features:changed', projectPath)
+    } else if (rel === LESSONS_FILE) {
+      send('pipeline-memory:changed', undefined)
     }
   })
   try {
@@ -350,6 +364,8 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
     unsubscribe()
     planService.off('changed', onPlanChanged)
     planService.off('decision-entry', onDecisionEntry)
+    memoryService.off('changed', onMemoryChanged)
+    pipelineManager.off('memory-changed', onMemoryChanged)
     subagentUiListeners.delete(onSubagentUi)
     stopConfigWatch()
     planService.forget(projectPath)

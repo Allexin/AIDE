@@ -261,6 +261,12 @@ AIDE composes the prompt; you only write the role file and the step fields.
     `.aide/users/<user>/settings.json` (personal override) with
     `"curator": false`, `"curator": true`, or
     `"curator": { "enabled": true, "cli": "...", "model": "...", "effort": "...", "timeoutMin": 5 }`.
+  - The Strategist inspects and manages lessons and proposals through the
+    `memory_list`, `memory_proposals`, and `memory_apply` MCP tools (atomic
+    batches of `approve_candidate`, `dismiss_candidate`, `dismiss_note`,
+    `add_lesson`, `update_lesson`, `delete_lesson`, and `revalidate_lesson`),
+    and users can review, approve, dismiss, revalidate, or delete them in the
+    Pipeline/Plan tab's **Lessons** view.
 - **Feedback** of the loops it is in, from the second iteration on (§2).
 - **Output contract**: the schema named by `output`. Built-ins:
   - `implementerReport`: `status` (`done` | `blocked` | `plan_wrong`), `summary`, `docsChanged`, `pipelineIssues[]`

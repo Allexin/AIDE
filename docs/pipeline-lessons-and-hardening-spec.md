@@ -1,6 +1,6 @@
 # Pipeline Hardening & Project Lessons Spec
 
-Status: in progress (§1.1, §1.2, §2.1, §2.2, and §2.3 implemented).
+Status: implemented (§1.1, §1.2, §2.1, §2.2, §2.3, and §2.4 implemented).
 
 This specification covers two sequential workstreams in AIDE's pipeline and plan engine:
 1. **Hardening fixes** for concurrency races, stale-plan application, and accidental commits of AIDE service files.

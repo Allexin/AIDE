@@ -7,7 +7,9 @@ import { machineFileSchema } from '../engine/machineSchema'
 import { compactReport } from '../engine/reportView'
 import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compat'
 import type { PlanService } from '../plan/planService'
+import type { MemoryService } from '../memory/memoryService'
 import { buildPlanTools } from './planTools'
+import { buildMemoryTools } from './memoryTools'
 import { buildViewTools, type ViewToolEnvironment } from './viewTools'
 import { buildWebViewTools, type WebViewToolEnvironment } from './webViewTools'
 import { buildFileTreeTools, type FileTreeToolEnvironment } from './fileTreeTools'
@@ -44,6 +46,8 @@ export interface ToolEnvironment {
   smoke?: (projectPath: string, machineId: string, pingAgents: boolean) => Promise<string>
   /** Plans (`plan_*` tools). */
   plans?: PlanService
+  /** Project lessons and Curator proposals (`memory_*` tools). */
+  memory?: MemoryService
   /** Plan guide text (`plan_guide`). */
   planGuide?: () => string
   /** Toolbar guide text (`toolbar_guide`). */
@@ -115,7 +119,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
   // full per-domain details follow for clients that read the entire instructions string.
   const summaryParts = [
     ...(features.plans ? ['plans (plan_*)'] : []),
-    ...(features.pipelines ? ['pipelines (pipeline_*)'] : []),
+    ...(features.pipelines ? ['pipelines (pipeline_*, memory_*)'] : []),
     'viewer (view_show)',
     ...(features.webView ? ['web view (web_view)'] : []),
     'file tree (filetree_highlight)',
@@ -125,6 +129,7 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
   const intro = [
     `AIDE tools: ${summaryParts.join(', ')}.`,
     ...(features.pipelines ? ['Pipeline orchestration (pipeline_* tools): AIDE runs pipeline machines — multi-step agent work with checks, review loops and commits — deterministically, and you orchestrate them.'] : []),
+    ...(features.pipelines ? ['Project lessons (memory_list, memory_proposals, memory_apply): inspect approved pipeline lessons and Curator proposals, and approve, update, revalidate, or dismiss them.'] : []),
     ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; plan_guide says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
     ...(features.agents ? ['Subagents (agent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use agent_wait for results.'] : []),
@@ -625,6 +630,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
         return waitText(await waitForEvent(context, null, since, waitSeconds(seconds, DEFAULT_WAIT_SEC)), env(), context.projectPath, context.tabId)
       }
     })),
+    ...buildMemoryTools(() => ({ memory: env().memory })),
     ...buildViewTools(() => ({ show: env().viewShow })),
     ...buildWebViewTools(() => env().webView ?? {}),
     ...buildFileTreeTools(() => env().fileTree ?? {}),

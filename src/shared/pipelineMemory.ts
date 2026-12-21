@@ -187,3 +187,99 @@ export interface CuratorOutput {
 export function formatLessonLine(lesson: Pick<LessonSnapshotItem, 'id' | 'title' | 'rule'>): string {
   return `- **${lesson.title.trim()}** (${lesson.id.trim()}): ${lesson.rule.trim()}`
 }
+
+// ── Strategist MCP tools & Pipeline tab Lessons UI (§2.4) ────────────────────
+
+/** Input form for a linked file in MCP/IPC operations (`string` path or `{ repo?, path }`). */
+export type LessonLinkedFileInput = string | { repo?: string; path: string }
+
+/** Approved lesson paired with its local validation status and optional local usage stats. */
+export interface LessonViewEntry {
+  lesson: ProjectLesson
+  validation: LessonValidationEntry
+  usage?: LessonUsageEntry
+}
+
+/** Result of `memory_list`. */
+export interface MemoryLessonsResult {
+  revision: number
+  lessons: LessonViewEntry[]
+}
+
+/** Result of `memory_proposals`. */
+export interface MemoryProposalsResult {
+  candidates: LessonCandidate[]
+  notes: PipelineNote[]
+}
+
+/** Combined snapshot shown in the Pipeline/Plan tab Lessons view. */
+export interface MemorySnapshot {
+  revision: number
+  lessons: LessonViewEntry[]
+  candidates: LessonCandidate[]
+  notes: PipelineNote[]
+  error?: string
+}
+
+/** Atomic batch operations accepted by `memory_apply` and UI actions. */
+export type MemoryApplyOp =
+  | {
+      op: 'approve_candidate'
+      candidateId: string
+      lessonId?: string
+      title?: string
+      rule?: string
+      machines?: string[] | null
+      steps?: string[] | null
+      linkedFiles?: LessonLinkedFileInput[] | null
+    }
+  | {
+      op: 'dismiss_candidate'
+      candidateId: string
+    }
+  | {
+      op: 'dismiss_note'
+      noteId: string
+    }
+  | {
+      op: 'add_lesson'
+      id?: string
+      title: string
+      rule: string
+      machines?: string[]
+      steps?: string[]
+      linkedFiles?: LessonLinkedFileInput[]
+    }
+  | {
+      op: 'update_lesson'
+      id: string
+      title?: string
+      rule?: string
+      machines?: string[] | null
+      steps?: string[] | null
+      linkedFiles?: LessonLinkedFileInput[] | null
+    }
+  | {
+      op: 'delete_lesson'
+      id: string
+    }
+  | {
+      op: 'revalidate_lesson'
+      id: string
+    }
+
+export interface MemoryApplyOpResult {
+  op: MemoryApplyOp['op']
+  id: string
+  status: string
+}
+
+export interface MemoryApplyResult {
+  revision: number
+  lessonsChanged: boolean
+  applied: MemoryApplyOpResult[]
+}
+
+export type MemoryApplyResponse =
+  | { ok: true; result: MemoryApplyResult }
+  | { ok: false; error: string }

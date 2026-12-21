@@ -117,7 +117,8 @@ export class PipelineManager extends EventEmitter {
       startAgent: (projectPath, request) => this.startAgent(projectPath, request),
       checkHeadlessCli: (cli) => this.checkHeadlessCli(cli),
       resolveConfig: (projectPath) => resolveCuratorConfig(projectPath, dirname(this.memoryDirPath(projectPath)), this.env.curatorConfig?.(projectPath)),
-      planOrchestratorCli: (projectPath, planId) => this.resolvePlanOrchestratorCli(projectPath, planId)
+      planOrchestratorCli: (projectPath, planId) => this.resolvePlanOrchestratorCli(projectPath, planId),
+      onMemoryChanged: (projectPath) => { this.emit('memory-changed', projectPath) }
     })
   }
 
@@ -349,6 +350,7 @@ export class PipelineManager extends EventEmitter {
       if (memory && lessonsSnapshot?.lessons.length) {
         try {
           await memory.recordUsage(lessonsSnapshot.lessons.map((l) => l.id), run.runId, lessonsSnapshot.capturedAt)
+          this.emit('memory-changed', projectPath)
         } catch (err) {
           logEvent('pipeline.lessons_usage_failed', { runId: run.runId, machineId, message: err instanceof Error ? err.message : String(err) }, 'warn')
         }

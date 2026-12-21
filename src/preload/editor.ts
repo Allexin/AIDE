@@ -206,6 +206,13 @@ export interface EditorAPI {
   pipelineGetCheckLog: (runId: string, node: string, visit: number) => Promise<string>
   pipelineGetReport: (runId: string) => Promise<unknown>
   onPipelineRunState: (cb: (snapshot: unknown) => void) => () => void
+  // Pipeline memory (lessons, Curator candidates, pipeline health notes)
+  pipelineMemoryGet: () => Promise<import('../shared/pipelineMemory').MemorySnapshot | null>
+  pipelineMemoryApply: (
+    ops: import('../shared/pipelineMemory').MemoryApplyOp[],
+    baseRevision?: number
+  ) => Promise<import('../shared/pipelineMemory').MemoryApplyResponse>
+  onPipelineMemoryChanged: (cb: () => void) => () => void
   // Plans
   planGet: () => Promise<unknown>
   planControl: (action: 'run' | 'pause' | 'approve' | 'activate', options?: { planId?: string; note?: string; redecide?: boolean }) => Promise<string | null>
@@ -543,6 +550,13 @@ const editorApi: EditorAPI = {
   pipelineGetAgentInput: (runId, node, visit) => ipcRenderer.invoke('pipeline:get-agent-input', runId, node, visit),
   pipelineGetCheckLog: (runId, node, visit) => ipcRenderer.invoke('pipeline:get-check-log', runId, node, visit),
   pipelineGetReport: (runId) => ipcRenderer.invoke('pipeline:get-report', runId),
+  pipelineMemoryGet: () => ipcRenderer.invoke('pipeline-memory:get'),
+  pipelineMemoryApply: (ops, baseRevision) => ipcRenderer.invoke('pipeline-memory:apply', ops, baseRevision),
+  onPipelineMemoryChanged: (cb: () => void): (() => void) => {
+    const handler = (): void => cb()
+    ipcRenderer.on('pipeline-memory:changed', handler)
+    return () => ipcRenderer.removeListener('pipeline-memory:changed', handler)
+  },
   planGet: () => ipcRenderer.invoke('plan:get'),
   planControl: (action, options) => ipcRenderer.invoke('plan:control', action, options ?? {}),
   planGetRunSnapshot: (runId) => ipcRenderer.invoke('plan:run-snapshot', runId),

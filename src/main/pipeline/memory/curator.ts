@@ -168,6 +168,7 @@ export interface CuratorHost {
   checkHeadlessCli(cli: string): string | null
   resolveConfig?(projectPath: string): ResolvedCuratorConfig
   planOrchestratorCli?(projectPath: string, planId?: string): string | undefined
+  onMemoryChanged?(projectPath: string): void
 }
 
 export interface CuratorOptions {
@@ -1221,6 +1222,7 @@ export class PipelineCurator {
       }
       await memory.appendCandidate(candidate)
       await memory.markRunCurated(runId)
+      this.host.onMemoryChanged?.(projectPath)
       return { status: 'completed', outcome: 'LESSON_CANDIDATE' }
     }
 
@@ -1237,6 +1239,7 @@ export class PipelineCurator {
       }
       await memory.appendPipelineNote(note)
       await memory.markRunCurated(runId)
+      this.host.onMemoryChanged?.(projectPath)
       return { status: 'completed', outcome: 'PIPELINE_ISSUE' }
     }
 

@@ -298,6 +298,13 @@ interface EditorAPI {
   pipelineGetCheckLog: (runId: string, node: string, visit: number) => Promise<string>
   pipelineGetReport: (runId: string) => Promise<Record<string, unknown> | null>
   onPipelineRunState: (cb: (snapshot: PipelineRunSnapshot) => void) => () => void
+  // Pipeline memory (lessons, Curator candidates, pipeline health notes)
+  pipelineMemoryGet: () => Promise<import('../../shared/pipelineMemory').MemorySnapshot | null>
+  pipelineMemoryApply: (
+    ops: import('../../shared/pipelineMemory').MemoryApplyOp[],
+    baseRevision?: number
+  ) => Promise<import('../../shared/pipelineMemory').MemoryApplyResponse>
+  onPipelineMemoryChanged: (cb: () => void) => () => void
   // Plans
   planGet: () => Promise<import('../../shared/plan').PlanSnapshot | null>
   planControl: (action: 'run' | 'pause' | 'approve' | 'activate', options?: { planId?: string; note?: string; redecide?: boolean }) => Promise<string | null>

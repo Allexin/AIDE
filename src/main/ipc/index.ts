@@ -24,7 +24,8 @@ import {
   type ToolbarItem
 } from '../config/toolbarConfig'
 import { openProjectAndTrack } from '../windows/editor'
-import { featureBusy, peerStore, pipelineView, planService, subagents } from '../pipeline'
+import { featureBusy, memoryService, peerStore, pipelineView, planService, subagents } from '../pipeline'
+import { parseMemoryApplyOps } from '../pipeline/mcp/memoryTools'
 import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
 import { featureRefusal, featureSaveRefusal, projectFeatures, readFeatureLayers, requireFeature, writeGlobalFeatures, writePersonalFeatures } from '../config/features'
 import { ALL_FEATURES_ON, parseFeatureLayer, type FeatureLayer, type FeatureName } from '../../shared/features'
@@ -626,6 +627,31 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.handle('pipeline:get-report', (event, runId: string) => {
     const projectPath = projectWith(event, 'pipelines')
     return projectPath ? pipelineView.report(projectPath, runId) : null
+  })
+  // ── Pipeline memory: lessons, candidates & health notes ────────────────────────
+  ipcMain.handle('pipeline-memory:get', async (event) => {
+    const projectPath = projectWith(event, 'pipelines')
+    return projectPath ? memoryService.snapshot(projectPath) : null
+  })
+  ipcMain.handle('pipeline-memory:apply', async (event, ops: unknown, baseRevision?: unknown) => {
+    const projectPath = projectOf(event.sender)
+    if (!projectPath) return { ok: false as const, error: 'No project.' }
+    const refused = featureRefusal(projectPath, 'pipelines')
+    if (refused) return { ok: false as const, error: refused }
+    try {
+      const parsedOps = parseMemoryApplyOps(ops)
+      let parsedRevision: number | undefined
+      if (baseRevision !== undefined && baseRevision !== null) {
+        if (typeof baseRevision !== 'number' || !Number.isInteger(baseRevision) || baseRevision < 0) {
+          return { ok: false as const, error: '"baseRevision" must be a non-negative integer.' }
+        }
+        parsedRevision = baseRevision
+      }
+      const result = await memoryService.apply(projectPath, parsedOps, { baseRevision: parsedRevision, actor: 'user' })
+      return { ok: true as const, result }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : String(err) }
+    }
   })
   ipcMain.handle('subagent:list', (event) => {
     const projectPath = projectOf(event.sender)
