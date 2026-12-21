@@ -19,13 +19,14 @@ import { getProjectUserPath } from '../config/projectUserData'
 import { getRegisteredTools, getToolById } from '../pty/cliTools/registry'
 import { startHeadless } from './headless'
 import { AccountPool, poolHandles } from './accountPool'
+import { currentAccount, lastAccountSwitch } from '../accounts/accountSwitch'
 import { EventRelay } from './eventRelay'
 import { failedRun } from './headless/common'
 import { killAllProcessTreesSync, runShellCommand } from './processRunner'
 import { commitIndex, commitsSince, headSha, stagedDiff, stagedRecordPaths, status, workingDiff } from './git'
 import { checkRepos, resolveGitSetup } from './gitConfig'
 import { ShadowStore } from './shadow'
-import { PlanService } from './plan/planService'
+import { PlanService, readAccountSnapshot } from './plan/planService'
 import { MemoryService } from './memory/memoryService'
 import { LESSONS_FILE } from '../../shared/pipelineMemory'
 import { tabCacheTtl } from './promptCache'
@@ -100,7 +101,8 @@ export const planService = new PlanService(pipelineManager, {
   headSha,
   commitsSince,
   // Plans run through pipelines: with pipelines off the autopilot cannot start (§10 of the tracker implementation doc).
-  runRefusal: (projectPath) => projectFeatures(projectPath).pipelines ? null : PLAN_RUN_OFF_TEXT
+  runRefusal: (projectPath) => projectFeatures(projectPath).pipelines ? null : PLAN_RUN_OFF_TEXT,
+  accountSnapshot: (cli) => readAccountSnapshot(cli, currentAccount, lastAccountSwitch)
 })
 
 /** Project lessons and Curator proposals; MCP memory_* tools and the Pipeline tab Lessons view work through this. */

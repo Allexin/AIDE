@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import type { AutopilotState, DecisionRecord, JournalEntry, PlanFile, PlanListEntry } from '../../../shared/plan'
+import type { AutopilotState, DecisionRecord, JournalEntry, OrchestratorShiftState, PlanFile, PlanListEntry, ShiftNoteRecord } from '../../../shared/plan'
 import type { AgentInputRecord } from '../../../shared/pipelineMachine'
 import { planProblems, serializePlan } from './planFile'
 
@@ -162,10 +162,70 @@ export class PlanStore {
   }
 }
 
-/** An autopilot state written before `lastCommits` had one `lastCommit`, the HEAD of the root repo: read it as `{ root }`. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isNullableNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function isShiftState(value: unknown): value is OrchestratorShiftState {
+  if (!isRecord(value)) return false
+  const inFlight = value.inFlight
+  const validInFlight = inFlight === undefined || inFlight === null ||
+    (isRecord(inFlight) && Number.isInteger(inFlight.decision) && typeof inFlight.startedAt === 'string')
+  return Number.isInteger(value.shiftId) && (value.shiftId as number) >= 1 &&
+    isNullableString(value.sessionId) &&
+    typeof value.cli === 'string' &&
+    isNullableString(value.model) &&
+    isNullableString(value.effort) &&
+    isNullableString(value.accountId) &&
+    isNullableNumber(value.accountSwitchAt) &&
+    Number.isInteger(value.planRevision) &&
+    typeof value.configHash === 'string' &&
+    isNullableString(value.specHash) &&
+    isNullableString(value.phase) &&
+    Number.isInteger(value.turns) && (value.turns as number) >= 0 &&
+    typeof value.startedAt === 'string' &&
+    typeof value.lastUsedAt === 'string' &&
+    validInFlight
+}
+
+function isShiftNoteRecord(value: unknown): value is ShiftNoteRecord {
+  if (!isRecord(value)) return false
+  return typeof value.text === 'string' &&
+    Number.isInteger(value.shiftId) && (value.shiftId as number) >= 1 &&
+    Number.isInteger(value.decision) && (value.decision as number) >= 1 &&
+    Number.isInteger(value.planRevision) &&
+    isNullableString(value.specHash) &&
+    typeof value.goalHash === 'string' &&
+    isNullableString(value.endedReason) &&
+    typeof value.savedAt === 'string'
+}
+
+/**
+ * Normalize an autopilot state read from disk:
+ * - Migrate pre-`lastCommits` files (`lastCommit`, the HEAD of the root repo, is read as `{ root }`).
+ * - Keep legacy files without `shift` / `lastShiftNote` unchanged, preserve valid records, and drop malformed ones to `null`.
+ */
 export function currentAutopilot(state: AutopilotState): AutopilotState {
-  if (state.lastCommits && typeof state.lastCommits === 'object') return state
-  const legacy = state as AutopilotState & { lastCommit?: string | null }
-  const { lastCommit, ...rest } = legacy
-  return { ...rest, lastCommits: typeof lastCommit === 'string' && lastCommit ? { root: lastCommit } : {} }
+  let normalized: AutopilotState = state
+  if (!isRecord(state.lastCommits)) {
+    const legacy = state as AutopilotState & { lastCommit?: string | null }
+    const { lastCommit, ...rest } = legacy
+    normalized = { ...rest, lastCommits: typeof lastCommit === 'string' && lastCommit ? { root: lastCommit } : {} }
+  }
+  const badShift = normalized.shift !== undefined && normalized.shift !== null && !isShiftState(normalized.shift)
+  const badNote = normalized.lastShiftNote !== undefined && normalized.lastShiftNote !== null && !isShiftNoteRecord(normalized.lastShiftNote)
+  if (!badShift && !badNote) return normalized
+  return {
+    ...normalized,
+    ...(badShift ? { shift: null } : {}),
+    ...(badNote ? { lastShiftNote: null } : {})
+  }
 }

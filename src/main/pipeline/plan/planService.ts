@@ -27,6 +27,39 @@ import { journalCommitsText, skippedLabel } from '../../../shared/pipelineCommit
  * an Orchestrator call as it streams.
  */
 
+/** Default verified CLI adapters whose headless resume semantics support persistent Orchestrator shifts. */
+export const DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS: readonly string[] = ['claude-code', 'codex', 'antigravity']
+
+/** Whether `cli` is in the default verified allowlist for persistent Orchestrator shifts. */
+export function defaultSupportsPersistentCli(cli: string): boolean {
+  return DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS.includes(cli)
+}
+
+export interface AccountSnapshot {
+  accountId: string | null
+  switchedAt: number | null
+  reliable: boolean
+}
+
+/**
+ * Capture the CLI's current account identity and switch generation.
+ * Marks `reliable: false` if reading the account throws or if a switch occurred while reading.
+ */
+export async function readAccountSnapshot(
+  cli: string,
+  readCurrentAccount: (cli: string) => Promise<string | null>,
+  readLastSwitch: (cli: string) => number | undefined
+): Promise<AccountSnapshot> {
+  const switchedBefore = readLastSwitch(cli) ?? null
+  try {
+    const accountId = await readCurrentAccount(cli)
+    const switchedAfter = readLastSwitch(cli) ?? null
+    return { accountId, switchedAt: switchedAfter, reliable: switchedBefore === switchedAfter }
+  } catch {
+    return { accountId: null, switchedAt: readLastSwitch(cli) ?? null, reliable: false }
+  }
+}
+
 export interface PlanEnvironment {
   /** Per-user directory for the plans of this project. */
   userDir(projectPath: string): string
@@ -36,6 +69,10 @@ export interface PlanEnvironment {
   commitsSince(cwd: string, since: string): Promise<string[]>
   /** Why the autopilot cannot start now (pipelines turned off in Settings); null when it can. */
   runRefusal?(projectPath: string): string | null
+  /** Whether a CLI adapter's headless resume semantics are verified for persistent Orchestrator shifts. */
+  supportsPersistentCli?(cli: string): boolean
+  /** Current account identity and switch generation for a CLI, used to detect cross-project account switches. */
+  accountSnapshot?(cli: string): Promise<AccountSnapshot>
 }
 
 const DEFAULT_MAX_UNREVIEWED = 5
@@ -181,6 +218,11 @@ export class PlanService extends EventEmitter {
       if (type === 'run_finished' || type === 'run_failed') this.onRunEnded(projectPath, runId, type === 'run_finished', data)
     })
     manager.on('state', (projectPath: string) => this.emit('changed', projectPath))
+  }
+
+  /** Whether `cli` is verified for persistent Orchestrator shifts (env hook, defaulting to the allowlist). */
+  supportsPersistentCli(cli: string): boolean {
+    return this.env.supportsPersistentCli ? this.env.supportsPersistentCli(cli) : defaultSupportsPersistentCli(cli)
   }
 
   private store(projectPath: string): PlanStore {

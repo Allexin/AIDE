@@ -50,6 +50,12 @@ export interface PlanOrchestrator {
    * Strategist sees them; it may still pass one on. Absent: all go to the Strategist.
    */
   escalations?: EscalationKind[]
+  /** Enables shift-scoped session persistence for this plan's Orchestrator (default false). */
+  persistent?: boolean
+  /** Maximum actual CLI invocations (including retries and escalation answers) inside one shift (default 12). */
+  maxTurns?: number
+  /** Maximum idle gap in minutes between turns of the same shift (default 720). */
+  idleTtlMin?: number
 }
 
 export type EscalationKind = 'step' | 'gate' | 'limit' | 'engine'
@@ -103,6 +109,42 @@ export interface EscalationDecision {
   proposal: string
 }
 
+export interface OrchestratorShiftState {
+  /** Monotonic shift counter per plan (1, 2, 3, ...). */
+  shiftId: number
+  /** Active CLI session id to resume, or null when the next call must bootstrap fresh. */
+  sessionId: string | null
+  cli: string
+  model: string | null
+  effort: string | null
+  /** Account identity and lastAccountSwitch timestamp captured when the session started. */
+  accountId: string | null
+  accountSwitchAt: number | null
+  /** Fingerprints bound to this session. */
+  planRevision: number
+  configHash: string
+  specHash: string | null
+  /** Phase of the active slice (null when the current/next task has no phase). */
+  phase: string | null
+  /** Actual CLI invocations made in this shift (including schema-validation retries). */
+  turns: number
+  startedAt: string
+  lastUsedAt: string
+  /** Set BEFORE launching a CLI call and cleared ONLY after AIDE commits the outcome. */
+  inFlight?: { decision: number; startedAt: string } | null
+}
+
+export interface ShiftNoteRecord {
+  text: string
+  shiftId: number
+  decision: number
+  planRevision: number
+  specHash: string | null
+  goalHash: string
+  endedReason: string | null
+  savedAt: string
+}
+
 export interface AutopilotState {
   planId: string
   status: AutopilotStatus
@@ -122,6 +164,10 @@ export interface AutopilotState {
   decisions: number
   /** The Orchestrator call on an escalation of the running step, while it decides. */
   answering?: { decision: number; node: string; kind: EscalationKind } | null
+  /** Active persistent Orchestrator shift state, or null/absent when stateless or not started. */
+  shift?: OrchestratorShiftState | null
+  /** Last accepted shift note, stored separately from `shift.sessionId` so it survives session resets. */
+  lastShiftNote?: ShiftNoteRecord | null
   /** Id of the last plan event, so numbering continues after an AIDE restart. */
   lastEventId: number
   updatedAt: string
@@ -129,6 +175,8 @@ export interface AutopilotState {
 
 export type JournalEntry =
   | { kind: 'decision'; at: string; startedAt: string; decision: number; task: string; verdict: 'next' | 'wake' | 'answer' | 'escalate'; reason: string; proposal?: string; handoff?: string; costUsd: number | null; shadow?: boolean
+      /** Persistent shift metadata, present when the Orchestrator ran in persistent mode. */
+      shiftId?: number; turn?: number; resumed?: boolean; resetReason?: string
       /** An answer to an escalation inside the task's run, rather than a decision between tasks. */
       escalation?: { runId: string; id: string; kind: EscalationKind; node: string; action?: string; text?: string } }
   | { kind: 'run'; at: string; task: string; runId: string; result: string; commits: string[]; costUsd: number

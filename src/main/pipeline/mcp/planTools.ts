@@ -46,7 +46,10 @@ const ORCHESTRATOR_SCHEMA = OBJECT({
   prompt: { type: 'string', description: 'What the Orchestrator checks after each step and when it wakes you.' },
   maxUnreviewed: { type: 'number', description: 'Tasks in a row without you before you are woken anyway. Default 5.' },
   shadow: { type: 'boolean', description: 'Decisions are shown to you instead of being carried out.' },
-  escalations: { type: 'array', items: { type: 'string', enum: ['step', 'gate', 'limit', 'engine'] }, description: 'Kinds of escalation inside a plan step the Orchestrator answers before you see them; it passes on what it cannot decide, and never stops a run. Absent: all come to you.' }
+  escalations: { type: 'array', items: { type: 'string', enum: ['step', 'gate', 'limit', 'engine'] }, description: 'Kinds of escalation inside a plan step the Orchestrator answers before you see them; it passes on what it cannot decide, and never stops a run. Absent: all come to you.' },
+  persistent: { type: 'boolean', description: 'Keep one read-only Orchestrator CLI session across a bounded shift of tasks and escalations (verified adapters only). Default false.' },
+  maxTurns: { type: 'integer', minimum: 1, description: 'Maximum actual CLI invocations (including retries and escalation answers) inside one persistent shift before AIDE starts a fresh shift. Default 12.' },
+  idleTtlMin: { type: 'integer', minimum: 1, description: 'Maximum idle gap in minutes between turns of the same persistent shift before AIDE starts a fresh shift. Default 720.' }
 }, ['cli', 'prompt'])
 
 const OPS_SCHEMA = {

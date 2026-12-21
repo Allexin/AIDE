@@ -12,7 +12,7 @@ import { ENGINE_VERSION } from '../engine/compat'
 import { parsePorcelain } from '../git'
 import { pipelineEvents } from '../events'
 import { buildRemotePlanView } from '../../remote/planView'
-import { decisionSchema, PlanService, type PlanEnvironment } from './planService'
+import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, PlanService, readAccountSnapshot, type PlanEnvironment } from './planService'
 import type { GitSetup } from '../gitConfig'
 import type { OrchestratorDecision, PlanFile } from '../../../shared/plan'
 
@@ -76,6 +76,8 @@ interface FixtureOptions {
   headSha?: PlanEnvironment['headSha']
   commitsSince?: PlanEnvironment['commitsSince']
   runRefusal?: PlanEnvironment['runRefusal']
+  supportsPersistentCli?: PlanEnvironment['supportsPersistentCli']
+  accountSnapshot?: PlanEnvironment['accountSnapshot']
 }
 
 function fixture(options: FixtureOptions = {}): Fixture {
@@ -138,7 +140,9 @@ function fixture(options: FixtureOptions = {}): Fixture {
     userDir: (p) => join(p, '.aide', 'plans'),
     headSha: options.headSha ?? (async () => `head${fx.committed.length}`),
     commitsSince: options.commitsSince ?? (async () => []),
-    ...(options.runRefusal ? { runRefusal: options.runRefusal } : {})
+    ...(options.runRefusal ? { runRefusal: options.runRefusal } : {}),
+    ...(options.supportsPersistentCli ? { supportsPersistentCli: options.supportsPersistentCli } : {}),
+    ...(options.accountSnapshot ? { accountSnapshot: options.accountSnapshot } : {})
   })
   fx.server = new McpServer({ name: 'aide', version: '1', instructions: '' }, () => buildPipelineTools(() => ({ aideVersion: '1', launcherPath: 'x', manager: fx.manager, plans: fx.plans, planGuide: () => 'guide' })))
   lastFixture = fx
@@ -1772,5 +1776,92 @@ describe('hardening: orchestrator races & pre-apply freshness', () => {
     expect(finalState.unreviewed).toBe(0)
     expect(orchestratorCalls).toBe(2)
     expect(fx.file().tasks.map((t) => t.status)).toEqual(['done', 'pending'])
+  })
+})
+
+describe('persistent orchestrator config, adapter gate, and accountSnapshot', () => {
+  it('uses the §1.2 verified CLI allowlist by default and respects PlanEnvironment.supportsPersistentCli', () => {
+    expect(DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS).toEqual(['claude-code', 'codex', 'antigravity'])
+    for (const cli of ['claude-code', 'codex', 'antigravity']) expect(defaultSupportsPersistentCli(cli)).toBe(true)
+    for (const cli of ['cursor-agent', 'open-code', 'devin', 'qwen-code', 'unknown']) expect(defaultSupportsPersistentCli(cli)).toBe(false)
+
+    const defaultFx = fixture()
+    expect(defaultFx.plans.supportsPersistentCli('claude-code')).toBe(true)
+    expect(defaultFx.plans.supportsPersistentCli('codex')).toBe(true)
+    expect(defaultFx.plans.supportsPersistentCli('antigravity')).toBe(true)
+    expect(defaultFx.plans.supportsPersistentCli('open-code')).toBe(false)
+
+    const customFx = fixture({ supportsPersistentCli: (cli) => cli === 'open-code' })
+    expect(customFx.plans.supportsPersistentCli('open-code')).toBe(true)
+    expect(customFx.plans.supportsPersistentCli('claude-code')).toBe(false)
+  })
+
+  it('readAccountSnapshot captures accountId/switchedAt and detects concurrent switches or probe errors', async () => {
+    expect(await readAccountSnapshot('claude-code', async () => 'acc-1', () => 1700000000000)).toEqual({
+      accountId: 'acc-1',
+      switchedAt: 1700000000000,
+      reliable: true
+    })
+
+    expect(await readAccountSnapshot('antigravity', async () => null, () => undefined)).toEqual({
+      accountId: null,
+      switchedAt: null,
+      reliable: true
+    })
+
+    let switched: number | undefined = 100
+    const racing = await readAccountSnapshot(
+      'codex',
+      async () => {
+        switched = 200
+        return 'acc-old'
+      },
+      () => switched
+    )
+    expect(racing).toEqual({ accountId: 'acc-old', switchedAt: 200, reliable: false })
+
+    const failed = await readAccountSnapshot(
+      'claude-code',
+      async () => { throw new Error('keychain locked') },
+      () => 500
+    )
+    expect(failed).toEqual({ accountId: null, switchedAt: 500, reliable: false })
+  })
+
+  it('plan_create and plan_edit accept and validate persistent orchestrator fields via MCP', async () => {
+    const fx = fixture()
+    const created = await call(fx, 'plan_create', {
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'Check steps.', persistent: true, maxTurns: 10, idleTtlMin: 120 },
+      tasks: [{ id: 'a', title: 'A', machine: 'feature' }]
+    })
+    expect(created.isError).toBeUndefined()
+    expect(fx.file().orchestrator).toEqual({ cli: 'claude-code', prompt: 'Check steps.', persistent: true, maxTurns: 10, idleTtlMin: 120 })
+
+    const badCreate = await call(fx, 'plan_create', {
+      id: 'q',
+      title: 'Q',
+      orchestrator: { cli: 'claude-code', prompt: 'Check.', maxTurns: 0 },
+      tasks: [{ id: 'a', title: 'A' }]
+    })
+    expect(badCreate.isError).toBe(true)
+    expect(badCreate.text).toContain('"maxTurns" must be a positive integer')
+
+    const edited = await call(fx, 'plan_edit', {
+      planId: 'p',
+      baseRevision: 1,
+      ops: [{ op: 'set', orchestrator: { cli: 'claude-code', prompt: 'Check steps.', persistent: false, maxTurns: 6, idleTtlMin: 60 } }]
+    })
+    expect(edited.isError).toBeUndefined()
+    expect(fx.file().orchestrator).toEqual({ cli: 'claude-code', prompt: 'Check steps.', persistent: false, maxTurns: 6, idleTtlMin: 60 })
+
+    const badEdit = await call(fx, 'plan_edit', {
+      planId: 'p',
+      baseRevision: 2,
+      ops: [{ op: 'set', orchestrator: { cli: 'claude-code', prompt: 'Check steps.', idleTtlMin: -5 } }]
+    })
+    expect(badEdit.isError).toBe(true)
+    expect(badEdit.text).toContain('"idleTtlMin" must be a positive integer')
   })
 })

@@ -10,7 +10,7 @@ const TASK_STATUSES = ['pending', 'done', 'blocked', 'dropped']
 const PLAN_STATES = ['draft', 'approved', 'done', 'dropped']
 
 const TASK_KEYS = ['id', 'title', 'status', 'reason', 'phase', 'after', 'machine', 'params', 'spec', 'acceptance', 'checkpoint'] as const
-const ORCHESTRATOR_KEYS = ['cli', 'model', 'effort', 'prompt', 'maxUnreviewed', 'shadow', 'escalations'] as const
+const ORCHESTRATOR_KEYS = ['cli', 'model', 'effort', 'prompt', 'maxUnreviewed', 'shadow', 'escalations', 'persistent', 'maxTurns', 'idleTtlMin'] as const
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -43,6 +43,9 @@ function orchestratorProblems(value: unknown): string[] {
   if (value.maxUnreviewed !== undefined && (!Number.isInteger(value.maxUnreviewed) || (value.maxUnreviewed as number) < 1)) problems.push('orchestrator: "maxUnreviewed" must be a positive integer')
   if (value.shadow !== undefined && typeof value.shadow !== 'boolean') problems.push('orchestrator: "shadow" must be a boolean')
   if (value.escalations !== undefined && (!isStringArray(value.escalations) || value.escalations.some((k) => !(ESCALATION_KINDS as readonly string[]).includes(k)))) problems.push(`orchestrator: "escalations" must be a list of ${ESCALATION_KINDS.join(', ')}`)
+  if (value.persistent !== undefined && typeof value.persistent !== 'boolean') problems.push('orchestrator: "persistent" must be a boolean')
+  if (value.maxTurns !== undefined && (!Number.isInteger(value.maxTurns) || (value.maxTurns as number) < 1)) problems.push('orchestrator: "maxTurns" must be a positive integer')
+  if (value.idleTtlMin !== undefined && (!Number.isInteger(value.idleTtlMin) || (value.idleTtlMin as number) < 1)) problems.push('orchestrator: "idleTtlMin" must be a positive integer')
   for (const key of Object.keys(value)) if (!(ORCHESTRATOR_KEYS as readonly string[]).includes(key)) problems.push(`orchestrator: unknown field "${key}"`)
   return problems
 }

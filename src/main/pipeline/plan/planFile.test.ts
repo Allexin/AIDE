@@ -40,6 +40,72 @@ describe('plan validation', () => {
     expect(JSON.parse(text).tasks[0].id).toBe('t')
     expect(text.endsWith('\n')).toBe(true)
   })
+
+  it('validates persistent orchestrator fields (persistent, maxTurns, idleTtlMin)', () => {
+    const valid = newPlan({
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'Check each step.', persistent: true, maxTurns: 12, idleTtlMin: 720 },
+      tasks: [{ id: 'a', title: 'A' }]
+    })
+    expect(valid.orchestrator).toEqual({ cli: 'claude-code', prompt: 'Check each step.', persistent: true, maxTurns: 12, idleTtlMin: 720 })
+
+    const explicitFalse = newPlan({
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'Check.', persistent: false, maxTurns: 1, idleTtlMin: 1 },
+      tasks: [{ id: 'a', title: 'A' }]
+    })
+    expect(explicitFalse.orchestrator).toMatchObject({ persistent: false, maxTurns: 1, idleTtlMin: 1 })
+
+    for (const bad of ['true', 1, null]) {
+      expect(() => newPlan({ id: 'p', title: 'P', orchestrator: { cli: 'claude-code', prompt: 'Check.', persistent: bad }, tasks: [] })).toThrow('"persistent" must be a boolean')
+    }
+    for (const bad of [0, -1, 1.5, '12', Number.NaN, null]) {
+      expect(() => newPlan({ id: 'p', title: 'P', orchestrator: { cli: 'claude-code', prompt: 'Check.', maxTurns: bad }, tasks: [] })).toThrow('"maxTurns" must be a positive integer')
+      expect(() => newPlan({ id: 'p', title: 'P', orchestrator: { cli: 'claude-code', prompt: 'Check.', idleTtlMin: bad }, tasks: [] })).toThrow('"idleTtlMin" must be a positive integer')
+    }
+    expect(() => newPlan({ id: 'p', title: 'P', orchestrator: { cli: 'claude-code', prompt: 'Check.', persistant: true }, tasks: [] })).toThrow('unknown field "persistant"')
+  })
+
+  it('validates persistent orchestrator fields on set edits and serializes orchestrator keys stably', () => {
+    const base = newPlan({
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'Check.' },
+      tasks: [{ id: 'a', title: 'A' }]
+    })
+    // Plans without persistent fields omit them completely (byte-identical serialization).
+    const plainText = serializePlan(base)
+    expect(plainText).not.toContain('"persistent"')
+    expect(plainText).not.toContain('"maxTurns"')
+    expect(plainText).not.toContain('"idleTtlMin"')
+
+    const { plan: edited } = applyOps(base, [{
+      op: 'set',
+      orchestrator: {
+        idleTtlMin: 60,
+        maxTurns: 8,
+        persistent: true,
+        escalations: ['step'],
+        shadow: false,
+        maxUnreviewed: 3,
+        prompt: 'Check.',
+        effort: 'medium',
+        model: 'opus',
+        cli: 'claude-code'
+      }
+    }])
+    const serialized = serializePlan(edited)
+    expect(Object.keys(JSON.parse(serialized).orchestrator)).toEqual([
+      'cli', 'model', 'effort', 'prompt', 'maxUnreviewed', 'shadow', 'escalations', 'persistent', 'maxTurns', 'idleTtlMin'
+    ])
+
+    expect(() => applyOps(base, [{
+      op: 'set',
+      orchestrator: { cli: 'claude-code', prompt: 'Check.', maxTurns: 0 }
+    }])).toThrow('"maxTurns" must be a positive integer')
+  })
 })
 
 describe('plan edits', () => {
