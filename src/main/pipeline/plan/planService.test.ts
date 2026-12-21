@@ -12,9 +12,9 @@ import { ENGINE_VERSION } from '../engine/compat'
 import { parsePorcelain } from '../git'
 import { pipelineEvents } from '../events'
 import { buildRemotePlanView } from '../../remote/planView'
-import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, PlanService, readAccountSnapshot, type PlanEnvironment } from './planService'
+import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, escalationSchema, orchestratorConfigHash, PERSISTENT_ORCHESTRATOR_ROLE, planGoalHash, PlanService, planSpecHash, readAccountSnapshot, SHIFT_NOTE_MAX_CHARS, type AccountSnapshot, type PlanEnvironment } from './planService'
 import type { GitSetup } from '../gitConfig'
-import type { OrchestratorDecision, PlanFile } from '../../../shared/plan'
+import type { AutopilotState, JournalEntry, OrchestratorDecision, PlanFile } from '../../../shared/plan'
 
 const root = mkdtempSync(join(tmpdir(), 'aide-plan-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -153,6 +153,8 @@ function approvedPlan(fx: Fixture, overrides: Record<string, unknown> = {}): voi
   fx.plans.create(fx.dir, {
     id: 'p',
     title: 'P',
+    ...(overrides.goal !== undefined ? { goal: overrides.goal } : {}),
+    ...(overrides.spec !== undefined ? { spec: overrides.spec } : {}),
     orchestrator: { cli: 'claude-code', prompt: 'CHECK-THIS', ...((overrides.orchestrator as object) ?? {}) },
     tasks: overrides.tasks ?? [
       { id: 'one', title: 'First', machine: 'feature', spec: 'docs/x.md#one', acceptance: ['works'] },
@@ -1863,5 +1865,1548 @@ describe('persistent orchestrator config, adapter gate, and accountSnapshot', ()
     })
     expect(badEdit.isError).toBe(true)
     expect(badEdit.text).toContain('"idleTtlMin" must be a positive integer')
+  })
+})
+
+describe('persistent orchestrator shift engine (§2 & §3)', () => {
+  const pNext = (shiftNote = 'Shift note', extra: Record<string, unknown> = {}): Partial<HeadlessResult> => ({
+    structured: { verdict: 'next', reason: 'fine', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null }, shiftNote, ...extra }
+  })
+  const pWake = (shiftNote = 'Wake note', extra: Record<string, unknown> = {}): Partial<HeadlessResult> => ({
+    structured: { verdict: 'wake', reason: 'need strategist', proposal: 'adjust plan', handoff: '', params: { taskSpec: null, scope: null }, shiftNote, ...extra }
+  })
+  const pAnswer = (action: 'continue' | 'retry' | 'reject', text: string, shiftNote = 'Esc note'): Partial<HeadlessResult> => ({
+    structured: { verdict: 'answer', action, text, reason: 'handled', proposal: '', shiftNote }
+  })
+  const pEscalate = (shiftNote = 'Escalated note'): Partial<HeadlessResult> => ({
+    structured: { verdict: 'escalate', action: null, text: '', reason: 'needs strategist', proposal: 'approve', shiftNote }
+  })
+
+  const decisionsOf = (fx: Fixture): Array<Extract<JournalEntry, { kind: 'decision' }>> =>
+    fx.plans.snapshot(fx.dir).journal.filter((e): e is Extract<JournalEntry, { kind: 'decision' }> => e.kind === 'decision')
+  const journalNotesOf = (fx: Fixture): string[] =>
+    fx.plans.snapshot(fx.dir).journal.filter((e): e is Extract<JournalEntry, { kind: 'note' }> => e.kind === 'note').map((e) => e.text)
+  const autoPath = (fx: Fixture): string => join(fx.dir, '.aide', 'plans', 'p', 'autopilot.json')
+  const readAuto = (fx: Fixture): AutopilotState => JSON.parse(readFileSync(autoPath(fx), 'utf8')) as AutopilotState
+
+  const mkDeferred = <T>() => {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+    return { promise, resolve, reject }
+  }
+
+  /** Machine B with distinct params from `feature`/`guarded` to verify per-turn schema switching. */
+  const writeMachineB = (fx: Fixture): void => {
+    const machineB: MachineDefinition = {
+      id: 'verify',
+      name: 'Verify',
+      description: 'Verifies output with distinct params',
+      engineVersion: ENGINE_VERSION,
+      params: { reportPath: { type: 'string', description: 'Report destination' }, strict: { type: 'boolean', required: false } },
+      defaults: { cli: 'claude-code' },
+      steps: [
+        { type: 'agent', id: 'implement', role: 'roles/implementer.md', summary: 'Verifies', output: 'implementerReport', task: '{{params.reportPath}}' },
+        MACHINE.steps[1]
+      ]
+    } as unknown as MachineDefinition
+    writeFileSync(join(fx.dir, 'aide', 'pipelines', 'verify.json'), JSON.stringify(machineB))
+  }
+
+  it('decisionSchema and escalationSchema stay byte-identical without includeShiftNote and require shiftNote when enabled', () => {
+    const plainDec = decisionSchema({ taskSpec: { type: 'string', description: 'What' } })
+    expect(plainDec.required).toEqual(['verdict', 'reason', 'proposal', 'handoff', 'params'])
+    expect((plainDec.properties as Record<string, unknown>).shiftNote).toBeUndefined()
+
+    const shiftDec = decisionSchema({ taskSpec: { type: 'string', description: 'What' } }, { includeShiftNote: true })
+    expect(shiftDec.required).toEqual(['verdict', 'reason', 'proposal', 'handoff', 'params', 'shiftNote'])
+    expect((shiftDec.properties as Record<string, unknown>).shiftNote).toMatchObject({ type: 'string' })
+
+    const plainEsc = escalationSchema(['continue', 'retry'])
+    expect(plainEsc.required).toEqual(['verdict', 'action', 'text', 'reason', 'proposal'])
+    expect((plainEsc.properties as Record<string, unknown>).shiftNote).toBeUndefined()
+
+    const shiftEsc = escalationSchema(['continue', 'retry'], { includeShiftNote: true })
+    expect(shiftEsc.required).toEqual(['verdict', 'action', 'text', 'reason', 'proposal', 'shiftNote'])
+    expect((shiftEsc.properties as Record<string, unknown>).shiftNote).toMatchObject({ type: 'string' })
+  })
+
+  it('stateless plans (persistent absent or false) keep identical roles, schemas, prompts, and no shift metadata', async () => {
+    const fxAbsent = fixture()
+    approvedPlan(fxAbsent)
+    await fxAbsent.plans.run(fxAbsent.dir)
+    await until(() => attentionOf(fxAbsent)?.kind === 'finished')
+
+    const fxFalse = fixture()
+    approvedPlan(fxFalse, { orchestrator: { persistent: false } })
+    await fxFalse.plans.run(fxFalse.dir)
+    await until(() => attentionOf(fxFalse)?.kind === 'finished')
+
+    expect(fxAbsent.orchestratorPrompts[0].systemAppend).toBe(fxFalse.orchestratorPrompts[0].systemAppend)
+    expect(fxAbsent.orchestratorPrompts[0].systemAppend).toContain('with no memory of earlier calls')
+    expect(fxAbsent.orchestratorPrompts[0].systemAppend).not.toContain('shiftNote')
+    expect(fxAbsent.orchestratorPrompts[0].outputSchema).toEqual(fxFalse.orchestratorPrompts[0].outputSchema)
+    expect(fxAbsent.orchestratorPrompts[0].prompt).toBe(fxFalse.orchestratorPrompts[0].prompt)
+    expect(fxAbsent.orchestratorPrompts.every((p) => p.resumeSessionId === undefined)).toBe(true)
+    expect(fxFalse.plans.snapshot(fxFalse.dir).autopilot?.shift).toBeUndefined()
+    expect(fxFalse.plans.snapshot(fxFalse.dir).autopilot?.lastShiftNote).toBeUndefined()
+    for (const d of decisionsOf(fxFalse)) {
+      expect(d.shiftId).toBeUndefined()
+      expect(d.turn).toBeUndefined()
+      expect(d.resumed).toBeUndefined()
+      expect(d.resetReason).toBeUndefined()
+    }
+  })
+
+  it('unverified CLI with persistent: true falls back to stateless with a single deduplicated journal note', async () => {
+    const fx = fixture({ supportsPersistentCli: () => false })
+    approvedPlan(fx, { orchestrator: { persistent: true } })
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    expect(fx.orchestratorPrompts).toHaveLength(2)
+    expect(fx.orchestratorPrompts.every((p) => p.resumeSessionId === undefined)).toBe(true)
+    expect(fx.orchestratorPrompts[0].systemAppend).toContain('with no memory of earlier calls')
+    expect(fx.orchestratorPrompts[0].systemAppend).not.toContain('shiftNote')
+    const fallbackNotes = journalNotesOf(fx).filter((n) => n.includes('unverified headless resume adapter'))
+    expect(fallbackNotes).toHaveLength(1)
+    expect(fx.plans.snapshot(fx.dir).autopilot?.shift).toBeUndefined()
+    expect(decisionsOf(fx).every((d) => d.shiftId === undefined)).toBe(true)
+  })
+
+  it('persistent mode runs decision(machine A) -> escalation -> retry -> decision(machine B) in one shift with unified role, separate schemas, clipped shiftNote, and delta prompts', async () => {
+    const fx = fixture()
+    writeMachineB(fx)
+    approvedPlan(fx, {
+      goal: 'Ship feature and verify',
+      orchestrator: { persistent: true, escalations: ['step'] },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'guarded', spec: 'docs/x.md#one', acceptance: ['works'] },
+        { id: 'two', title: 'Second', machine: 'verify', after: ['one'], acceptance: ['verified'] }
+      ]
+    })
+
+    let implCalls = 0
+    fx.implement = () => {
+      implCalls++
+      if (implCalls === 1) return { structured: { status: 'blocked', summary: 'need guidance', docsChanged: [], pipelineIssues: [] } }
+      return { structured: { status: 'done', summary: 'did it', docsChanged: [], pipelineIssues: [] } }
+    }
+
+    const longNote = 'A'.repeat(SHIFT_NOTE_MAX_CHARS + 120)
+    let orchCalls = 0
+    fx.decide = () => {
+      orchCalls++
+      if (orchCalls === 1) return pNext('Note after turn 1')
+      if (orchCalls === 2) return pAnswer('retry', 'Use fallback config and finish.', 'Note after escalation')
+      return {
+        structured: {
+          verdict: 'next',
+          reason: 'verify now',
+          proposal: '',
+          handoff: 'check output',
+          params: { reportPath: 'out.md', strict: true },
+          shiftNote: longNote
+        }
+      }
+    }
+
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    expect(fx.orchestratorPrompts).toHaveLength(3)
+    const [p1, p2, p3] = fx.orchestratorPrompts
+
+    // Turn 1: fresh bootstrap with unified role and machine A decisionSchema.
+    expect(p1.resumeSessionId).toBeUndefined()
+    expect(p1.systemAppend).toContain(PERSISTENT_ORCHESTRATOR_ROLE)
+    expect(p1.systemAppend).not.toContain('with no memory of earlier calls')
+    expect(p1.prompt).toContain('# Turn 1: Between-task decision')
+    expect((p1.outputSchema as { required: string[] }).required).toContain('shiftNote')
+    expect(Object.keys(((p1.outputSchema as { properties: { params: { properties: Record<string, unknown> } } }).properties.params.properties))).toEqual(['taskSpec', 'scope'])
+
+    // Turn 2: resumed escalation in the same session with escalationSchema and delta prompt.
+    expect(p2.resumeSessionId).toBe('s-1')
+    expect(p2.systemAppend).toContain(PERSISTENT_ORCHESTRATOR_ROLE)
+    expect(p2.prompt).toContain('# Turn 2: Escalation inside task "one"')
+    expect(p2.prompt).toContain('supersede any previous turn')
+    expect(p2.prompt).toContain('## Current plan state')
+    expect(p2.prompt).toContain('## The escalation')
+    expect(p2.prompt).toContain('## Output')
+    expect((p2.outputSchema as { required: string[] }).required).toEqual(['verdict', 'action', 'text', 'reason', 'proposal', 'shiftNote'])
+
+    // Turn 3: resumed between-task decision for machine B with machine B's distinct params schema.
+    expect(p3.resumeSessionId).toBe('s-1')
+    expect(p3.prompt).toContain('# Turn 3: Between-task decision')
+    expect(p3.prompt).toContain('## Current plan state')
+    expect(p3.prompt).toContain('[x] one: First')
+    expect(p3.prompt).toContain('[ ] two: Second')
+    expect(p3.prompt).toContain('## Output')
+    expect(Object.keys(((p3.outputSchema as { properties: { params: { properties: Record<string, unknown> } } }).properties.params.properties))).toEqual(['reportPath', 'strict'])
+
+    // Journal metadata records shift/turn/resumed accurately.
+    const decs = decisionsOf(fx)
+    expect(decs).toHaveLength(3)
+    expect(decs[0]).toMatchObject({ decision: 1, task: 'one', verdict: 'next', shiftId: 1, turn: 1, resumed: false })
+    expect(decs[0].resetReason).toBeUndefined()
+    expect(decs[1]).toMatchObject({ decision: 2, task: 'one', verdict: 'answer', shiftId: 1, turn: 2, resumed: true })
+    expect(decs[2]).toMatchObject({ decision: 3, task: 'two', verdict: 'next', shiftId: 1, turn: 3, resumed: true })
+
+    // Finished hold clears sessionId and preserves clipped shiftNote (<= 800 chars).
+    const finalAuto = fx.plans.snapshot(fx.dir).autopilot!
+    expect(finalAuto.shift?.sessionId).toBeNull()
+    expect(finalAuto.shift?.inFlight).toBeNull()
+    expect(finalAuto.lastShiftNote?.text).toHaveLength(SHIFT_NOTE_MAX_CHARS)
+    expect(finalAuto.lastShiftNote?.endedReason).toBe('finished')
+  })
+
+  it('includes explicit factual user/Strategist answers and notes since the last turn in resumed delta prompts', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      orchestrator: { persistent: true, escalations: ['step'] },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'guarded' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+    let implCalls = 0
+    fx.implement = () => {
+      implCalls++
+      if (implCalls === 1) return { structured: { status: 'blocked', summary: 'need user choice', docsChanged: [], pipelineIssues: [] } }
+      return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+    }
+    let orchCalls = 0
+    fx.decide = () => {
+      orchCalls++
+      if (orchCalls === 1) return pNext('Started task one')
+      if (orchCalls === 2) return pEscalate('Need strategist call')
+      return pNext('Started task two')
+    }
+
+    await fx.plans.run(fx.dir)
+    // Wait for Orchestrator to escalate task one's escalation to the Strategist.
+    await until(() => fx.manager.activeRun(fx.dir)?.pendingEscalation()?.orchestrator?.status === 'escalated')
+    const run = fx.manager.activeRun(fx.dir)!
+    const esc = run.pendingEscalation()!
+    // Strategist amends and answers the escalation directly.
+    await fx.manager.amend(fx.dir, 'Use strict mode for remaining steps', 'strategist', run.runId)
+    await fx.manager.answer(fx.dir, esc.id, { action: 'retry', text: 'Proceed with option B', by: 'strategist' }, run.runId)
+
+    await until(() => attentionOf(fx)?.kind === 'finished')
+    expect(fx.orchestratorPrompts).toHaveLength(3)
+    const resumedTurn3 = fx.orchestratorPrompts[2]
+    expect(resumedTurn3.resumeSessionId).toBe('s-1')
+    expect(resumedTurn3.prompt).toContain('## User and Strategist answers / notes since your last turn')
+    expect(resumedTurn3.prompt).toContain('escalation answer by strategist')
+    expect(resumedTurn3.prompt).toContain('Proceed with option B')
+    expect(resumedTurn3.prompt).toContain('amendment by strategist')
+    expect(resumedTurn3.prompt).toContain('Use strict mode for remaining steps')
+  })
+
+  it('persists pre-call inFlight marker during CLI execution and clears it on recover() without resetting unreviewed', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      orchestrator: { persistent: true },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+
+    // Hold decision #1 mid-CLI to inspect pre-call inFlight on disk.
+    const started = mkDeferred<void>()
+    const gate = mkDeferred<HeadlessResult>()
+    let intercepted = false
+    const origStart = fx.manager.startAgent.bind(fx.manager)
+    fx.manager.startAgent = (projectPath, request) => {
+      if (!intercepted && request.label.includes('plan-orchestrator')) {
+        intercepted = true
+        fx.orchestratorPrompts.push(request)
+        started.resolve()
+        return { result: gate.promise, cancel: async () => {} }
+      }
+      return origStart(projectPath, request)
+    }
+
+    await fx.plans.run(fx.dir)
+    await started.promise
+
+    const midCall = readAuto(fx)
+    expect(midCall.shift?.inFlight).toMatchObject({ decision: 1 })
+    expect(midCall.shift?.turns).toBe(1)
+
+    // Complete task one normally, pausing cleanly after step one so we can simulate a crash mid-flight on decision #2.
+    const implHold = mkDeferred<void>()
+    fx.holdImplement = implHold.promise
+    gate.resolve({ ok: true, sessionId: 's-1', structured: pNext('Note 1').structured, finalText: null, costUsd: 0.01, warnings: [], error: null })
+    await until(() => fx.plans.snapshot(fx.dir).autopilot?.status === 'running')
+    expect(fx.plans.pause(fx.dir)).toBe('after_step')
+    fx.holdImplement = null
+    implHold.resolve()
+    await until(() => attentionOf(fx)?.kind === 'paused')
+
+    // Simulate a process crash with live sessionId, inFlight set, and unreviewed === 1.
+    const crashed = readAuto(fx)
+    expect(crashed.unreviewed).toBe(1)
+    writeFileSync(autoPath(fx), JSON.stringify({
+      ...crashed,
+      status: 'deciding',
+      attention: null,
+      shift: { ...crashed.shift!, sessionId: 's-crashed', inFlight: { decision: 2, startedAt: new Date().toISOString() } },
+      lastShiftNote: { ...crashed.lastShiftNote!, endedReason: null }
+    }, null, 2))
+
+    fx.decide = () => pNext('Note 2')
+    fx.plans.recover(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    // recover() invalidated s-crashed so decision #2 bootstrapped fresh into shift #2 without resetting unreviewed!
+    expect(fx.orchestratorPrompts).toHaveLength(2)
+    expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+    expect(fx.orchestratorPrompts[1].prompt).toContain('## Previous Orchestrator shift note')
+    expect(fx.orchestratorPrompts[1].prompt).toContain('in_flight_recovery')
+    expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'in_flight_recovery' })
+    expect(readAuto(fx).unreviewed).toBe(2)
+  })
+
+  it('enforces hard resets on planRevision, configHash, specHash (+ stale shiftNote discard), phase, maxTurns (counting schema retries), and idleTtlMin without resetting unreviewed', async () => {
+    // 1. Phase change resets shift without resetting unreviewed, and carries previous shiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        goal: 'Two phases',
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'Alpha task', phase: 'alpha', machine: 'feature' },
+          { id: 'two', title: 'Beta task', phase: 'beta', machine: 'feature', after: ['one'] }
+        ]
+      })
+      fx.decide = () => pNext('Alpha observation')
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[1].prompt).toContain('## Previous Orchestrator shift note')
+      expect(fx.orchestratorPrompts[1].prompt).toContain('phase_changed')
+      expect(fx.orchestratorPrompts[1].prompt).toContain('Alpha observation')
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'phase_changed' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+    }
+
+    // 2. maxTurns counts schema-validation retries and triggers hard reset without resetting unreviewed.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, maxTurns: 2 },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      let calls = 0
+      fx.decide = () => {
+        calls++
+        // Attempt 1 omits shiftNote -> triggers schema-validation retry (turn 2 in same shift).
+        if (calls === 1) return { structured: { verdict: 'next', reason: 'missing note', proposal: '', handoff: '', params: { taskSpec: 'x', scope: null } } }
+        return pNext(`Note ${calls}`)
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      // Call 1 (turn 1) + Call 2 (schema retry, turn 2 -> hits maxTurns=2) + Call 3 (fresh shift #2, turn 1).
+      expect(fx.orchestratorPrompts).toHaveLength(3)
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBe('s-1')
+      expect(fx.orchestratorPrompts[2].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[0]).toMatchObject({ shiftId: 1, turn: 2, resumed: false })
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'max_turns' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+    }
+
+    // 3. specHash change (stripping #anchor) resets shift AND discards stale lastShiftNote, preserving unreviewed.
+    {
+      const fx = fixture()
+      mkdirSync(join(fx.dir, 'docs'), { recursive: true })
+      const specPath = join(fx.dir, 'docs', 'spec.md')
+      writeFileSync(specPath, '# Spec v1\nOriginal content.\n', 'utf8')
+      approvedPlan(fx, {
+        goal: 'Stable goal',
+        spec: 'docs/spec.md#overview',
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      expect(planSpecHash(fx.dir, 'docs/spec.md#overview')).toBe(planSpecHash(fx.dir, 'docs/spec.md'))
+      expect(planSpecHash(fx.dir, 'docs/missing.md')).toBeNull()
+
+      fx.decide = () => pNext('Old spec note')
+      let implCalls = 0
+      fx.implement = () => {
+        implCalls++
+        if (implCalls === 1) {
+          // Mutate the spec file while task one runs!
+          writeFileSync(specPath, '# Spec v2\nRewritten spec.\n', 'utf8')
+        }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[1].prompt).not.toContain('## Previous Orchestrator shift note')
+      expect(fx.orchestratorPrompts[1].prompt).not.toContain('Old spec note')
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'spec_changed' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+    }
+
+    // 4. planRevision change resets shift without resetting unreviewed (and goalHash change discards stale note).
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        goal: 'Goal v1',
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      fx.decide = () => pNext('Goal v1 note')
+      let edited = false
+      fx.implement = () => {
+        if (!edited) {
+          edited = true
+          const rev = fx.file().revision
+          fx.plans.edit(fx.dir, 'p', rev, [{ op: 'set', goal: 'Goal v2 rewritten' }])
+        }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[1].prompt).not.toContain('Goal v1 note')
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'plan_revision_changed' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+      expect(planGoalHash('Goal v1')).not.toBe(planGoalHash('Goal v2 rewritten'))
+    }
+
+    // 5. configHash change resets shift without bumping planRevision and preserves unreviewed.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, prompt: 'PROMPT-V1' },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      fx.decide = () => pNext('Config v1 note')
+      let mutated = false
+      fx.implement = () => {
+        if (!mutated) {
+          mutated = true
+          const onDisk = fx.file()
+          onDisk.orchestrator!.prompt = 'PROMPT-V2'
+          writeFileSync(join(fx.dir, 'aide', 'plans', 'p.json'), JSON.stringify(onDisk, null, 2))
+        }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'config_changed' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+      expect(orchestratorConfigHash({ cli: 'claude-code', prompt: 'A', persistent: true })).not.toBe(
+        orchestratorConfigHash({ cli: 'claude-code', prompt: 'B', persistent: true })
+      )
+    }
+
+    // 6. idleTtlMin expiration resets shift without resetting unreviewed.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, idleTtlMin: 10 },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      fx.decide = () => pNext('Before idle gap')
+      let aged = false
+      fx.implement = () => {
+        if (!aged) {
+          aged = true
+          const auto = readAuto(fx)
+          const oldIso = new Date(Date.now() - 15 * 60_000).toISOString()
+          writeFileSync(autoPath(fx), JSON.stringify({ ...auto, shift: { ...auto.shift!, lastUsedAt: oldIso } }, null, 2))
+        }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'idle_ttl_expired' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+    }
+  })
+
+  it('enforces pre-call and post-call account drift rules (destroys sessionId and never overwrites lastShiftNote on post-call switch)', async () => {
+    // 1. Pre-call account change and unreliable snapshot reset shift without resetting unreviewed.
+    {
+      let snap: AccountSnapshot = { accountId: 'acc-1', switchedAt: 100, reliable: true }
+      const fx = fixture({ accountSnapshot: async () => snap })
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] },
+          { id: 'three', title: 'Third', machine: 'feature', after: ['two'] }
+        ]
+      })
+      fx.decide = () => pNext('Account note')
+      let implCount = 0
+      fx.implement = () => {
+        implCount++
+        if (implCount === 1) snap = { accountId: 'acc-2', switchedAt: 200, reliable: true }
+        if (implCount === 2) snap = { accountId: 'acc-2', switchedAt: 200, reliable: false }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts[0].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[2].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'account_changed' })
+      expect(decisionsOf(fx)[2]).toMatchObject({ shiftId: 3, turn: 1, resumed: false, resetReason: 'account_unreliable' })
+      expect(readAuto(fx).unreviewed).toBe(3)
+    }
+
+    // 2. Post-call account switch during CLI execution destroys sessionId and does NOT overwrite lastShiftNote.
+    {
+      let snap: AccountSnapshot = { accountId: 'acc-1', switchedAt: 100, reliable: true }
+      const fx = fixture({ accountSnapshot: async () => snap })
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] },
+          { id: 'three', title: 'Third', machine: 'feature', after: ['two'] }
+        ]
+      })
+      let orchCalls = 0
+      fx.decide = () => {
+        orchCalls++
+        if (orchCalls === 1) return pNext('Trusted note from turn 1')
+        if (orchCalls === 2) {
+          // Account switches DURING the Orchestrator CLI call!
+          snap = { accountId: 'acc-2', switchedAt: 999, reliable: true }
+          return pNext('DRIFTED NOTE MUST NOT BE SAVED')
+        }
+        return pNext('Fresh note under acc-2')
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      // Turn 2 resumed s-1, but post-call drift destroyed sessionId and did NOT overwrite lastShiftNote,
+      // so turn 3 bootstrapped fresh with turn 1's trusted note (never the drifted note).
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBe('s-1')
+      expect(fx.orchestratorPrompts[2].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[2].prompt).toContain('Trusted note from turn 1')
+      expect(fx.orchestratorPrompts[2].prompt).not.toContain('DRIFTED NOTE MUST NOT BE SAVED')
+      expect(decisionsOf(fx)[2]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'account_changed' })
+      expect(readAuto(fx).unreviewed).toBe(3)
+    }
+  })
+
+  it('clears shift.sessionId on hold() (checkpoint, wake, shadow) and on plan_run redecide / superseded shadow without resetting unreviewed on hold', async () => {
+    // 1. Checkpoint hold clears sessionId without clearing unreviewed; next plan_run starts a fresh shift with previous note.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature', checkpoint: true },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      fx.decide = () => pNext('Before checkpoint')
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'checkpoint')
+
+      const held = readAuto(fx)
+      expect(held.shift?.sessionId).toBeNull()
+      expect(held.unreviewed).toBe(1)
+      expect(held.lastShiftNote?.text).toBe('Before checkpoint')
+      expect(held.lastShiftNote?.endedReason).toBe('checkpoint')
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[1].prompt).toContain('Before checkpoint')
+      expect(fx.orchestratorPrompts[1].prompt).toContain('checkpoint')
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'checkpoint' })
+    }
+
+    // 2. Wake hold saves accepted shiftNote with endedReason: 'wake' and clears sessionId.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      fx.decide = () => pWake('Wake insight')
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'wake')
+
+      const held = readAuto(fx)
+      expect(held.shift?.sessionId).toBeNull()
+      expect(held.lastShiftNote?.text).toBe('Wake insight')
+      expect(held.lastShiftNote?.endedReason).toBe('wake')
+    }
+
+    // 3. Shadow hold + redecide: true resets shift with endedReason 'redecide'.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, shadow: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      fx.decide = () => pNext('Shadow proposal note')
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'shadow')
+
+      const held = readAuto(fx)
+      expect(held.shift?.sessionId).toBeNull()
+      expect(held.lastShiftNote?.endedReason).toBe('shadow')
+      // Pending decision strips shiftNote cleanly.
+      expect((held.pending?.decision as unknown as Record<string, unknown>).shiftNote).toBeUndefined()
+
+      await fx.plans.run(fx.dir, { redecide: true })
+      await until(() => fx.orchestratorPrompts.length === 2 && attentionOf(fx)?.kind === 'shadow')
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'redecide' })
+    }
+
+    // 4. Superseded shadow (plan edited before plan_run) forces fresh shift with endedReason 'shadow_superseded'.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, shadow: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      fx.decide = () => pNext('Shadow v1')
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'shadow')
+
+      const rev = fx.file().revision
+      fx.plans.edit(fx.dir, 'p', rev, [{ op: 'update', id: 'one', fields: { title: 'Updated First' } }])
+      await fx.plans.run(fx.dir)
+      await until(() => fx.orchestratorPrompts.length === 2 && attentionOf(fx)?.kind === 'shadow')
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[1]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'shadow_superseded' })
+    }
+  })
+
+  it('destroys sessionId and never overwrites lastShiftNote on cancelled call, staleDecisionReason, lost escalation race, and manager.answer failure', async () => {
+    // 1. Cancelled call (pause mid-call) destroys sessionId and preserves prior lastShiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      const call2Ready = mkDeferred<void>()
+      const call2Result = mkDeferred<HeadlessResult>()
+      let calls = 0
+      const origStart = fx.manager.startAgent.bind(fx.manager)
+      fx.manager.startAgent = (projectPath, request) => {
+        if (!request.label.includes('plan-orchestrator')) return origStart(projectPath, request)
+        calls++
+        fx.orchestratorPrompts.push(request)
+        if (calls === 1) {
+          return { result: Promise.resolve({ ok: true, sessionId: 's-1', structured: pNext('Accepted turn 1').structured, finalText: null, costUsd: 0.01, warnings: [], error: null }), cancel: async () => {} }
+        }
+        if (calls === 2) {
+          call2Ready.resolve()
+          return { result: call2Result.promise, cancel: async () => {} }
+        }
+        return origStart(projectPath, request)
+      }
+
+      await fx.plans.run(fx.dir)
+      await call2Ready.promise
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBe('s-1')
+
+      const settled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+      expect(fx.plans.pause(fx.dir)).toBe('held')
+      // Even if the cancelled CLI returns a structured result with a new shiftNote, it MUST NOT overwrite lastShiftNote!
+      call2Result.resolve({ ok: true, sessionId: 's-1', structured: pNext('DISCARDED CANCELLED NOTE').structured, finalText: null, costUsd: 0.01, warnings: [], error: null })
+      await settled
+
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.shift?.inFlight).toBeNull()
+      expect(auto.lastShiftNote?.text).toBe('Accepted turn 1')
+      expect(auto.unreviewed).toBe(1)
+    }
+
+    // 2. staleDecisionReason discards next decision, destroys sessionId, and never overwrites lastShiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      const call2Ready = mkDeferred<void>()
+      const call2Result = mkDeferred<HeadlessResult>()
+      let calls = 0
+      const origStart = fx.manager.startAgent.bind(fx.manager)
+      fx.manager.startAgent = (projectPath, request) => {
+        if (!request.label.includes('plan-orchestrator')) return origStart(projectPath, request)
+        calls++
+        fx.orchestratorPrompts.push(request)
+        if (calls === 1) {
+          return { result: Promise.resolve({ ok: true, sessionId: 's-1', structured: pNext('Accepted before stale').structured, finalText: null, costUsd: 0.01, warnings: [], error: null }), cancel: async () => {} }
+        }
+        call2Ready.resolve()
+        return { result: call2Result.promise, cancel: async () => {} }
+      }
+
+      await fx.plans.run(fx.dir)
+      await call2Ready.promise
+      const settled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+      // Edit plan while decision #2 is thinking -> triggers staleDecisionReason!
+      const rev = fx.file().revision
+      fx.plans.edit(fx.dir, 'p', rev, [{ op: 'update', id: 'two', fields: { title: 'Edited' } }])
+      call2Result.resolve({ ok: true, sessionId: 's-1', structured: pNext('STALE NOTE MUST NOT SAVE').structured, finalText: null, costUsd: 0.01, warnings: [], error: null })
+      await settled
+
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.shift?.inFlight).toBeNull()
+      expect(auto.lastShiftNote?.text).toBe('Accepted before stale')
+      expect(auto.lastShiftNote?.endedReason).toBe('stale_decision')
+      expect(auto.unreviewed).toBe(1)
+    }
+
+    // 3. Lost escalation race destroys sessionId and never overwrites lastShiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, escalations: ['step'] },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'guarded' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      let implCalls = 0
+      fx.implement = () => {
+        implCalls++
+        if (implCalls === 1) return { structured: { status: 'blocked', summary: 'need answer', docsChanged: [], pipelineIssues: [] } }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      const escReady = mkDeferred<void>()
+      const escResult = mkDeferred<HeadlessResult>()
+      let calls = 0
+      const origStart = fx.manager.startAgent.bind(fx.manager)
+      fx.manager.startAgent = (projectPath, request) => {
+        if (!request.label.includes('plan-orchestrator')) return origStart(projectPath, request)
+        calls++
+        fx.orchestratorPrompts.push(request)
+        if (calls === 1) {
+          return { result: Promise.resolve({ ok: true, sessionId: 's-1', structured: pNext('Before escalation race').structured, finalText: null, costUsd: 0.01, warnings: [], error: null }), cancel: async () => {} }
+        }
+        if (calls === 2) {
+          escReady.resolve()
+          return { result: escResult.promise, cancel: async () => {} }
+        }
+        return { result: Promise.resolve({ ok: true, sessionId: 's-fresh', structured: pNext('After race').structured, finalText: null, costUsd: 0.01, warnings: [], error: null }), cancel: async () => {} }
+      }
+
+      await fx.plans.run(fx.dir)
+      await escReady.promise
+      // User answers the escalation first while Orchestrator is still thinking!
+      const run = fx.manager.activeRun(fx.dir)!
+      const esc = run.pendingEscalation()!
+      // Hold implement visit 2 so the run doesn't finish before escResult resolves.
+      const holdRetry = mkDeferred<void>()
+      fx.holdImplement = holdRetry.promise
+      await fx.manager.answer(fx.dir, esc.id, { action: 'retry', text: 'User won race', by: 'user' }, run.runId)
+
+      const escSettled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+      escResult.resolve({ ok: true, sessionId: 's-1', structured: pAnswer('retry', 'late', 'LOST RACE NOTE').structured, finalText: null, costUsd: 0.01, warnings: [], error: null })
+      await escSettled
+
+      const midAuto = readAuto(fx)
+      expect(midAuto.shift?.sessionId).toBeNull()
+      expect(midAuto.shift?.inFlight).toBeNull()
+      expect(midAuto.lastShiftNote?.text).toBe('Before escalation race')
+      expect(midAuto.lastShiftNote?.endedReason).toBe('escalation_race_lost')
+
+      fx.holdImplement = null
+      holdRetry.resolve()
+      await until(() => attentionOf(fx)?.kind === 'finished')
+      // Next decision bootstrapped fresh in shift #2 carrying 'Before escalation race', never 'LOST RACE NOTE'.
+      expect(fx.orchestratorPrompts[2].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[2].prompt).toContain('Before escalation race')
+      expect(fx.orchestratorPrompts[2].prompt).not.toContain('LOST RACE NOTE')
+    }
+
+    // 4. manager.answer() rejection destroys sessionId and never overwrites lastShiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, escalations: ['step'] },
+        tasks: [{ id: 'one', title: 'First', machine: 'guarded' }]
+      })
+      fx.implement = () => ({ structured: { status: 'blocked', summary: 'need answer', docsChanged: [], pipelineIssues: [] } })
+      let orchCalls = 0
+      fx.decide = () => {
+        orchCalls++
+        if (orchCalls === 1) return pNext('Accepted before answer fail')
+        return pAnswer('retry', 'try again', 'REFUSED ANSWER NOTE')
+      }
+      const origAnswer = fx.manager.answer.bind(fx.manager)
+      fx.manager.answer = async () => { throw new Error('answer rejected by engine') }
+
+      await fx.plans.run(fx.dir)
+      await until(() => fx.manager.activeRun(fx.dir)?.pendingEscalation()?.orchestrator?.status === 'failed')
+
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.shift?.inFlight).toBeNull()
+      expect(auto.lastShiftNote?.text).toBe('Accepted before answer fail')
+      expect(auto.lastShiftNote?.endedReason).toBe('answer_rejected')
+      fx.manager.answer = origAnswer
+    }
+  })
+
+  it('performs at most one automatic fresh-bootstrap retry on resumed prompt_too_large or resume failure', async () => {
+    // 1. Resumed prompt_too_large falls back once to fresh bootstrap in the same decision directory and succeeds.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      let calls = 0
+      fx.decide = (req) => {
+        calls++
+        if (calls === 1) return pNext('Turn 1 note before overflow')
+        if (calls === 2) {
+          expect(req.resumeSessionId).toBe('s-1')
+          return { ok: false, error: { code: 'prompt_too_large', message: 'context limit exceeded' } }
+        }
+        expect(req.resumeSessionId).toBeUndefined()
+        return pNext('Fresh bootstrap recovered')
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(fx.orchestratorPrompts).toHaveLength(3)
+      // Fallback prompt is full bootstrap carrying the previous shift note with endedReason prompt_too_large.
+      expect(fx.orchestratorPrompts[2].prompt).toContain('# Turn 1: Between-task decision')
+      expect(fx.orchestratorPrompts[2].prompt).toContain('Turn 1 note before overflow')
+      expect(fx.orchestratorPrompts[2].prompt).toContain('prompt_too_large')
+      // Both attempts recorded in the same decisions/2/input.jsonl.
+      const rec = fx.plans.decisionRecord(fx.dir, 'p', 2)
+      expect(rec.inputs).toHaveLength(2)
+      expect((rec.inputs[0] as { resumeSessionId: string | null }).resumeSessionId).toBe('s-1')
+      expect((rec.inputs[1] as { resumeSessionId: string | null }).resumeSessionId).toBeNull()
+      expect(decisionsOf(fx)[1]).toMatchObject({ decision: 2, shiftId: 2, turn: 1, resumed: false, resetReason: 'prompt_too_large' })
+      expect(readAuto(fx).unreviewed).toBe(2)
+    }
+
+    // 2. Resumed failure where the fresh fallback ALSO fails stops after 1 retry and reports orchestrator_failed without overwriting lastShiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      let calls = 0
+      fx.decide = () => {
+        calls++
+        if (calls === 1) return pNext('Turn 1 kept note')
+        if (calls === 2) return { ok: false, error: { code: 'failed', message: 'session corrupt' } }
+        return { ok: false, error: { code: 'failed', message: 'still broken' } }
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+
+      // Exactly 1 initial + 1 failed resume + 1 failed fresh fallback = 3 calls (never retries a second time).
+      expect(calls).toBe(3)
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.shift?.inFlight).toBeNull()
+      expect(auto.lastShiftNote?.text).toBe('Turn 1 kept note')
+      expect(auto.lastShiftNote?.endedReason).toBe('resume_failed')
+      expect(auto.unreviewed).toBe(1)
+    }
+
+    // 3. Initial fresh bootstrap failure does NOT trigger a fallback retry.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      let calls = 0
+      fx.decide = () => {
+        calls++
+        return { ok: false, error: { code: 'prompt_too_large', message: 'too big on turn 1' } }
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+      expect(calls).toBe(1)
+    }
+
+    // 4. Resumed escalation prompt_too_large falls back once to fresh escalation bootstrap and succeeds.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, escalations: ['step'] },
+        tasks: [{ id: 'one', title: 'First', machine: 'guarded' }]
+      })
+      let implCalls = 0
+      fx.implement = () => {
+        implCalls++
+        if (implCalls === 1) return { structured: { status: 'blocked', summary: 'need retry', docsChanged: [], pipelineIssues: [] } }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+      let calls = 0
+      fx.decide = (req) => {
+        calls++
+        if (calls === 1) return pNext('Note before esc overflow')
+        if (calls === 2) {
+          expect(req.resumeSessionId).toBe('s-1')
+          return { ok: false, error: { code: 'prompt_too_large', message: 'too large during escalation' } }
+        }
+        expect(req.resumeSessionId).toBeUndefined()
+        return pAnswer('retry', 'Finish with default setting', 'Recovered escalation')
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+      expect(calls).toBe(3)
+      expect(fx.orchestratorPrompts[2].prompt).toContain('# Turn 1: Escalation inside task "one"')
+      expect(fx.orchestratorPrompts[2].prompt).toContain('Note before esc overflow')
+      expect(decisionsOf(fx)[1]).toMatchObject({ decision: 2, shiftId: 2, turn: 1, resumed: false, resetReason: 'prompt_too_large' })
+    }
+  })
+
+  it('clears shift.sessionId on review_due, run_failed, outside_run, and escalation shadow without resetting unreviewed', async () => {
+    // 1. review_due hold clears sessionId while keeping unreviewed intact.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, maxUnreviewed: 1 },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      fx.decide = () => pNext('Before review_due')
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'review_due')
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.unreviewed).toBe(1)
+      expect(auto.lastShiftNote?.endedReason).toBe('review_due')
+    }
+
+    // 2. run_failed hold clears sessionId without resetting unreviewed.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      fx.decide = () => pNext('Before run_failed')
+      fx.failRun.on = 'commit'
+      await fx.plans.run(fx.dir)
+      await until(() => pipelineEvents.since(fx.dir, null, 0).some((e) => e.type === 'escalation'))
+      await fx.manager.abandon(fx.dir, 'giving up')
+      await until(() => attentionOf(fx)?.kind === 'run_failed')
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.unreviewed).toBe(1)
+      expect(auto.lastShiftNote?.endedReason).toBe('run_failed')
+    }
+
+    // 3. outside_run hold clears sessionId and preserves unreviewed and prior lastShiftNote.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      const call2Ready = mkDeferred<void>()
+      const call2Result = mkDeferred<HeadlessResult>()
+      let calls = 0
+      const origStart = fx.manager.startAgent.bind(fx.manager)
+      fx.manager.startAgent = (projectPath, request) => {
+        if (!request.label.includes('plan-orchestrator')) return origStart(projectPath, request)
+        calls++
+        fx.orchestratorPrompts.push(request)
+        if (calls === 1) {
+          return { result: Promise.resolve({ ok: true, sessionId: 's-1', structured: pNext('Before outside run').structured, finalText: null, costUsd: 0.01, warnings: [], error: null }), cancel: async () => {} }
+        }
+        call2Ready.resolve()
+        return { result: call2Result.promise, cancel: async () => {} }
+      }
+      await fx.plans.run(fx.dir)
+      await call2Ready.promise
+      const settled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+      // Start an outside run (not linked to the plan) while Orchestrator is deciding task two.
+      await fx.manager.start(fx.dir, 'feature', { taskSpec: 'ad-hoc' })
+      call2Result.resolve({ ok: true, sessionId: 's-1', structured: pNext('DISCARDED OUTSIDE').structured, finalText: null, costUsd: 0.01, warnings: [], error: null })
+      await settled
+      const auto = readAuto(fx)
+      expect(auto.attention?.kind).toBe('outside_run')
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.shift?.inFlight).toBeNull()
+      expect(auto.unreviewed).toBe(1)
+      expect(auto.lastShiftNote?.text).toBe('Before outside run')
+      expect(auto.lastShiftNote?.endedReason).toBe('outside_run')
+    }
+
+    // 4. Escalation shadow clears sessionId and stamps endedReason: 'shadow'.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, shadow: true, escalations: ['step'] },
+        tasks: [{ id: 'one', title: 'First', machine: 'guarded' }]
+      })
+      fx.implement = () => ({ structured: { status: 'blocked', summary: 'need answer', docsChanged: [], pipelineIssues: [] } })
+      let calls = 0
+      fx.decide = () => {
+        calls++
+        if (calls === 1) return pNext('Shadow step 1')
+        return pAnswer('retry', 'Retry with defaults', 'Shadow escalation note')
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'shadow')
+      // Approve shadow start for task one -> task one runs and hits escalation -> shadow escalation answer!
+      await fx.plans.run(fx.dir)
+      await until(() => fx.manager.activeRun(fx.dir)?.pendingEscalation()?.orchestrator?.status === 'shadow')
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.lastShiftNote?.text).toBe('Shadow escalation note')
+      expect(auto.lastShiftNote?.endedReason).toBe('shadow')
+    }
+  })
+
+  it('enforces hard reset rules (maxTurns=1 and account drift) before resuming for a schema-validation retry', async () => {
+    // 1. maxTurns=1: invalid bootstrap response must NOT resume shift #1 for turn 2; resets to fresh shift #2.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, maxTurns: 1 },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      let calls = 0
+      fx.decide = (req) => {
+        calls++
+        expect(req.resumeSessionId).toBeUndefined()
+        if (calls === 1) return { structured: { verdict: 'next', reason: 'missing shiftNote', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null } } }
+        return pNext('Fresh shift #2 valid note')
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(calls).toBe(2)
+      expect(fx.orchestratorPrompts[0].resumeSessionId).toBeUndefined()
+      expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()
+      expect(decisionsOf(fx)[0]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'max_turns' })
+    }
+
+    // 2. maxTurns=1 where BOTH bootstrap and fresh shift #2 return invalid output: stops cleanly after 1 fallback without resuming either shift.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, maxTurns: 1 },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      let calls = 0
+      fx.decide = (req) => {
+        calls++
+        expect(req.resumeSessionId).toBeUndefined()
+        return { structured: { verdict: 'next', reason: 'still missing shiftNote', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null } } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+
+      expect(calls).toBe(2)
+      expect(attentionOf(fx)?.reason).toContain('unusable')
+      expect(readAuto(fx).shift?.sessionId).toBeNull()
+      expect(readAuto(fx).shift?.inFlight).toBeNull()
+    }
+
+    // 3. Account drift between attempt 1 and schema-validation retry resets to a fresh shift under the new account instead of resuming.
+    {
+      let snap: AccountSnapshot = { accountId: 'acc-1', switchedAt: 100, reliable: true }
+      const fx = fixture({ accountSnapshot: async () => snap })
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, maxTurns: 5 },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      let calls = 0
+      fx.decide = (req) => {
+        calls++
+        if (calls === 1) {
+          expect(req.resumeSessionId).toBeUndefined()
+          // Account switches while attempt 1 ran, and attempt 1 returns invalid JSON!
+          snap = { accountId: 'acc-2', switchedAt: 200, reliable: true }
+          return { structured: { verdict: 'next', reason: 'missing shiftNote', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null } } }
+        }
+        // Must NOT resume s-1 under acc-2; must bootstrap fresh in shift #2!
+        expect(req.resumeSessionId).toBeUndefined()
+        return pNext('Valid under acc-2')
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(calls).toBe(2)
+      expect(decisionsOf(fx)[0]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'account_changed' })
+      expect(readAuto(fx).shift?.accountId).toBe('acc-2')
+      expect(readAuto(fx).lastShiftNote?.text).toBe('Valid under acc-2')
+    }
+  })
+
+  it('triggers the single fresh-bootstrap fallback when a resumed schema-validation retry fails after a fresh bootstrap', async () => {
+    // 1. Fresh bootstrap returns invalid output -> resumed schema retry fails with prompt_too_large -> falls back once to fresh shift #2 and succeeds.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      let calls = 0
+      fx.decide = (req) => {
+        calls++
+        if (calls === 1) {
+          expect(req.resumeSessionId).toBeUndefined()
+          return { structured: { verdict: 'next', reason: 'missing shiftNote', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null } } }
+        }
+        if (calls === 2) {
+          expect(req.resumeSessionId).toBe('s-1')
+          return { ok: false, error: { code: 'prompt_too_large', message: 'retry exceeded window' } }
+        }
+        expect(req.resumeSessionId).toBeUndefined()
+        return pNext('Recovered after retry overflow')
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(calls).toBe(3)
+      expect(decisionsOf(fx)[0]).toMatchObject({ shiftId: 2, turn: 1, resumed: false, resetReason: 'prompt_too_large' })
+      const rec = fx.plans.decisionRecord(fx.dir, 'p', 1)
+      expect(rec.inputs).toHaveLength(3)
+      expect((rec.inputs[0] as { resumeSessionId: string | null }).resumeSessionId).toBeNull()
+      expect((rec.inputs[1] as { resumeSessionId: string | null }).resumeSessionId).toBe('s-1')
+      expect((rec.inputs[2] as { resumeSessionId: string | null }).resumeSessionId).toBeNull()
+    }
+
+    // 2. If the fresh fallback's resumed retry ALSO fails, stops after 1 fallback without looping.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true },
+        tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+      })
+      let calls = 0
+      fx.decide = () => {
+        calls++
+        if (calls === 1) return { structured: { verdict: 'next', reason: 'bad', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null } } }
+        if (calls === 2) return { ok: false, error: { code: 'failed', message: 'resume broke' } }
+        if (calls === 3) return { structured: { verdict: 'next', reason: 'bad again', proposal: '', handoff: '', params: { taskSpec: 'do it', scope: null } } }
+        return { ok: false, error: { code: 'failed', message: 'second retry broke' } }
+      }
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+      expect(calls).toBe(4)
+      expect(readAuto(fx).shift?.sessionId).toBeNull()
+      expect(readAuto(fx).shift?.inFlight).toBeNull()
+    }
+  })
+
+  it('rechecks slot ownership after awaiting manager.answer() and does not restore sessionId or overwrite lastShiftNote when cancelled during answer', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      orchestrator: { persistent: true, escalations: ['step'] },
+      tasks: [{ id: 'one', title: 'First', machine: 'guarded' }]
+    })
+    fx.implement = () => ({ structured: { status: 'blocked', summary: 'need answer', docsChanged: [], pipelineIssues: [] } })
+    let orchCalls = 0
+    fx.decide = () => {
+      orchCalls++
+      if (orchCalls === 1) return pNext('Trusted note before escalation')
+      return pAnswer('retry', 'Try again', 'STALE NOTE DURING CANCELLED ANSWER')
+    }
+
+    const answerStarted = mkDeferred<void>()
+    const answerGate = mkDeferred<void>()
+    const origAnswer = fx.manager.answer.bind(fx.manager)
+    fx.manager.answer = async (projectPath, escalationId, answer, runId) => {
+      answerStarted.resolve()
+      await answerGate.promise
+      return origAnswer(projectPath, escalationId, answer, runId)
+    }
+
+    await fx.plans.run(fx.dir)
+    await answerStarted.promise
+
+    const settled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+    // Project closes while manager.answer() is suspended -> cancels the active escalation slot.
+    fx.plans.forget(fx.dir)
+    answerGate.resolve()
+    await settled
+
+    const auto = readAuto(fx)
+    expect(auto.shift?.sessionId).toBeNull()
+    expect(auto.shift?.inFlight).toBeNull()
+    expect(auto.lastShiftNote?.text).toBe('Trusted note before escalation')
+    expect(auto.lastShiftNote?.endedReason).toBe('cancelled')
+  })
+
+  it('includes outside commits since the last step in resumed escalation prompts', async () => {
+    let commits: string[] = []
+    const fx = fixture({
+      headSha: async () => 'base-head-sha',
+      commitsSince: async () => commits
+    })
+    approvedPlan(fx, {
+      orchestrator: { persistent: true, escalations: ['step'] },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'guarded', after: ['one'] }
+      ]
+    })
+    let implCalls = 0
+    fx.implement = () => {
+      implCalls++
+      if (implCalls === 2) {
+        // Task two runs after task one established lastCommits; simulate an outside commit before escalation.
+        commits = ['abc1234 hotfix outside the plan']
+        return { structured: { status: 'blocked', summary: 'unexpected diff', docsChanged: [], pipelineIssues: [] } }
+      }
+      return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+    }
+    let orchCalls = 0
+    fx.decide = () => {
+      orchCalls++
+      if (orchCalls === 1) return pNext('Turn 1')
+      if (orchCalls === 2) return pNext('Turn 2')
+      return pAnswer('retry', 'Rebase onto abc1234 and finish', 'Turn 3')
+    }
+
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    expect(fx.orchestratorPrompts).toHaveLength(3)
+    const resumedEsc = fx.orchestratorPrompts[2]
+    expect(resumedEsc.resumeSessionId).toBe('s-1')
+    expect(resumedEsc.prompt).toContain('# Turn 3: Escalation inside task "two"')
+    expect(resumedEsc.prompt).toContain('## Commits made outside the plan since the last step')
+    expect(resumedEsc.prompt).toContain('abc1234 hotfix outside the plan')
+  })
+
+  it('preserves original stateless cost accounting (0 when both schema-validation attempts report null cost)', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+    let calls = 0
+    fx.decide = () => {
+      calls++
+      if (calls === 1) return { costUsd: null, structured: { verdict: 'next', reason: 'bad', proposal: '', handoff: '', params: { taskSpec: null, scope: null } } }
+      if (calls === 2) return { costUsd: null, structured: next().structured }
+      return { costUsd: null, structured: next().structured }
+    }
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    const decs = decisionsOf(fx)
+    expect(decs).toHaveLength(2)
+    // Decision 1 had 2 attempts both with null cost -> 0 (matching original stateless retry path).
+    expect(decs[0].costUsd).toBe(0)
+    // Decision 2 had 1 attempt with null cost -> null (unchanged).
+    expect(decs[1].costUsd).toBeNull()
+  })
+
+  it('rebuilds fresh fallback from one consistent current plan/config snapshot when orchestrator config changes during a failed escalation', async () => {
+    // 1. Prompt and model edited while escalation attempt 1 fails with prompt_too_large ->
+    //    fallback runs with the NEW prompt & model and commits matching configHash/model/revision.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, prompt: 'OLD-PROMPT', model: 'sonnet', escalations: ['step'] },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'guarded' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      let implCalls = 0
+      fx.implement = () => {
+        implCalls++
+        if (implCalls === 1) return { structured: { status: 'blocked', summary: 'need guidance', docsChanged: [], pipelineIssues: [] } }
+        return { structured: { status: 'done', summary: 'done', docsChanged: [], pipelineIssues: [] } }
+      }
+
+      let orchCalls = 0
+      fx.decide = (req) => {
+        orchCalls++
+        if (orchCalls === 1) return pNext('Turn 1 note')
+        if (orchCalls === 2) {
+          // While escalation turn 2 runs, the Strategist updates orchestrator prompt & model!
+          const rev = fx.file().revision
+          fx.plans.edit(fx.dir, 'p', rev, [{
+            op: 'set',
+            orchestrator: { cli: 'claude-code', prompt: 'NEW-PROMPT', model: 'opus', persistent: true, escalations: ['step'] }
+          }])
+          return { ok: false, error: { code: 'prompt_too_large', message: 'overflow during escalation' } }
+        }
+        if (orchCalls === 3) {
+          // Fallback must use the NEW prompt and model, NOT the old captured config!
+          expect(req.resumeSessionId).toBeUndefined()
+          expect(req.systemAppend).toContain('NEW-PROMPT')
+          expect(req.systemAppend).not.toContain('OLD-PROMPT')
+          expect(req.model).toBe('opus')
+          return pAnswer('retry', 'Use new guidance', 'Fallback shift #2 note')
+        }
+        // Task two decision should seamlessly resume shift #2 because its committed configHash/model/revision match!
+        expect(req.resumeSessionId).toBeTruthy()
+        expect(req.model).toBe('opus')
+        return pNext('Resumed shift #2 cleanly')
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(orchCalls).toBe(4)
+      const decs = decisionsOf(fx)
+      expect(decs[1]).toMatchObject({ decision: 2, shiftId: 2, turn: 1, resumed: false, resetReason: 'prompt_too_large' })
+      expect(decs[2]).toMatchObject({ decision: 3, shiftId: 2, turn: 2, resumed: true })
+      const finalAuto = readAuto(fx)
+      expect(finalAuto.shift?.model).toBe('opus')
+      expect(finalAuto.shift?.configHash).toBe(orchestratorConfigHash(fx.file().orchestrator!))
+    }
+
+    // 2. If orchestrator config disables persistent mode before fallback, fallback aborts cleanly without running stale config.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, prompt: 'OLD-PROMPT', escalations: ['step'] },
+        tasks: [{ id: 'one', title: 'First', machine: 'guarded' }]
+      })
+      fx.implement = () => ({ structured: { status: 'blocked', summary: 'need guidance', docsChanged: [], pipelineIssues: [] } })
+
+      let orchCalls = 0
+      fx.decide = () => {
+        orchCalls++
+        if (orchCalls === 1) return pNext('Turn 1 note')
+        const rev = fx.file().revision
+        fx.plans.edit(fx.dir, 'p', rev, [{
+          op: 'set',
+          orchestrator: { cli: 'claude-code', prompt: 'STATELESS-NOW', persistent: false, escalations: ['step'] }
+        }])
+        return { ok: false, error: { code: 'prompt_too_large', message: 'overflow' } }
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => fx.manager.activeRun(fx.dir)?.pendingEscalation()?.orchestrator?.status === 'failed')
+      expect(orchCalls).toBe(2)
+      expect(readAuto(fx).shift?.sessionId).toBeNull()
+      expect(readAuto(fx).shift?.inFlight).toBeNull()
+    }
+
+    // 3. Hand-editing shadow: true on disk without changing plan.revision during a failed resumed between-task decision
+    //    must reject the incompatible shadow change and NOT start a run.
+    {
+      const fx = fixture()
+      approvedPlan(fx, {
+        orchestrator: { persistent: true, prompt: 'PROMPT-V1' },
+        tasks: [
+          { id: 'one', title: 'First', machine: 'feature' },
+          { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+        ]
+      })
+      let orchCalls = 0
+      fx.decide = (req) => {
+        orchCalls++
+        if (orchCalls === 1) return pNext('Turn 1 note')
+        expect(req.resumeSessionId).toBe('s-1')
+        // Hand-edit shadow: true on disk WITHOUT bumping plan.revision!
+        const onDisk = fx.file()
+        onDisk.orchestrator = { ...onDisk.orchestrator!, shadow: true }
+        writeFileSync(join(fx.dir, 'aide', 'plans', 'p.json'), JSON.stringify(onDisk, null, 2))
+        return { ok: false, error: { code: 'prompt_too_large', message: 'overflow during task two resume' } }
+      }
+
+      await fx.plans.run(fx.dir)
+      await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+
+      // Fallback aborted before spawning a fresh CLI or starting task two!
+      expect(orchCalls).toBe(2)
+      expect(fx.manager.runs(fx.dir)).toHaveLength(1)
+      expect(fx.file().tasks.map((t) => t.status)).toEqual(['done', 'pending'])
+      const auto = readAuto(fx)
+      expect(auto.shift?.sessionId).toBeNull()
+      expect(auto.shift?.inFlight).toBeNull()
+      expect(auto.lastShiftNote?.text).toBe('Turn 1 note')
+    }
+  })
+
+  it('does not let a delayed cancelled post-call accountSnapshot callback destroy a replacement decision that already committed', async () => {
+    const postSnap1Started = mkDeferred<void>()
+    const postSnap1Gate = mkDeferred<AccountSnapshot>()
+    let snapCalls = 0
+    const fx = fixture({
+      accountSnapshot: async () => {
+        snapCalls++
+        // Call 1: pre-call snapshot for Decision #1.
+        // Call 2: post-call snapshot for Decision #1 -> suspend here!
+        // Calls 3+: pre/post snapshots for replacement Decision #2 -> resolve immediately.
+        if (snapCalls === 2) {
+          postSnap1Started.resolve()
+          return postSnap1Gate.promise
+        }
+        return { accountId: 'acc-1', switchedAt: 100, reliable: true }
+      }
+    })
+    approvedPlan(fx, {
+      orchestrator: { persistent: true },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+
+    // Hold task one's implement step so replacement Decision #2 commits shift #2 while task one is running.
+    const implHold = mkDeferred<void>()
+    fx.holdImplement = implHold.promise
+    let decideCalls = 0
+    fx.decide = () => {
+      decideCalls++
+      return pNext(decideCalls === 1 ? 'Cancelled Decision 1 note' : 'Committed Decision 2 note')
+    }
+
+    await fx.plans.run(fx.dir)
+    await postSnap1Started.promise
+
+    // Decision #1 is suspended in post-call accountSnapshot (slot.phase === 'prompt').
+    // Pause cancels Decision #1 and frees the slot; immediate plan_run starts replacement Decision #2.
+    expect(fx.plans.pause(fx.dir)).toBe('held')
+    const decision2Settled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+    await fx.plans.run(fx.dir)
+    await decision2Settled
+    expect(fx.plans.snapshot(fx.dir).autopilot?.status).toBe('running')
+
+    const committedBeforeLateResolve = readAuto(fx)
+    expect(committedBeforeLateResolve.shift?.sessionId).toBe('s-2')
+    expect(committedBeforeLateResolve.shift?.inFlight).toBeNull()
+    expect(committedBeforeLateResolve.lastShiftNote?.text).toBe('Committed Decision 2 note')
+
+    // Now release Decision #1's delayed post-call accountSnapshot callback and await its decision-settled event.
+    const decision1Settled = new Promise<void>((r) => fx.plans.once('decision-settled', () => r()))
+    postSnap1Gate.resolve({ accountId: 'acc-1', switchedAt: 100, reliable: true })
+    await decision1Settled
+
+    // Replacement Decision #2's committed session and shiftNote MUST remain intact!
+    const afterLateResolve = readAuto(fx)
+    expect(afterLateResolve.shift?.sessionId).toBe('s-2')
+    expect(afterLateResolve.shift?.inFlight).toBeNull()
+    expect(afterLateResolve.lastShiftNote?.text).toBe('Committed Decision 2 note')
+    expect(afterLateResolve.lastShiftNote?.endedReason).toBeNull()
+
+    // Release task one and verify task two resumes s-2 cleanly.
+    fx.holdImplement = null
+    implHold.resolve()
+    await until(() => attentionOf(fx)?.kind === 'finished')
+    expect(fx.orchestratorPrompts[2].resumeSessionId).toBe('s-2')
+  })
+
+  it('preserves in_flight_recovery resetReason on journal metadata when recovery happens during the first bootstrap before any lastShiftNote exists', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      orchestrator: { persistent: true },
+      tasks: [{ id: 'one', title: 'First', machine: 'feature' }]
+    })
+
+    // Seed a crashed first bootstrap turn (shift #1, inFlight set, sessionId: null, NO lastShiftNote, unreviewed: 2).
+    const planDir = join(fx.dir, '.aide', 'plans', 'p')
+    mkdirSync(planDir, { recursive: true })
+    writeFileSync(autoPath(fx), JSON.stringify({
+      planId: 'p',
+      status: 'deciding',
+      task: null,
+      runId: null,
+      lastCommits: {},
+      unreviewed: 2,
+      attention: null,
+      pending: null,
+      decisions: 1,
+      lastEventId: 0,
+      shift: {
+        shiftId: 1,
+        sessionId: null,
+        cli: 'claude-code',
+        model: null,
+        effort: null,
+        accountId: null,
+        accountSwitchAt: null,
+        planRevision: fx.file().revision,
+        configHash: orchestratorConfigHash(fx.file().orchestrator!),
+        specHash: null,
+        phase: null,
+        turns: 1,
+        startedAt: new Date().toISOString(),
+        lastUsedAt: new Date().toISOString(),
+        inFlight: { decision: 1, startedAt: new Date().toISOString() }
+      },
+      lastShiftNote: null,
+      updatedAt: new Date().toISOString()
+    }, null, 2))
+
+    fx.decide = () => pNext('Recovered first task note')
+    fx.plans.recover(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    expect(fx.orchestratorPrompts).toHaveLength(1)
+    expect(fx.orchestratorPrompts[0].resumeSessionId).toBeUndefined()
+    expect(decisionsOf(fx)[0]).toMatchObject({
+      shiftId: 2,
+      turn: 1,
+      resumed: false,
+      resetReason: 'in_flight_recovery'
+    })
+    // Recovery never reset unreviewed (2 before + 1 finished task = 3).
+    expect(readAuto(fx).unreviewed).toBe(3)
   })
 })

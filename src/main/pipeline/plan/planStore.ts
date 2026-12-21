@@ -179,6 +179,7 @@ function isShiftState(value: unknown): value is OrchestratorShiftState {
   const inFlight = value.inFlight
   const validInFlight = inFlight === undefined || inFlight === null ||
     (isRecord(inFlight) && Number.isInteger(inFlight.decision) && typeof inFlight.startedAt === 'string')
+  const validEndedReason = value.endedReason === undefined || isNullableString(value.endedReason)
   return Number.isInteger(value.shiftId) && (value.shiftId as number) >= 1 &&
     isNullableString(value.sessionId) &&
     typeof value.cli === 'string' &&
@@ -193,7 +194,8 @@ function isShiftState(value: unknown): value is OrchestratorShiftState {
     Number.isInteger(value.turns) && (value.turns as number) >= 0 &&
     typeof value.startedAt === 'string' &&
     typeof value.lastUsedAt === 'string' &&
-    validInFlight
+    validInFlight &&
+    validEndedReason
 }
 
 function isShiftNoteRecord(value: unknown): value is ShiftNoteRecord {

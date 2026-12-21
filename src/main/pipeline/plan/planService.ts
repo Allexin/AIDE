@@ -1,5 +1,8 @@
+import { createHash } from 'crypto'
 import { EventEmitter } from 'events'
-import type { AttentionKind, AutopilotState, DecisionRecord, EscalationDecision, JournalEntry, OrchestratorDecision, PlanAttention, PlanFile, PlanOrchestrator, PlanSnapshot, PlanTask, RunVisitInfo } from '../../../shared/plan'
+import { readFileSync } from 'fs'
+import { isAbsolute, relative, resolve } from 'path'
+import type { AttentionKind, AutopilotState, DecisionRecord, EscalationDecision, JournalEntry, OrchestratorDecision, OrchestratorShiftState, PlanAttention, PlanFile, PlanOrchestrator, PlanSnapshot, PlanTask, RunVisitInfo, ShiftNoteRecord } from '../../../shared/plan'
 import { planProgress } from '../../../shared/plan'
 import type { Escalation, OrchestratorHandling, ParamDefinition, PlanTaskLink, RunState } from '../engine/types'
 import { compactEscalation } from '../engine/runner'
@@ -9,7 +12,7 @@ import { outputContract, invalidOutputPrompt } from '../engine/context'
 import { validateAgainstSchema } from '../engine/schema'
 import { clip, pipelineEvents } from '../events'
 import type { PipelineManager } from '../manager'
-import { applyOps, markDone, newPlan, nextTask, planDetail, type PlanOp } from './planFile'
+import { applyOps, markDone, newPlan, nextTask, planDetail, planOutline, type PlanOp } from './planFile'
 import { PlanStore } from './planStore'
 import { rootSetup, type GitSetup } from '../gitConfig'
 import { journalCommitsText, skippedLabel } from '../../../shared/pipelineCommits'
@@ -75,6 +78,13 @@ export interface PlanEnvironment {
   accountSnapshot?(cli: string): Promise<AccountSnapshot>
 }
 
+/** Default maximum CLI invocations inside one persistent Orchestrator shift. */
+export const DEFAULT_PERSISTENT_MAX_TURNS = 12
+/** Default maximum idle gap in minutes between turns of one persistent Orchestrator shift. */
+export const DEFAULT_PERSISTENT_IDLE_TTL_MIN = 720
+/** Deterministic character limit for saved `shiftNote` values. */
+export const SHIFT_NOTE_MAX_CHARS = 800
+
 const DEFAULT_MAX_UNREVIEWED = 5
 const ORCHESTRATOR_TIMEOUT_MS = 15 * 60_000
 const REPORT_CHARS = 20_000
@@ -98,8 +108,71 @@ const ESCALATION_ROLE = [
   'With "answer", choose one of the escalation\'s actions and write in "text" what every later step of the run reads. For a retry of a step, "text" is the instruction the step works by: concrete, within the task. Never give the step a way out ("if you cannot, report it"): steps take it at once.'
 ].join('\n\n')
 
+/** Unified role used in persistent shift mode for both between-task decisions and in-run escalations. */
+export const PERSISTENT_ORCHESTRATOR_ROLE = [
+  'You are the Plan Orchestrator in AIDE, working in a bounded read-only session across a shift of tasks and escalations until AIDE starts a fresh shift. You may read the project\'s files (specs, step outputs) to judge.',
+  'You never edit files, never modify the plan (propose plan changes in "proposal" and wake/escalate), and never stop a run (if a run should stop, escalate and say so in "proposal").',
+  'On every turn, the user message specifies the current turn type ("between-task decision" vs "escalation inside a step"), the allowed actions, and the current output JSON schema, which take precedence over any previous turn\'s task or schema.',
+  'For a between-task decision: decide whether the plan can go on to its next task now ("next") or hand over to the Strategist ("wake"). Judge the step against the whole plan, not only the next task: did it meet its acceptance, does what it did or found change what a later task relies on, do the follow-ups show a recurring problem. Checks and reviewers inside the step already did their work; do not repeat them. For "next", fill "params" for the machine (what the plan leaves open) and put what the next step must know in "handoff". For "wake", set every param to null. When in doubt, wake the Strategist.',
+  'For an escalation inside a step: answer it yourself ("answer") when the plan, the task\'s spec and acceptance, and this plan\'s instructions decide it; otherwise pass it to the Strategist ("escalate"). With "answer", choose one of the allowed actions and write in "text" what every later step of the run reads. For a retry of a step, "text" is the instruction the step works by: concrete, within the task, never giving the step a way out ("if you cannot, report it"). When in doubt, escalate.',
+  'On every turn, rewrite "shiftNote" from scratch (concise <= 800 characters, 3-5 short facts covering key codebase/spec observations, unresolved risks, and non-obvious decisions in this shift; never append blindly).'
+].join('\n\n')
+
 /** Escalations of one step the Orchestrator answers in a run before the next goes to the Strategist. */
 const MAX_ORCHESTRATOR_ANSWERS_PER_STEP = 3
+
+const SHIFT_NOTE_SCHEMA = {
+  type: 'string',
+  description: 'Concise <= 800 char rewritten summary of key observations, open risks, and decisions from this shift.'
+} as const
+
+function clipShiftNote(text: string): string {
+  const trimmed = text.trim()
+  return trimmed.length <= SHIFT_NOTE_MAX_CHARS ? trimmed : trimmed.slice(0, SHIFT_NOTE_MAX_CHARS)
+}
+
+function extractShiftNote(structured: unknown): string | null {
+  if (!structured || typeof structured !== 'object') return null
+  const raw = (structured as { shiftNote?: unknown }).shiftNote
+  return typeof raw === 'string' ? clipShiftNote(raw) : null
+}
+
+/** Deterministic SHA-256 fingerprint of the canonical Orchestrator configuration. */
+export function orchestratorConfigHash(config: PlanOrchestrator): string {
+  const canonical = {
+    cli: config.cli,
+    model: config.model ?? null,
+    effort: config.effort ?? null,
+    prompt: config.prompt,
+    escalations: config.escalations ? [...config.escalations] : null,
+    shadow: config.shadow ?? false,
+    persistent: config.persistent ?? false,
+    maxTurns: config.maxTurns ?? DEFAULT_PERSISTENT_MAX_TURNS,
+    idleTtlMin: config.idleTtlMin ?? DEFAULT_PERSISTENT_IDLE_TTL_MIN
+  }
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex')
+}
+
+/** Deterministic SHA-256 fingerprint of the project-relative spec file (stripping any `#anchor`), or null if absent. */
+export function planSpecHash(projectPath: string, spec: string | undefined): string | null {
+  if (!spec) return null
+  const hashIdx = spec.indexOf('#')
+  const rel = (hashIdx >= 0 ? spec.slice(0, hashIdx) : spec).trim()
+  if (!rel || isAbsolute(rel)) return null
+  const abs = resolve(projectPath, rel)
+  const relFromRoot = relative(projectPath, abs)
+  if (relFromRoot.startsWith('..') || isAbsolute(relFromRoot)) return null
+  try {
+    return createHash('sha256').update(readFileSync(abs, 'utf8'), 'utf8').digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/** Deterministic SHA-256 fingerprint of `plan.goal ?? ''`. */
+export function planGoalHash(goal: string | undefined): string {
+  return createHash('sha256').update(goal ?? '', 'utf8').digest('hex')
+}
 
 function nullable(type: ParamDefinition['type']): Record<string, unknown> {
   if (type === 'string[]' || type === 'glob[]') return { type: ['array', 'null'], items: { type: 'string' } }
@@ -109,35 +182,47 @@ function nullable(type: ParamDefinition['type']): Record<string, unknown> {
 }
 
 /** The answer's schema (strict, as Codex requires): the params are those the plan leaves open. */
-export function decisionSchema(open: Record<string, ParamDefinition>): Record<string, unknown> {
+export function decisionSchema(open: Record<string, ParamDefinition>, options?: { includeShiftNote?: boolean }): Record<string, unknown> {
   const properties = Object.fromEntries(Object.entries(open).map(([name, def]) => [name, { ...nullable(def.type), ...(def.description ? { description: def.description } : {}) }]))
+  const required = ['verdict', 'reason', 'proposal', 'handoff', 'params']
+  const topProps: Record<string, unknown> = {
+    verdict: { type: 'string', enum: ['next', 'wake'] },
+    reason: { type: 'string', description: 'Why, in a sentence or two.' },
+    proposal: { type: 'string', description: 'For wake: what you propose the Strategist does. Otherwise empty.' },
+    handoff: { type: 'string', description: 'For next: what the next step must know from this one. Empty when nothing.' },
+    params: { type: 'object', additionalProperties: false, required: Object.keys(open), properties }
+  }
+  if (options?.includeShiftNote) {
+    required.push('shiftNote')
+    topProps.shiftNote = { ...SHIFT_NOTE_SCHEMA }
+  }
   return {
     type: 'object',
     additionalProperties: false,
-    required: ['verdict', 'reason', 'proposal', 'handoff', 'params'],
-    properties: {
-      verdict: { type: 'string', enum: ['next', 'wake'] },
-      reason: { type: 'string', description: 'Why, in a sentence or two.' },
-      proposal: { type: 'string', description: 'For wake: what you propose the Strategist does. Otherwise empty.' },
-      handoff: { type: 'string', description: 'For next: what the next step must know from this one. Empty when nothing.' },
-      params: { type: 'object', additionalProperties: false, required: Object.keys(open), properties }
-    }
+    required,
+    properties: topProps
   }
 }
 
 /** The answer's schema for an escalation: the actions are the escalation's, without stop. */
-export function escalationSchema(actions: string[]): Record<string, unknown> {
+export function escalationSchema(actions: string[], options?: { includeShiftNote?: boolean }): Record<string, unknown> {
+  const required = ['verdict', 'action', 'text', 'reason', 'proposal']
+  const properties: Record<string, unknown> = {
+    verdict: { type: 'string', enum: ['answer', 'escalate'] },
+    action: { type: ['string', 'null'], enum: [...actions, null], description: 'For answer: the action. For escalate: null.' },
+    text: { type: 'string', description: 'For answer: what every later step of the run reads; for a retry, the instruction the step works by. Empty for escalate.' },
+    reason: { type: 'string', description: 'Why, in a sentence or two.' },
+    proposal: { type: 'string', description: 'For escalate: what you propose the Strategist answers. Otherwise empty.' }
+  }
+  if (options?.includeShiftNote) {
+    required.push('shiftNote')
+    properties.shiftNote = { ...SHIFT_NOTE_SCHEMA }
+  }
   return {
     type: 'object',
     additionalProperties: false,
-    required: ['verdict', 'action', 'text', 'reason', 'proposal'],
-    properties: {
-      verdict: { type: 'string', enum: ['answer', 'escalate'] },
-      action: { type: ['string', 'null'], enum: [...actions, null], description: 'For answer: the action. For escalate: null.' },
-      text: { type: 'string', description: 'For answer: what every later step of the run reads; for a retry, the instruction the step works by. Empty for escalate.' },
-      reason: { type: 'string', description: 'Why, in a sentence or two.' },
-      proposal: { type: 'string', description: 'For escalate: what you propose the Strategist answers. Otherwise empty.' }
-    }
+    required,
+    properties
   }
 }
 
@@ -147,6 +232,31 @@ export function taskInstructions(task: PlanTask, handoff: string): string[] {
   if (task.spec) parts.push(`Described in ${task.spec}.`)
   if (task.acceptance?.length) parts.push(`Acceptance: ${task.acceptance.join('; ')}.`)
   return [parts.join(' '), ...(handoff.trim() ? [`From the previous step of the plan: ${handoff.trim()}`] : [])]
+}
+
+interface PersistentTurnState {
+  shiftId: number
+  taskId: string
+  resumed: boolean
+  resetReason?: string
+  shift: OrchestratorShiftState
+  preAccount: AccountSnapshot | null
+  specHash: string | null
+  goalHash: string
+  usedFallback: boolean
+}
+
+interface PersistentConsultMeta {
+  shiftId: number
+  turn: number
+  resumed: boolean
+  resetReason?: string
+  sessionId: string | null
+  shiftNote: string | null
+  accountDrifted: string | null
+  shift: OrchestratorShiftState
+  specHash: string | null
+  goalHash: string
 }
 
 function emptyAutopilot(planId: string): AutopilotState {
@@ -523,7 +633,8 @@ export class PlanService extends EventEmitter {
     const auto = id ? store.readAutopilot(id) : null
     if (!slot && !hadAfterStep && auto?.status !== 'deciding') return
     if (!auto) return
-    this.saveAutopilot(store, { ...auto, status: 'held', attention: { kind: 'outside_run', reason: 'A run outside the plan started; plan_run continues the plan after it.', at: new Date().toISOString() } })
+    const invalidated = this.invalidateShiftState(auto, 'outside_run')
+    this.saveAutopilot(store, { ...invalidated, status: 'held', attention: { kind: 'outside_run', reason: 'A run outside the plan started; plan_run continues the plan after it.', at: new Date().toISOString() } })
     this.emit('changed', projectPath)
   }
 
@@ -590,11 +701,23 @@ export class PlanService extends EventEmitter {
     pipelineEvents.resolve(projectPath, (e) => e.runId === `plan:${id}` && e.type === 'plan_attention')
     // The Strategist acted: the count of tasks without it starts over.
     const pending = auto.pending
-    this.saveAutopilot(store, { ...auto, unreviewed: 0, attention: null, pending: null, status: 'deciding' })
+    const next = nextTask(plan)
+    const carryPending = !!(pending && !options.redecide && pending.revision === plan.revision && next?.id === pending.task)
+    let nextAuto: AutopilotState = { ...auto, unreviewed: 0, attention: null, pending: null, status: 'deciding' }
+    if (options.redecide || (pending && !carryPending)) {
+      const reason = options.redecide ? 'redecide' : 'shadow_superseded'
+      nextAuto = this.invalidateShiftState(nextAuto, reason)
+      if (nextAuto.shift && nextAuto.shift.endedReason === 'shadow') {
+        nextAuto = { ...nextAuto, shift: { ...nextAuto.shift, endedReason: reason } }
+      }
+      if (nextAuto.lastShiftNote && nextAuto.shift && nextAuto.lastShiftNote.shiftId === nextAuto.shift.shiftId && nextAuto.lastShiftNote.endedReason === 'shadow') {
+        nextAuto = { ...nextAuto, lastShiftNote: { ...nextAuto.lastShiftNote, endedReason: reason } }
+      }
+    }
+    this.saveAutopilot(store, nextAuto)
     this.emit('changed', projectPath)
 
-    const next = nextTask(plan)
-    if (pending && !options.redecide && pending.revision === plan.revision && next?.id === pending.task) {
+    if (carryPending && pending && next) {
       const slot = this.reserveOp(projectPath, 'decide', id, 'starting')
       if (!slot) throw new Error('The autopilot is already working: the Orchestrator is deciding.')
       try {
@@ -621,12 +744,14 @@ export class PlanService extends EventEmitter {
       }
       if (activeOp.cancelled) return 'not_running'
       this.cancelOp(projectPath, 'decide')
-      this.saveAutopilot(store, { ...auto, status: 'held', attention: { kind: 'paused', reason: 'Paused; plan_run continues.', at: new Date().toISOString() } })
+      const invalidated = this.invalidateShiftState(auto, 'paused')
+      this.saveAutopilot(store, { ...invalidated, status: 'held', attention: { kind: 'paused', reason: 'Paused; plan_run continues.', at: new Date().toISOString() } })
       this.emit('changed', projectPath)
       return 'held'
     }
     if (auto.status === 'deciding') {
-      this.saveAutopilot(store, { ...auto, status: 'held', attention: { kind: 'paused', reason: 'Paused; plan_run continues.', at: new Date().toISOString() } })
+      const invalidated = this.invalidateShiftState(auto, 'paused')
+      this.saveAutopilot(store, { ...invalidated, status: 'held', attention: { kind: 'paused', reason: 'Paused; plan_run continues.', at: new Date().toISOString() } })
       this.emit('changed', projectPath)
       return 'held'
     }
@@ -638,8 +763,9 @@ export class PlanService extends EventEmitter {
   private hold(projectPath: string, planId: string, kind: AttentionKind, reason: string, extra: { proposal?: string; task?: string; decision?: number; silent?: boolean; status?: AutopilotState['status'] } = {}): void {
     const store = this.store(projectPath)
     const auto = store.readAutopilot(planId) ?? emptyAutopilot(planId)
+    const invalidated = this.invalidateShiftState(auto, kind)
     const attention: PlanAttention = { kind, reason, ...(extra.proposal ? { proposal: extra.proposal } : {}), ...(extra.task ? { task: extra.task } : {}), ...(extra.decision ? { decision: extra.decision } : {}), at: new Date().toISOString() }
-    const saved = this.saveAutopilot(store, { ...auto, status: extra.status ?? 'held', attention })
+    const saved = this.saveAutopilot(store, { ...invalidated, status: extra.status ?? 'held', attention })
     store.appendJournal(planId, { kind: 'attention', at: attention.at, attention })
     if (!extra.silent) this.announce(projectPath, saved, attention)
     this.emit('changed', projectPath)
@@ -788,9 +914,14 @@ export class PlanService extends EventEmitter {
       }
 
       const at = new Date().toISOString()
+      const shiftJournal = decision.persistent ? journalShiftFields(decision.persistent) : {}
       if (decision.verdict === 'wake') {
-        if (!this.isSlotCurrent(projectPath, slot)) return
-        store.appendJournal(id, { kind: 'decision', at, startedAt, decision: decision.number, task: next.id, verdict: decision.verdict, reason: decision.reason, ...(decision.proposal ? { proposal: decision.proposal } : {}), ...(decision.handoff ? { handoff: decision.handoff } : {}), costUsd: decision.costUsd, ...(orchestrator.shadow ? { shadow: true } : {}) })
+        if (!this.isSlotCurrent(projectPath, slot)) {
+          if (decision.persistent) this.invalidateShiftOnDisk(store, id, 'cancelled', decision.number)
+          return
+        }
+        if (decision.persistent) this.commitShift(store, id, decision.number, decision.persistent, { endReason: 'wake' })
+        store.appendJournal(id, { kind: 'decision', at, startedAt, decision: decision.number, task: next.id, verdict: decision.verdict, reason: decision.reason, ...(decision.proposal ? { proposal: decision.proposal } : {}), ...(decision.handoff ? { handoff: decision.handoff } : {}), costUsd: decision.costUsd, ...(orchestrator.shadow ? { shadow: true } : {}), ...shiftJournal })
         this.releaseOp(projectPath, slot, true)
         this.hold(projectPath, id, 'wake', decision.reason, { proposal: decision.proposal, task: next.id, decision: decision.number })
         return
@@ -798,6 +929,7 @@ export class PlanService extends EventEmitter {
 
       const stale = this.staleDecisionReason(projectPath, store, plan, next, slot)
       if (stale) {
+        if (decision.persistent) this.invalidateShiftOnDisk(store, id, 'stale_decision', decision.number)
         const reason = `Discarded stale Orchestrator decision #${decision.number} for task "${next.id}": ${stale}.`
         store.appendJournal(id, { kind: 'note', at, text: reason })
         if (this.isSlotCurrent(projectPath, slot)) {
@@ -811,22 +943,29 @@ export class PlanService extends EventEmitter {
         return
       }
 
-      store.appendJournal(id, { kind: 'decision', at, startedAt, decision: decision.number, task: next.id, verdict: decision.verdict, reason: decision.reason, ...(decision.proposal ? { proposal: decision.proposal } : {}), ...(decision.handoff ? { handoff: decision.handoff } : {}), costUsd: decision.costUsd, ...(orchestrator.shadow ? { shadow: true } : {}) })
+      store.appendJournal(id, { kind: 'decision', at, startedAt, decision: decision.number, task: next.id, verdict: decision.verdict, reason: decision.reason, ...(decision.proposal ? { proposal: decision.proposal } : {}), ...(decision.handoff ? { handoff: decision.handoff } : {}), costUsd: decision.costUsd, ...(orchestrator.shadow ? { shadow: true } : {}), ...shiftJournal })
       if (orchestrator.shadow) {
-        const auto = store.readAutopilot(id) ?? emptyAutopilot(id)
-        const { costUsd: _cost, number: _number, ...plain } = decision
-        this.saveAutopilot(store, { ...auto, pending: { task: next.id, decision: plain, revision: plan.revision } })
+        const { costUsd: _cost, number: _number, persistent: _persistent, shiftNote: _shiftNote, ...plain } = decision as OrchestratorDecision & { costUsd: number | null; number: number; persistent?: PersistentConsultMeta; shiftNote?: unknown }
+        if (decision.persistent) {
+          this.commitShift(store, id, decision.number, decision.persistent, {
+            endReason: 'shadow',
+            extraAuto: { pending: { task: next.id, decision: plain, revision: plan.revision } }
+          })
+        } else {
+          const auto = store.readAutopilot(id) ?? emptyAutopilot(id)
+          this.saveAutopilot(store, { ...auto, pending: { task: next.id, decision: plain, revision: plan.revision } })
+        }
         this.releaseOp(projectPath, slot, true)
         this.hold(projectPath, id, 'shadow', `The Orchestrator would start task "${next.id}": ${decision.reason}`, { task: next.id, decision: decision.number })
         return
       }
-      await this.startStep(projectPath, plan, next, decision, slot)
+      await this.startStep(projectPath, plan, next, decision, slot, decision.number, decision.persistent)
     } finally {
       this.finishOp(projectPath, slot)
     }
   }
 
-  private async startStep(projectPath: string, plan: PlanFile, task: PlanTask, decision: OrchestratorDecision, slot: OperationSlot): Promise<void> {
+  private async startStep(projectPath: string, plan: PlanFile, task: PlanTask, decision: OrchestratorDecision, slot: OperationSlot, decisionNumber?: number, persistentMeta?: PersistentConsultMeta): Promise<void> {
     const store = this.store(projectPath)
     const given = Object.fromEntries(Object.entries(decision.params).filter(([, value]) => value !== null))
     slot.phase = 'starting'
@@ -837,13 +976,20 @@ export class PlanService extends EventEmitter {
         instructions: taskInstructions(task, decision.handoff),
         shouldStart: () => (this.isSlotCurrent(projectPath, slot) ? null : 'The autopilot operation was cancelled before the run started.'),
         onCreated: (runId) => {
-          const auto = store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)
-          this.saveAutopilot(store, { ...auto, status: 'running', task: task.id, runId, attention: null })
+          if (persistentMeta && decisionNumber !== undefined) {
+            this.commitShift(store, plan.id, decisionNumber, persistentMeta, {
+              extraAuto: { status: 'running', task: task.id, runId, attention: null }
+            })
+          } else {
+            const auto = store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)
+            this.saveAutopilot(store, { ...auto, status: 'running', task: task.id, runId, attention: null })
+          }
           this.releaseOp(projectPath, slot, true)
         }
       })
       this.emit('changed', projectPath)
     } catch (err) {
+      if (persistentMeta && decisionNumber !== undefined) this.invalidateShiftOnDisk(store, plan.id, 'start_failed', decisionNumber)
       if (!this.isSlotCurrent(projectPath, slot)) return
       this.pauseAfterStep.delete(projectPath)
       this.releaseOp(projectPath, slot, true)
@@ -851,22 +997,256 @@ export class PlanService extends EventEmitter {
     }
   }
 
-  private async callOrchestrator(projectPath: string, plan: PlanFile, next: PlanTask, config: PlanOrchestrator, slot: OperationSlot): Promise<(OrchestratorDecision & { costUsd: number | null; number: number }) | { failure: string; number: number } | null> {
+  // ── Persistent shift lifecycle ────────────────────────────────────────────
+
+  /** Whether persistent mode is active for `config`; logs one deduplicated journal note on unverified CLI fallback. */
+  private isPersistentActive(store: PlanStore, planId: string, config: PlanOrchestrator): boolean {
+    if (!config.persistent) return false
+    if (this.supportsPersistentCli(config.cli)) return true
+    const text = `Persistent Orchestrator mode is disabled for CLI "${config.cli}" (unverified headless resume adapter); falling back to stateless mode.`
+    if (!store.readJournal(planId).some((e) => e.kind === 'note' && e.text === text)) {
+      store.appendJournal(planId, { kind: 'note', at: new Date().toISOString(), text })
+    }
+    return false
+  }
+
+  /** Clear `shift.sessionId` and `shift.inFlight` without touching `unreviewed` or creating `shift` for stateless plans. */
+  private invalidateShiftState(auto: AutopilotState, reason: string, onlyDecision?: number): AutopilotState {
+    if (!auto.shift) return auto
+    if (onlyDecision !== undefined && auto.shift.inFlight?.decision !== onlyDecision) return auto
+    const wasActive = auto.shift.sessionId !== null || auto.shift.inFlight != null
+    const endedReason = wasActive ? reason : (auto.shift.endedReason ?? reason)
+    const shift: OrchestratorShiftState = { ...auto.shift, sessionId: null, inFlight: null, endedReason }
+    const lastShiftNote = auto.lastShiftNote && auto.lastShiftNote.shiftId === auto.shift.shiftId && !auto.lastShiftNote.endedReason
+      ? { ...auto.lastShiftNote, endedReason: reason }
+      : auto.lastShiftNote
+    if (auto.shift.sessionId === null && (auto.shift.inFlight ?? null) === null && auto.shift.endedReason === endedReason && lastShiftNote === auto.lastShiftNote) return auto
+    return { ...auto, shift, ...(lastShiftNote !== undefined ? { lastShiftNote } : {}) }
+  }
+
+  private invalidateShiftOnDisk(store: PlanStore, planId: string, reason: string, onlyDecision?: number): void {
+    const auto = store.readAutopilot(planId)
+    if (!auto?.shift) return
+    const next = this.invalidateShiftState(auto, reason, onlyDecision)
+    if (next !== auto) this.saveAutopilot(store, next)
+  }
+
+  /** Commit an accepted persistent turn's shift state and `lastShiftNote` (or destroy session on post-call account drift). */
+  private commitShift(
+    store: PlanStore,
+    planId: string,
+    decisionNumber: number,
+    meta: PersistentConsultMeta,
+    options: { endReason?: string | null; extraAuto?: Partial<AutopilotState> } = {}
+  ): AutopilotState {
+    const auto = store.readAutopilot(planId) ?? emptyAutopilot(planId)
+    const now = new Date().toISOString()
+    if (meta.accountDrifted) {
+      const shift: OrchestratorShiftState = { ...meta.shift, sessionId: null, inFlight: null, endedReason: meta.accountDrifted }
+      const existingNote = auto.lastShiftNote
+      const lastShiftNote = existingNote && existingNote.shiftId === meta.shiftId && !existingNote.endedReason
+        ? { ...existingNote, endedReason: meta.accountDrifted }
+        : existingNote
+      return this.saveAutopilot(store, { ...auto, ...(options.extraAuto ?? {}), shift, ...(lastShiftNote !== undefined ? { lastShiftNote } : {}) })
+    }
+    const becomingRunning = options.extraAuto?.status === 'running'
+    const alreadyEnded = !becomingRunning && (auto.status === 'held' || auto.status === 'finished')
+    const endedReason = options.endReason ?? (alreadyEnded ? (auto.attention?.kind ?? auto.status) : null)
+    const sessionId = endedReason ? null : meta.sessionId
+    const shift: OrchestratorShiftState = { ...meta.shift, sessionId, lastUsedAt: now, inFlight: null, endedReason }
+    const lastShiftNote: ShiftNoteRecord | null = meta.shiftNote !== null
+      ? {
+          text: meta.shiftNote,
+          shiftId: meta.shiftId,
+          decision: decisionNumber,
+          planRevision: meta.shift.planRevision,
+          specHash: meta.specHash,
+          goalHash: meta.goalHash,
+          endedReason,
+          savedAt: now
+        }
+      : (auto.lastShiftNote ?? null)
+    return this.saveAutopilot(store, { ...auto, ...(options.extraAuto ?? {}), shift, lastShiftNote })
+  }
+
+  /** Evaluate all §3.2 pre-call hard reset rules and prepare the persistent turn state. */
+  private async preparePersistentTurn(
+    projectPath: string,
+    store: PlanStore,
+    plan: PlanFile,
+    task: PlanTask,
+    config: PlanOrchestrator,
+    slot: OperationSlot
+  ): Promise<{ turnState: PersistentTurnState; previousShiftNote: ShiftNoteRecord | null } | null> {
+    const targetPhase = task.phase ?? null
+    const configHash = orchestratorConfigHash(config)
+    const specHash = planSpecHash(projectPath, plan.spec)
+    const goalHash = planGoalHash(plan.goal)
+    const preAccount = this.env.accountSnapshot ? await this.env.accountSnapshot(config.cli) : null
+    if (!this.isSlotCurrent(projectPath, slot)) return null
+
+    let auto = store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)
+    const existing = auto.shift ?? null
+    const maxTurns = config.maxTurns ?? DEFAULT_PERSISTENT_MAX_TURNS
+    const idleTtlMin = config.idleTtlMin ?? DEFAULT_PERSISTENT_IDLE_TTL_MIN
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+
+    let resumed = false
+    let resetReason: string | undefined
+    let shift: OrchestratorShiftState
+
+    if (existing?.sessionId) {
+      if (existing.inFlight != null) resetReason = 'in_flight_recovery'
+      else if (existing.planRevision !== plan.revision) resetReason = 'plan_revision_changed'
+      else if (existing.configHash !== configHash) resetReason = 'config_changed'
+      else if (existing.specHash !== specHash) resetReason = 'spec_changed'
+      else if (existing.phase !== targetPhase) resetReason = 'phase_changed'
+      else if (existing.turns >= maxTurns) resetReason = 'max_turns'
+      else {
+        const lastUsedMs = Date.parse(existing.lastUsedAt)
+        if (!Number.isFinite(lastUsedMs) || nowMs - lastUsedMs > idleTtlMin * 60_000) resetReason = 'idle_ttl_expired'
+        else if (preAccount) {
+          if (!preAccount.reliable) resetReason = 'account_unreliable'
+          else if (preAccount.accountId !== existing.accountId || preAccount.switchedAt !== existing.accountSwitchAt) resetReason = 'account_changed'
+        }
+      }
+
+      if (!resetReason) {
+        resumed = true
+        shift = { ...existing }
+      } else {
+        if (auto.lastShiftNote && auto.lastShiftNote.shiftId === existing.shiftId && !auto.lastShiftNote.endedReason) {
+          auto = this.saveAutopilot(store, { ...auto, lastShiftNote: { ...auto.lastShiftNote, endedReason: resetReason } })
+        }
+        shift = {
+          shiftId: existing.shiftId + 1,
+          sessionId: null,
+          cli: config.cli,
+          model: config.model ?? null,
+          effort: config.effort ?? null,
+          accountId: preAccount?.accountId ?? null,
+          accountSwitchAt: preAccount?.switchedAt ?? null,
+          planRevision: plan.revision,
+          configHash,
+          specHash,
+          phase: targetPhase,
+          turns: 0,
+          startedAt: nowIso,
+          lastUsedAt: nowIso,
+          inFlight: null,
+          endedReason: null
+        }
+      }
+    } else {
+      if (existing?.inFlight != null) resetReason = 'in_flight_recovery'
+      else if (existing?.endedReason) resetReason = existing.endedReason
+      else if (existing && auto.lastShiftNote && auto.lastShiftNote.shiftId === existing.shiftId && auto.lastShiftNote.endedReason) {
+        resetReason = auto.lastShiftNote.endedReason
+      }
+      shift = {
+        shiftId: (existing?.shiftId ?? 0) + 1,
+        sessionId: null,
+        cli: config.cli,
+        model: config.model ?? null,
+        effort: config.effort ?? null,
+        accountId: preAccount?.accountId ?? null,
+        accountSwitchAt: preAccount?.switchedAt ?? null,
+        planRevision: plan.revision,
+        configHash,
+        specHash,
+        phase: targetPhase,
+        turns: 0,
+        startedAt: nowIso,
+        lastUsedAt: nowIso,
+        inFlight: null,
+        endedReason: null
+      }
+    }
+
+    // Discard stale shiftNote whenever spec or goal changed.
+    if (auto.lastShiftNote && (auto.lastShiftNote.specHash !== specHash || auto.lastShiftNote.goalHash !== goalHash)) {
+      auto = this.saveAutopilot(store, { ...auto, lastShiftNote: null })
+    }
+
+    const previousShiftNote = auto.lastShiftNote && auto.lastShiftNote.specHash === specHash && auto.lastShiftNote.goalHash === goalHash
+      ? auto.lastShiftNote
+      : null
+
+    return {
+      turnState: {
+        shiftId: shift.shiftId,
+        taskId: task.id,
+        resumed,
+        ...(resetReason ? { resetReason } : {}),
+        shift,
+        preAccount,
+        specHash,
+        goalHash,
+        usedFallback: false
+      },
+      previousShiftNote
+    }
+  }
+
+  private async callOrchestrator(projectPath: string, plan: PlanFile, next: PlanTask, config: PlanOrchestrator, slot: OperationSlot): Promise<(OrchestratorDecision & { costUsd: number | null; number: number; persistent?: PersistentConsultMeta }) | { failure: string; number: number } | null> {
     const store = this.store(projectPath)
     const auto = this.saveAutopilot(store, { ...(store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)), status: 'deciding' })
     this.emit('changed', projectPath)
     const entry = this.manager.machineEntry(projectPath, next.machine!)
     const fixed = new Set(Object.keys(next.params ?? {}))
     const open = Object.fromEntries(Object.entries(entry?.machine.params ?? {}).filter(([name]) => !fixed.has(name)))
-    const schema = decisionSchema(open)
-    const systemAppend = [ORCHESTRATOR_ROLE, '## This plan\'s instructions', config.prompt.trim(), '## Output', outputContract('orchestratorDecision', schema)].join('\n\n')
-    const prompt = await this.orchestratorPrompt(projectPath, plan, next, auto, entry?.machine.description ?? '')
-    if (!this.isSlotCurrent(projectPath, slot)) return null
+    const machineDescription = entry?.machine.description ?? ''
+    const persistentActive = this.isPersistentActive(store, plan.id, config)
+
+    if (!persistentActive) {
+      if (auto.shift?.sessionId || auto.shift?.inFlight) this.invalidateShiftOnDisk(store, plan.id, 'config_changed')
+      const schema = decisionSchema(open)
+      const systemAppend = [ORCHESTRATOR_ROLE, '## This plan\'s instructions', config.prompt.trim(), '## Output', outputContract('orchestratorDecision', schema)].join('\n\n')
+      const prompt = await this.orchestratorPrompt(projectPath, plan, next, auto, machineDescription)
+      if (!this.isSlotCurrent(projectPath, slot)) return null
+      const number = this.nextDecisionNumber(store, plan.id)
+      const result = await this.consult(projectPath, plan.id, number, config, slot, { prompt, systemAppend, schema, errors: (value) => this.decisionErrors(value, schema, entry?.machine.params, next) })
+      if (!result) return null
+      if ('failure' in result) return { number, failure: result.failure }
+      return { ...(result.structured as OrchestratorDecision), costUsd: result.costUsd, number }
+    }
+
+    const prepared = await this.preparePersistentTurn(projectPath, store, plan, next, config, slot)
+    if (!prepared) return null
+    const schema = decisionSchema(open, { includeShiftNote: true })
+    const buildBootstrap = async (
+      previousNote: ShiftNoteRecord | null,
+      currentPlan: PlanFile,
+      currentTask: PlanTask,
+      currentConfig: PlanOrchestrator
+    ): Promise<{ prompt: string; systemAppend: string } | null> => {
+      if (currentTask.machine !== next.machine || !sameFixedParams(currentTask.params, next.params) || !!currentConfig.shadow !== !!config.shadow) return null
+      const latestAuto = store.readAutopilot(currentPlan.id) ?? auto
+      return {
+        prompt: await this.persistentDecisionBootstrapPrompt(projectPath, currentPlan, currentTask, latestAuto, machineDescription, previousNote),
+        systemAppend: [PERSISTENT_ORCHESTRATOR_ROLE, '## This plan\'s instructions', currentConfig.prompt.trim(), '## Output', outputContract('orchestratorDecision', schema)].join('\n\n')
+      }
+    }
+    const builtInitial = prepared.turnState.resumed
+      ? {
+          prompt: await this.persistentDecisionResumedPrompt(projectPath, store, plan, next, store.readAutopilot(plan.id) ?? auto, machineDescription, prepared.turnState.shift.turns + 1, prepared.turnState.shift.lastUsedAt, schema),
+          systemAppend: [PERSISTENT_ORCHESTRATOR_ROLE, '## This plan\'s instructions', config.prompt.trim()].join('\n\n')
+        }
+      : await buildBootstrap(prepared.previousShiftNote, plan, next, config)
+    if (!builtInitial || !this.isSlotCurrent(projectPath, slot)) return null
+    const { prompt, systemAppend } = builtInitial
     const number = this.nextDecisionNumber(store, plan.id)
-    const result = await this.consult(projectPath, plan.id, number, config, slot, { prompt, systemAppend, schema, errors: (value) => this.decisionErrors(value, schema, entry?.machine.params, next) })
+    const result = await this.consult(projectPath, plan.id, number, config, slot, {
+      prompt,
+      systemAppend,
+      schema,
+      errors: (value) => this.decisionErrors(value, schema, entry?.machine.params, next),
+      persistent: { state: prepared.turnState, buildBootstrap }
+    })
     if (!result) return null
     if ('failure' in result) return { number, failure: result.failure }
-    return { ...(result.structured as OrchestratorDecision), costUsd: result.costUsd, number }
+    return { ...(result.structured as OrchestratorDecision), costUsd: result.costUsd, number, ...(result.persistent ? { persistent: result.persistent } : {}) }
   }
 
   /** Numbers Orchestrator calls of a plan, between tasks and on escalations alike. */
@@ -876,31 +1256,54 @@ export class PlanService extends EventEmitter {
   }
 
   /**
-   * One Orchestrator call: a fresh read-only session, one retry in the same session
-   * when the answer does not validate. Null when it was cancelled; the caller owns
-   * reserving and releasing `slot` in `activeOp`.
+   * One Orchestrator call: a read-only session (fresh in stateless mode, or shift-scoped
+   * in persistent mode with pre-call `inFlight` tracking, post-call account verification,
+   * and at most one fresh-bootstrap fallback on resume failure / `prompt_too_large`), plus
+   * one retry in the same session when the answer does not validate. Null when cancelled;
+   * the caller owns reserving and releasing `slot` in `activeOp`.
    */
   private async consult(projectPath: string, planId: string, number: number, config: PlanOrchestrator, slot: OperationSlot,
-    call: { prompt: string; systemAppend: string; schema: Record<string, unknown>; errors(value: unknown): string[] }): Promise<{ structured: unknown; costUsd: number | null } | { failure: string } | null> {
+    call: {
+      prompt: string
+      systemAppend: string
+      schema: Record<string, unknown>
+      errors(value: unknown): string[]
+      persistent?: {
+        state: PersistentTurnState
+        buildBootstrap(previousNote: ShiftNoteRecord | null, currentPlan: PlanFile, currentTask: PlanTask, currentConfig: PlanOrchestrator): Promise<{ prompt: string; systemAppend: string } | null>
+      }
+    }): Promise<{ structured: unknown; costUsd: number | null; persistent?: PersistentConsultMeta } | { failure: string } | null> {
     if (!this.isSlotCurrent(projectPath, slot)) return null
     const store = this.store(projectPath)
-    const { prompt, systemAppend, schema } = call
+    const { prompt, systemAppend, schema, persistent } = call
     const runDir = store.decisionDir(planId, number)
-    const start = (text: string, resumeSessionId?: string): ReturnType<PipelineManager['startAgent']> => {
-      store.appendDecisionInput(planId, number, { at: new Date().toISOString(), kind: resumeSessionId ? 'retry' : 'task', cli: config.cli, model: config.model ?? null, effort: config.effort ?? null, permissions: 'read-only', resumeSessionId: resumeSessionId ?? null, prompt: text, systemAppend })
+    let activeConfig = config
+
+    const start = (text: string, sysAppend: string, resumeSessionId: string | undefined, kind: 'task' | 'retry'): ReturnType<PipelineManager['startAgent']> => {
+      if (persistent) {
+        persistent.state.shift = {
+          ...persistent.state.shift,
+          turns: persistent.state.shift.turns + 1,
+          inFlight: { decision: number, startedAt: new Date().toISOString() },
+          endedReason: null
+        }
+        const auto = store.readAutopilot(planId) ?? emptyAutopilot(planId)
+        this.saveAutopilot(store, { ...auto, shift: persistent.state.shift })
+      }
+      store.appendDecisionInput(planId, number, { at: new Date().toISOString(), kind, cli: activeConfig.cli, model: activeConfig.model ?? null, effort: activeConfig.effort ?? null, permissions: 'read-only', resumeSessionId: resumeSessionId ?? null, prompt: text, systemAppend: sysAppend })
       return this.manager.startAgent(projectPath, {
-        cli: config.cli,
+        cli: activeConfig.cli,
         cwd: projectPath,
         runDir,
         prompt: text,
-        systemAppend,
+        systemAppend: sysAppend,
         permissions: 'read-only',
         outputSchema: schema,
-        model: config.model,
-        effort: config.effort,
+        model: activeConfig.model,
+        effort: activeConfig.effort,
         resumeSessionId,
         timeoutMs: ORCHESTRATOR_TIMEOUT_MS,
-        label: `${config.cli}:plan-orchestrator`,
+        label: `${activeConfig.cli}:plan-orchestrator`,
         onEntry: (e) => {
           store.appendDecisionTranscript(planId, number, e)
           this.emit('decision-entry', projectPath, planId, number, e)
@@ -908,9 +1311,9 @@ export class PlanService extends EventEmitter {
       })
     }
 
-    const runAttempt = async (text: string, resumeSessionId?: string): Promise<Awaited<ReturnType<PipelineManager['startAgent']>['result']> | null> => {
+    const runAttempt = async (text: string, sysAppend: string, resumeSessionId: string | undefined, kind: 'task' | 'retry'): Promise<Awaited<ReturnType<PipelineManager['startAgent']>['result']> | null> => {
       if (!this.isSlotCurrent(projectPath, slot)) return null
-      const handle = start(text, resumeSessionId)
+      const handle = start(text, sysAppend, resumeSessionId, kind)
       slot.phase = 'cli'
       slot.cancelHandle = () => handle.cancel()
       if (!this.isSlotCurrent(projectPath, slot)) {
@@ -936,21 +1339,255 @@ export class PlanService extends EventEmitter {
       }
     }
 
-    let result = await runAttempt(prompt)
-    if (!result) return null
-    if (!result.ok) return { failure: `The Orchestrator failed (${result.error?.code}): ${result.error?.message}` }
-    let errors = call.errors(result.structured)
-    if (errors.length && result.sessionId) {
-      const retried = await runAttempt(invalidOutputPrompt(errors), result.sessionId)
-      if (!retried) return null
-      if (!retried.ok) return { failure: `The Orchestrator failed (${retried.error?.code}): ${retried.error?.message}` }
-      result = { ...retried, costUsd: (retried.costUsd ?? 0) + (result.costUsd ?? 0) }
-      errors = call.errors(result.structured)
+    let totalCost: number | null = null
+    let costSeen = false
+    const addCost = (c: number | null): void => {
+      if (!costSeen) {
+        totalCost = c
+        costSeen = true
+      } else {
+        totalCost = (totalCost ?? 0) + (c ?? 0)
+      }
     }
-    if (errors.length) return { failure: `The Orchestrator's answer is unusable: ${errors.join('; ')}` }
-    if (!this.isSlotCurrent(projectPath, slot)) return null
+
+    const checkMidCallResumeReset = async (): Promise<{ cancelled: true } | { resetReason: string | null; account: AccountSnapshot | null }> => {
+      if (!persistent) return { resetReason: null, account: null }
+      const state = persistent.state
+      const maxTurns = activeConfig.maxTurns ?? DEFAULT_PERSISTENT_MAX_TURNS
+      const idleTtlMin = activeConfig.idleTtlMin ?? DEFAULT_PERSISTENT_IDLE_TTL_MIN
+      if (state.shift.turns >= maxTurns) return { resetReason: 'max_turns', account: null }
+      const lastUsedMs = Date.parse(state.shift.lastUsedAt)
+      if (!Number.isFinite(lastUsedMs) || Date.now() - lastUsedMs > idleTtlMin * 60_000) return { resetReason: 'idle_ttl_expired', account: null }
+      try {
+        const currentPlan = store.read(planId)
+        if (currentPlan.revision !== state.shift.planRevision) return { resetReason: 'plan_revision_changed', account: null }
+        if (currentPlan.orchestrator && orchestratorConfigHash(currentPlan.orchestrator) !== state.shift.configHash) return { resetReason: 'config_changed', account: null }
+        if (planSpecHash(projectPath, currentPlan.spec) !== state.shift.specHash) return { resetReason: 'spec_changed', account: null }
+        const currentTask = currentPlan.tasks.find((t) => t.id === state.taskId)
+        if (currentTask && (currentTask.phase ?? null) !== state.shift.phase) return { resetReason: 'phase_changed', account: null }
+      } catch { /* ignore unreadable plan; caller handles staleness */ }
+      if (this.env.accountSnapshot) {
+        const snap = await this.env.accountSnapshot(activeConfig.cli)
+        if (!this.isSlotCurrent(projectPath, slot)) return { cancelled: true }
+        const pre = state.preAccount
+        if (!pre || !pre.reliable || !snap.reliable) return { resetReason: 'account_unreliable', account: snap }
+        if (snap.accountId !== pre.accountId || snap.switchedAt !== pre.switchedAt) return { resetReason: 'account_changed', account: snap }
+        return { resetReason: null, account: snap }
+      }
+      return { resetReason: null, account: null }
+    }
+
+    const startFreshFallbackShift = async (fallbackReason: string, knownAccount?: AccountSnapshot): Promise<{ prompt: string; systemAppend: string } | { abort: string } | null> => {
+      if (!persistent) return null
+      persistent.state.usedFallback = true
+      this.invalidateShiftOnDisk(store, planId, fallbackReason, number)
+
+      // Rebuild from one consistent snapshot of the current plan, task, and orchestrator config.
+      let currentPlan: PlanFile
+      try {
+        currentPlan = store.read(planId)
+      } catch (err) {
+        return { abort: `The plan could not be read during fresh-shift fallback: ${err instanceof Error ? err.message : String(err)}` }
+      }
+      const currentConfig = currentPlan.orchestrator
+      const currentTask = currentPlan.tasks.find((t) => t.id === persistent.state.taskId)
+      if (!currentConfig || !currentTask) {
+        return { abort: 'The plan task or orchestrator configuration changed during fresh-shift fallback.' }
+      }
+      if (!this.isPersistentActive(store, planId, currentConfig)) {
+        return { abort: 'Persistent Orchestrator mode is no longer active for the updated configuration.' }
+      }
+      if (currentConfig.cli !== activeConfig.cli) {
+        const cliErr = this.manager.checkHeadlessCli(currentConfig.cli)
+        if (cliErr) return { abort: cliErr }
+      }
+
+      const prevCli = activeConfig.cli
+      const freshAccount = knownAccount !== undefined && currentConfig.cli === prevCli
+        ? knownAccount
+        : (this.env.accountSnapshot ? await this.env.accountSnapshot(currentConfig.cli) : null)
+      if (!this.isSlotCurrent(projectPath, slot)) {
+        this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+        return null
+      }
+
+      const nowIso = new Date().toISOString()
+      const nextShiftId = persistent.state.shiftId + 1
+      const nextConfigHash = orchestratorConfigHash(currentConfig)
+      const nextSpecHash = planSpecHash(projectPath, currentPlan.spec)
+      const nextGoalHash = planGoalHash(currentPlan.goal)
+      const nextPhase = currentTask.phase ?? null
+
+      let auto = store.readAutopilot(planId)
+      if (auto?.lastShiftNote && (auto.lastShiftNote.specHash !== nextSpecHash || auto.lastShiftNote.goalHash !== nextGoalHash)) {
+        auto = this.saveAutopilot(store, { ...auto, lastShiftNote: null })
+      }
+      const freshNote = auto?.lastShiftNote && auto.lastShiftNote.specHash === nextSpecHash && auto.lastShiftNote.goalHash === nextGoalHash
+        ? auto.lastShiftNote
+        : null
+      const fresh = await persistent.buildBootstrap(freshNote, currentPlan, currentTask, currentConfig)
+      if (!this.isSlotCurrent(projectPath, slot)) {
+        this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+        return null
+      }
+      if (!fresh) {
+        return { abort: 'The plan task or orchestrator configuration changed incompatibly during fresh-shift fallback.' }
+      }
+
+      activeConfig = currentConfig
+      persistent.state.shiftId = nextShiftId
+      persistent.state.resumed = false
+      persistent.state.resetReason = fallbackReason
+      persistent.state.preAccount = freshAccount
+      persistent.state.specHash = nextSpecHash
+      persistent.state.goalHash = nextGoalHash
+      persistent.state.shift = {
+        ...persistent.state.shift,
+        shiftId: nextShiftId,
+        sessionId: null,
+        cli: currentConfig.cli,
+        model: currentConfig.model ?? null,
+        effort: currentConfig.effort ?? null,
+        accountId: freshAccount?.accountId ?? null,
+        accountSwitchAt: freshAccount?.switchedAt ?? null,
+        planRevision: currentPlan.revision,
+        configHash: nextConfigHash,
+        specHash: nextSpecHash,
+        phase: nextPhase,
+        turns: 0,
+        startedAt: nowIso,
+        lastUsedAt: nowIso,
+        inFlight: null,
+        endedReason: null
+      }
+      return fresh
+    }
+
+    const initialResumeId = persistent?.state.resumed ? (persistent.state.shift.sessionId ?? undefined) : undefined
+    let activePrompt = prompt
+    let activeSystemAppend = systemAppend
+    let activeResumeId = initialResumeId
+    let result: Awaited<ReturnType<PipelineManager['startAgent']>['result']> | null = null
+    let errors: string[] = []
+    let failure: string | null = null
+
+    for (;;) {
+      let attemptRes = await runAttempt(activePrompt, activeSystemAppend, activeResumeId, 'task')
+      if (!attemptRes) {
+        if (persistent) this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+        return null
+      }
+      addCost(attemptRes.costUsd)
+      let cliErr = !attemptRes.ok ? attemptRes.error : null
+      let failedAttemptResumed = Boolean(activeResumeId)
+
+      if (!cliErr) {
+        errors = call.errors(attemptRes.structured)
+        if (errors.length && attemptRes.sessionId) {
+          if (persistent) {
+            const check = await checkMidCallResumeReset()
+            if ('cancelled' in check) {
+              this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+              return null
+            }
+            if (check.resetReason) {
+              if (!persistent.state.usedFallback) {
+                const fresh = await startFreshFallbackShift(check.resetReason, check.account ?? undefined)
+                if (!fresh) return null
+                if ('abort' in fresh) {
+                  failure = fresh.abort
+                  break
+                }
+                activePrompt = fresh.prompt
+                activeSystemAppend = fresh.systemAppend
+                activeResumeId = undefined
+                continue
+              }
+              failure = `The Orchestrator's answer is unusable: ${errors.join('; ')}`
+              break
+            }
+          }
+          const retried = await runAttempt(invalidOutputPrompt(errors), activeSystemAppend, attemptRes.sessionId, 'retry')
+          if (!retried) {
+            if (persistent) this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+            return null
+          }
+          addCost(retried.costUsd)
+          if (!retried.ok) {
+            cliErr = retried.error
+            failedAttemptResumed = true
+          } else {
+            attemptRes = retried
+            errors = call.errors(attemptRes.structured)
+          }
+        }
+      }
+
+      if (cliErr) {
+        // §3.4: One automatic fresh-bootstrap retry on non-cancelled resume failure or prompt_too_large.
+        if (persistent && failedAttemptResumed && !persistent.state.usedFallback && cliErr.code !== 'cancelled') {
+          const fallbackReason = cliErr.code === 'prompt_too_large' ? 'prompt_too_large' : 'resume_failed'
+          const fresh = await startFreshFallbackShift(fallbackReason)
+          if (!fresh) return null
+          if ('abort' in fresh) {
+            failure = fresh.abort
+            break
+          }
+          activePrompt = fresh.prompt
+          activeSystemAppend = fresh.systemAppend
+          activeResumeId = undefined
+          continue
+        }
+        failure = `The Orchestrator failed (${cliErr.code}): ${cliErr.message}`
+        break
+      }
+
+      if (errors.length) {
+        failure = `The Orchestrator's answer is unusable: ${errors.join('; ')}`
+        break
+      }
+      result = attemptRes
+      break
+    }
+
+    if (failure) {
+      if (persistent) this.invalidateShiftOnDisk(store, planId, 'orchestrator_failed', number)
+      return { failure }
+    }
+    if (!result || !this.isSlotCurrent(projectPath, slot)) {
+      if (persistent) this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+      return null
+    }
+
+    let persistentMeta: PersistentConsultMeta | undefined
+    if (persistent) {
+      let accountDrifted: string | null = null
+      if (this.env.accountSnapshot) {
+        const postAccount = await this.env.accountSnapshot(activeConfig.cli)
+        if (!this.isSlotCurrent(projectPath, slot)) {
+          this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
+          return null
+        }
+        const pre = persistent.state.preAccount
+        if (!pre || !pre.reliable || !postAccount.reliable) accountDrifted = 'account_unreliable'
+        else if (postAccount.accountId !== pre.accountId || postAccount.switchedAt !== pre.switchedAt) accountDrifted = 'account_changed'
+      }
+      persistentMeta = {
+        shiftId: persistent.state.shiftId,
+        turn: persistent.state.shift.turns,
+        resumed: persistent.state.resumed,
+        ...(persistent.state.resetReason ? { resetReason: persistent.state.resetReason } : {}),
+        sessionId: result.sessionId,
+        shiftNote: extractShiftNote(result.structured),
+        accountDrifted,
+        shift: { ...persistent.state.shift },
+        specHash: persistent.state.specHash,
+        goalHash: persistent.state.goalHash
+      }
+    }
+
     store.writeDecision(planId, number, result.structured)
-    return { structured: result.structured, costUsd: result.costUsd }
+    return { structured: result.structured, costUsd: totalCost, ...(persistentMeta ? { persistent: persistentMeta } : {}) }
   }
 
   private decisionErrors(value: unknown, schema: Record<string, unknown>, params: Record<string, ParamDefinition> | undefined, next: PlanTask): string[] {
@@ -1012,6 +1649,43 @@ export class PlanService extends EventEmitter {
       report ? `## Report of the last step\n\n${clip(JSON.stringify(compactReport(report)), REPORT_CHARS)}` : '## Report of the last step\n\nNo step has run yet: the Strategist has just started this plan, so there is no result to check. Instructions about the last step do not apply to this call; decide whether the first task can start, and fill its params.',
       outside.length ? `## Commits made outside the plan since the last step\n\n${outside.join('\n')}` : '',
       journal.length ? `## Journal\n\n${journal.join('\n')}` : ''
+    ].filter(Boolean).join('\n\n')
+  }
+
+  private async persistentDecisionBootstrapPrompt(projectPath: string, plan: PlanFile, next: PlanTask, auto: AutopilotState, machineDescription: string, previousNote: ShiftNoteRecord | null): Promise<string> {
+    const full = await this.orchestratorPrompt(projectPath, plan, next, auto, machineDescription)
+    const header = [
+      '# Turn 1: Between-task decision',
+      'Current turn type: between-task decision (allowed verdicts: "next", "wake").'
+    ].join('\n\n')
+    const noteSection = formatPreviousShiftNote(previousNote)
+    return [header, full, noteSection].filter(Boolean).join('\n\n')
+  }
+
+  private async persistentDecisionResumedPrompt(
+    projectPath: string,
+    store: PlanStore,
+    plan: PlanFile,
+    next: PlanTask,
+    auto: AutopilotState,
+    machineDescription: string,
+    turn: number,
+    lastUsedAt: string,
+    schema: Record<string, unknown>
+  ): Promise<string> {
+    const report = auto.runId ? this.manager.report(projectPath, auto.runId) : null
+    const runState = auto.runId ? this.manager.runState(projectPath, auto.runId) : null
+    const outside = await this.outsideCommits(projectPath, auto)
+    const factual = factualRecordsSinceLastTurn(store, plan.id, runState, lastUsedAt)
+    const nextText = [`${next.id}: ${next.title}`, next.spec ? `Spec: ${next.spec}` : '', next.acceptance?.length ? `Acceptance: ${next.acceptance.join('; ')}` : '', `Machine: ${next.machine} — ${machineDescription}`, next.params ? `Params the plan fixes: ${JSON.stringify(next.params)}` : ''].filter(Boolean).join('\n')
+    return [
+      `# Turn ${turn}: Between-task decision\n\nCurrent turn type: between-task decision (allowed verdicts: "next", "wake"). This turn's task, instructions, and output JSON schema supersede any previous turn's task or schema.`,
+      compactPlanStateSection(plan, next.id),
+      `## Next task\n\n${nextText}`,
+      report ? `## Report of the last step\n\n${clip(JSON.stringify(compactReport(report)), REPORT_CHARS)}` : '## Report of the last step\n\nNo step has run yet: decide whether the next task can start, and fill its params.',
+      outside.length ? `## Commits made outside the plan since the last step\n\n${outside.join('\n')}` : '',
+      factual.length ? `## User and Strategist answers / notes since your last turn\n\n${factual.join('\n')}` : '',
+      `## Output\n\n${outputContract('orchestratorDecision', schema)}`
     ].filter(Boolean).join('\n\n')
   }
 
@@ -1095,15 +1769,57 @@ export class PlanService extends EventEmitter {
       if (!task) throw new Error(`Plan "${plan.id}" has no task "${link.task}" any more.`)
       number = this.nextDecisionNumber(store, plan.id)
       this.manager.setOrchestratorHandling(projectPath, runId, escalationId, { status: 'deciding', decision: number })
-      this.saveAutopilot(store, { ...(store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)), answering: { decision: number, node: escalation.node, kind: escalation.kind } })
+      const currentAuto = this.saveAutopilot(store, { ...(store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)), answering: { decision: number, node: escalation.node, kind: escalation.kind } })
       const actions = (compactEscalation(escalation).actions as string[]).filter((a) => a !== 'stop')
-      const schema = escalationSchema(actions)
-      const systemAppend = [ESCALATION_ROLE, '## This plan\'s instructions', config.prompt.trim(), '## Output', outputContract('escalationDecision', schema)].join('\n\n')
-      const prompt = this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
+      const persistentActive = this.isPersistentActive(store, plan.id, config)
+      let schema: Record<string, unknown>
+      let systemAppend: string
+      let prompt: string
+      let persistentCall: { state: PersistentTurnState; buildBootstrap(previousNote: ShiftNoteRecord | null, currentPlan: PlanFile, currentTask: PlanTask, currentConfig: PlanOrchestrator): Promise<{ prompt: string; systemAppend: string } | null> } | undefined
+
+      if (!persistentActive) {
+        if (currentAuto.shift?.sessionId || currentAuto.shift?.inFlight) this.invalidateShiftOnDisk(store, plan.id, 'config_changed')
+        schema = escalationSchema(actions)
+        systemAppend = [ESCALATION_ROLE, '## This plan\'s instructions', config.prompt.trim(), '## Output', outputContract('escalationDecision', schema)].join('\n\n')
+        prompt = this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
+      } else {
+        const prepared = await this.preparePersistentTurn(projectPath, store, plan, task, config, slot)
+        if (!prepared) return
+        schema = escalationSchema(actions, { includeShiftNote: true })
+        const buildBootstrap = async (
+          previousNote: ShiftNoteRecord | null,
+          currentPlan: PlanFile,
+          currentTask: PlanTask,
+          currentConfig: PlanOrchestrator
+        ): Promise<{ prompt: string; systemAppend: string } | null> => {
+          if (!currentConfig.escalations?.includes(escalation.kind) || !!currentConfig.shadow !== !!config.shadow) return null
+          return {
+            prompt: this.persistentEscalationBootstrapPrompt(projectPath, currentPlan, currentTask, runId, escalation, actions, previousNote),
+            systemAppend: [PERSISTENT_ORCHESTRATOR_ROLE, '## This plan\'s instructions', currentConfig.prompt.trim(), '## Output', outputContract('escalationDecision', schema)].join('\n\n')
+          }
+        }
+        if (prepared.turnState.resumed) {
+          const latestAuto = store.readAutopilot(plan.id) ?? currentAuto
+          prompt = await this.persistentEscalationResumedPrompt(projectPath, store, plan, task, latestAuto, runId, escalation, actions, prepared.turnState.shift.turns + 1, prepared.turnState.shift.lastUsedAt, schema)
+          if (!this.isSlotCurrent(projectPath, slot)) return
+          systemAppend = [PERSISTENT_ORCHESTRATOR_ROLE, '## This plan\'s instructions', config.prompt.trim()].join('\n\n')
+        } else {
+          const built = await buildBootstrap(prepared.previousShiftNote, plan, task, config)
+          if (!built) return
+          prompt = built.prompt
+          systemAppend = built.systemAppend
+        }
+        persistentCall = { state: prepared.turnState, buildBootstrap }
+      }
+
       const startedAt = new Date().toISOString()
-      const result = await this.consult(projectPath, plan.id, number, config, slot, { prompt, systemAppend, schema, errors: (value) => escalationErrors(value, schema) })
-      if (!result || !this.isSlotCurrent(projectPath, slot)) return // the run ended, or AIDE is closing: a restart announces the escalation again
+      const result = await this.consult(projectPath, plan.id, number, config, slot, { prompt, systemAppend, schema, errors: (value) => escalationErrors(value, schema), ...(persistentCall ? { persistent: persistentCall } : {}) })
+      if (!result || !this.isSlotCurrent(projectPath, slot)) {
+        if (persistentCall) this.invalidateShiftOnDisk(store, plan.id, 'cancelled', number)
+        return // the run ended, or AIDE is closing: a restart announces the escalation again
+      }
       if (!this.manager.openEscalation(projectPath, runId, escalationId)) {
+        if (persistentCall) this.invalidateShiftOnDisk(store, plan.id, 'escalation_race_lost', number)
         store.appendJournal(plan.id, { kind: 'note', at: new Date().toISOString(), text: `The ${escalation.kind} escalation at ${escalation.node} was answered by someone else while the Orchestrator decided (call ${number}).` })
         return
       }
@@ -1113,29 +1829,42 @@ export class PlanService extends EventEmitter {
       }
       const decision = result.structured as EscalationDecision
       const shadow = decision.verdict === 'answer' && !!config.shadow
+      const shiftJournal = result.persistent ? journalShiftFields(result.persistent) : {}
       store.appendJournal(plan.id, {
         kind: 'decision', at: new Date().toISOString(), startedAt, decision: number, task: task.id, verdict: decision.verdict, reason: decision.reason,
-        ...(decision.proposal ? { proposal: decision.proposal } : {}), costUsd: result.costUsd, ...(shadow ? { shadow: true } : {}),
+        ...(decision.proposal ? { proposal: decision.proposal } : {}), costUsd: result.costUsd, ...(shadow ? { shadow: true } : {}), ...shiftJournal,
         escalation: { runId, id: escalationId, kind: escalation.kind, node: escalation.node, ...(decision.action ? { action: decision.action } : {}), ...(decision.text ? { text: decision.text } : {}) }
       })
       this.emit('changed', projectPath)
       if (decision.verdict === 'escalate') {
+        if (result.persistent) this.commitShift(store, plan.id, number, result.persistent)
         forward({ status: 'escalated', decision: number, reason: decision.reason, ...(decision.proposal ? { proposal: decision.proposal } : {}) }, `${escalation.kind} escalation at ${escalation.node}, passed on by the Orchestrator: ${clip(decision.reason, 160)}`)
         return
       }
       const answer = { action: decision.action!, text: decision.text }
       if (shadow) {
+        if (result.persistent) this.commitShift(store, plan.id, number, result.persistent, { endReason: 'shadow' })
         forward({ status: 'shadow', decision: number, reason: decision.reason, answer }, `${escalation.kind} escalation at ${escalation.node}; the Orchestrator would answer ${answer.action} (shadow mode)`)
         return
       }
       this.manager.setOrchestratorHandling(projectPath, runId, escalationId, { status: 'answered', decision: number, reason: decision.reason, answer })
+      slot.phase = 'starting'
       try {
         await this.manager.answer(projectPath, escalationId, { ...answer, by: 'orchestrator' }, runId)
+        if (result.persistent) {
+          if (!this.isSlotCurrent(projectPath, slot)) {
+            this.invalidateShiftOnDisk(store, plan.id, 'cancelled', number)
+          } else {
+            this.commitShift(store, plan.id, number, result.persistent)
+          }
+        }
       } catch (err) {
+        if (result.persistent) this.invalidateShiftOnDisk(store, plan.id, 'answer_rejected', number)
         // Answered meanwhile, or the answer does not fit: the Strategist decides.
         if (this.manager.openEscalation(projectPath, runId, escalationId)) forward({ status: 'failed', decision: number, reason: err instanceof Error ? err.message : String(err) }, `${escalation.kind} escalation at ${escalation.node}: the Orchestrator's answer was refused`)
       }
     } catch (err) {
+      if (number !== null) this.invalidateShiftOnDisk(store, link.plan, 'orchestrator_failed', number)
       if (this.manager.openEscalation(projectPath, runId, escalationId)) forward({ status: 'failed', ...(number !== null ? { decision: number } : {}), reason: err instanceof Error ? err.message : String(err) }, `${escalation.kind} escalation at ${escalation.node}: the Orchestrator could not answer it`)
     } finally {
       const auto = store.readAutopilot(link.plan)
@@ -1163,6 +1892,51 @@ export class PlanService extends EventEmitter {
       `## The escalation\n\nKind: ${escalation.kind}, at "${escalation.node}". Actions you can choose: ${actions.join(', ')}.\n\n${clip(escalation.message, ESCALATION_MESSAGE_CHARS)}`,
       source ? `## Output of "${source.step}" (visit ${source.visit}), which raised it\n\n${clip(typeof source.output === 'string' ? source.output : JSON.stringify(source.output, null, 2), SOURCE_OUTPUT_CHARS)}` : '',
       journal.length ? `## Journal\n\n${journal.join('\n')}` : ''
+    ].filter(Boolean).join('\n\n')
+  }
+
+  private persistentEscalationBootstrapPrompt(projectPath: string, plan: PlanFile, task: PlanTask, runId: string, escalation: Escalation, actions: string[], previousNote: ShiftNoteRecord | null): string {
+    const full = this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
+    const header = [
+      `# Turn 1: Escalation inside task "${task.id}"`,
+      `Current turn type: escalation inside a step (allowed verdicts: "answer", "escalate"; allowed actions: ${actions.join(', ')}).`
+    ].join('\n\n')
+    const noteSection = formatPreviousShiftNote(previousNote)
+    return [header, full, noteSection].filter(Boolean).join('\n\n')
+  }
+
+  private async persistentEscalationResumedPrompt(
+    projectPath: string,
+    store: PlanStore,
+    plan: PlanFile,
+    task: PlanTask,
+    auto: AutopilotState,
+    runId: string,
+    escalation: Escalation,
+    actions: string[],
+    turn: number,
+    lastUsedAt: string,
+    schema: Record<string, unknown>
+  ): Promise<string> {
+    const report = this.manager.report(projectPath, runId)
+    const state = this.manager.runState(projectPath, runId)
+    const machine = state ? this.manager.machineEntry(projectPath, state.machineId)?.machine : undefined
+    const earlier = (state?.escalations ?? []).filter((e) => e.id !== escalation.id).map((e) => `- ${e.kind} at ${e.node}: ${clip(e.message.split('\n')[0], 200)} → ${e.answer ? `${e.answer.action} by the ${e.answer.by}${e.answer.text ? `: ${clip(e.answer.text, 300)}` : ''}` : 'open'}`)
+    const source = escalation.source ? this.manager.output(projectPath, escalation.source.step, escalation.source.visit, runId) : null
+    const outside = await this.outsideCommits(projectPath, auto)
+    const factual = factualRecordsSinceLastTurn(store, plan.id, state, lastUsedAt, escalation.id)
+    const taskText = [`${task.id}: ${task.title}`, task.spec ? `Spec: ${task.spec}` : '', task.acceptance?.length ? `Acceptance: ${task.acceptance.join('; ')}` : '', machine ? `Machine: ${machine.id} — ${machine.description}` : ''].filter(Boolean).join('\n')
+    return [
+      `# Turn ${turn}: Escalation inside task "${task.id}"\n\nCurrent turn type: escalation inside a step (allowed verdicts: "answer", "escalate"; allowed actions: ${actions.join(', ')}). This turn's task, instructions, and output JSON schema supersede any previous turn's task or schema.`,
+      compactPlanStateSection(plan, task.id),
+      `## The task this run does\n\n${taskText}`,
+      report ? `## The run so far\n\n${clip(JSON.stringify(compactReport(report)), REPORT_CHARS)}` : '',
+      earlier.length ? `## Earlier decisions in this run\n\n${earlier.join('\n')}` : '',
+      `## The escalation\n\nKind: ${escalation.kind}, at "${escalation.node}". Actions you can choose: ${actions.join(', ')}.\n\n${clip(escalation.message, ESCALATION_MESSAGE_CHARS)}`,
+      source ? `## Output of "${source.step}" (visit ${source.visit}), which raised it\n\n${clip(typeof source.output === 'string' ? source.output : JSON.stringify(source.output, null, 2), SOURCE_OUTPUT_CHARS)}` : '',
+      outside.length ? `## Commits made outside the plan since the last step\n\n${outside.join('\n')}` : '',
+      factual.length ? `## User and Strategist answers / notes since your last turn\n\n${factual.join('\n')}` : '',
+      `## Output\n\n${outputContract('escalationDecision', schema)}`
     ].filter(Boolean).join('\n\n')
   }
 
@@ -1195,8 +1969,12 @@ export class PlanService extends EventEmitter {
     }
     const store = this.store(projectPath)
     const id = store.activeId()
-    const auto = id ? store.readAutopilot(id) : null
+    let auto = id ? store.readAutopilot(id) : null
     if (!id || !auto) return
+    // §3.3: Never resume a shift session that was mid-flight when AIDE exited/crashed.
+    if (auto.shift?.inFlight) {
+      auto = this.saveAutopilot(store, this.invalidateShiftState(auto, 'in_flight_recovery'))
+    }
     if (auto.lastEventId) pipelineEvents.seed(projectPath, auto.lastEventId + 1)
     if (auto.status === 'deciding') {
       const live = this.manager.activeRun(projectPath)
@@ -1232,6 +2010,71 @@ export class PlanService extends EventEmitter {
 /** The plan's title, goal and the document of its intent: the big picture of every Orchestrator call. */
 function planHeading(plan: PlanFile): string {
   return [`# Plan: ${plan.title}`, plan.goal ? `Goal: ${plan.goal}` : '', plan.spec ? `The intent of the whole plan is described in ${plan.spec}; read it when the decision depends on where the plan is going.` : ''].filter(Boolean).join('\n\n')
+}
+
+function journalShiftFields(meta: PersistentConsultMeta): { shiftId: number; turn: number; resumed: boolean; resetReason?: string } {
+  return {
+    shiftId: meta.shiftId,
+    turn: meta.turn,
+    resumed: meta.resumed,
+    ...(meta.resetReason ? { resetReason: meta.resetReason } : {})
+  }
+}
+
+function formatPreviousShiftNote(note: ShiftNoteRecord | null): string {
+  if (!note || !note.text.trim()) return ''
+  const why = note.endedReason ? ` (${note.endedReason})` : ''
+  return `## Previous Orchestrator shift note\n\nShift #${note.shiftId} ended${why}:\n${note.text}`
+}
+
+function compactPlanStateSection(plan: PlanFile, currentId: string | null): string {
+  const { done, total } = planProgress(plan)
+  const lines = [
+    '## Current plan state',
+    '',
+    `Plan: ${plan.title} (revision ${plan.revision}, state: ${plan.state}, progress: ${done}/${total})`,
+    planOutline(plan, currentId)
+  ]
+  if (plan.followups.length) {
+    lines.push('', 'Open follow-ups:', ...plan.followups.map((f) => `- ${f.id} (from ${f.from}): ${f.text}`))
+  }
+  return lines.join('\n')
+}
+
+function factualRecordsSinceLastTurn(
+  store: PlanStore,
+  planId: string,
+  runState: RunState | null,
+  lastUsedAt: string,
+  excludeEscalationId?: string
+): string[] {
+  const records: string[] = []
+  const journal = store.readJournal(planId)
+  let lastDecisionIdx = -1
+  for (let i = journal.length - 1; i >= 0; i--) {
+    if (journal[i].kind === 'decision') {
+      lastDecisionIdx = i
+      break
+    }
+  }
+  const trailing = lastDecisionIdx >= 0 ? journal.slice(lastDecisionIdx + 1) : journal.filter((e) => e.at >= lastUsedAt)
+  for (const entry of trailing) {
+    if (entry.kind === 'note') records.push(`- [note ${entry.at}] ${clip(entry.text, 400)}`)
+  }
+  if (runState) {
+    for (const esc of runState.escalations) {
+      if (esc.id === excludeEscalationId) continue
+      if (esc.answer && esc.answer.by !== 'orchestrator' && esc.answer.at >= lastUsedAt) {
+        records.push(`- [escalation answer by ${esc.answer.by} at ${esc.answer.at}] ${esc.kind} at "${esc.node}" → ${esc.answer.action}${esc.answer.text ? `: ${clip(esc.answer.text, 400)}` : ''}`)
+      }
+    }
+    for (const amendment of runState.amendments ?? []) {
+      if (amendment.by !== 'orchestrator' && amendment.at >= lastUsedAt) {
+        records.push(`- [amendment by ${amendment.by} at ${amendment.at}]${amendment.node ? ` (at "${amendment.node}")` : ''} ${clip(amendment.text, 400)}`)
+      }
+    }
+  }
+  return records
 }
 
 /** What is wrong with an answer to an escalation beyond its schema. */

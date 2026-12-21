@@ -132,6 +132,8 @@ export interface OrchestratorShiftState {
   lastUsedAt: string
   /** Set BEFORE launching a CLI call and cleared ONLY after AIDE commits the outcome. */
   inFlight?: { decision: number; startedAt: string } | null
+  /** Why this shift ended when `sessionId` was cleared, preserved even without an accepted `lastShiftNote`. */
+  endedReason?: string | null
 }
 
 export interface ShiftNoteRecord {

@@ -110,10 +110,10 @@ describe('PlanStore autopilot persistence and legacy loading', () => {
     expect('lastShiftNote' in loaded!).toBe(false)
   })
 
-  it('round-trips shift (including inFlight) and lastShiftNote through writeAutopilot/readAutopilot', () => {
+  it('round-trips shift (including inFlight and endedReason) and lastShiftNote through writeAutopilot/readAutopilot', () => {
     const { store } = makeStore()
     const state = baseAutopilot({
-      shift: sampleShift({ inFlight: { decision: 6, startedAt: '2026-01-01T00:11:00.000Z' } }),
+      shift: sampleShift({ inFlight: { decision: 6, startedAt: '2026-01-01T00:11:00.000Z' }, endedReason: 'in_flight_recovery' }),
       lastShiftNote: sampleShiftNote()
     })
     store.writeAutopilot(state)
@@ -139,6 +139,12 @@ describe('PlanStore autopilot persistence and legacy loading', () => {
       shift: sampleShift({ inFlight: { decision: 'oops' } as unknown as { decision: number; startedAt: string } })
     })
     expect(badInFlight.shift).toBeNull()
+
+    const badEndedReason = currentAutopilot({
+      ...baseAutopilot(),
+      shift: sampleShift({ endedReason: 42 as unknown as string })
+    })
+    expect(badEndedReason.shift).toBeNull()
   })
 
   it('persists and reads decision journal entries with optional shift metadata alongside legacy entries', () => {
