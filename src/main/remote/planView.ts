@@ -1,5 +1,5 @@
-import type { AutopilotState, JournalEntry, PlanAttention, PlanSnapshot, PlanTask } from '../../shared/plan'
-import { planProgress } from '../../shared/plan'
+import type { ActiveShiftInfo, AutopilotState, JournalEntry, PlanAttention, PlanSnapshot, PlanTask } from '../../shared/plan'
+import { activePersistentShift, planProgress } from '../../shared/plan'
 
 /**
  * The remote pipeline page's view of the project's plans: the active plan's tasks,
@@ -9,7 +9,7 @@ import { planProgress } from '../../shared/plan'
  */
 
 export type RemoteTaskHistoryItem =
-  | { kind: 'decision'; at: string; startedAt: string; decision: number; verdict: 'next' | 'wake' | 'answer' | 'escalate'; reason: string; proposal?: string; handoff?: string; costUsd: number | null; shadow?: boolean; escalation?: { kind: string; node: string; action?: string } }
+  | { kind: 'decision'; at: string; startedAt: string; decision: number; verdict: 'next' | 'wake' | 'answer' | 'escalate'; reason: string; proposal?: string; handoff?: string; costUsd: number | null; shadow?: boolean; shiftId?: number; turn?: number; resumed?: boolean; resetReason?: string; escalation?: { kind: string; node: string; action?: string } }
   | { kind: 'run'; at: string; runId: string; result: string; commits: string[]; costUsd: number; repos?: string[]; commitsSkipped?: string }
   | { kind: 'attention'; at: string; attentionKind: PlanAttention['kind']; reason: string; decision?: number }
 
@@ -30,6 +30,8 @@ export interface RemotePlanView {
     total: number
     orchestratorCli: string | null
     shadow: boolean
+    persistent?: boolean
+    shift?: ActiveShiftInfo
     status: AutopilotState['status']
     /** The Orchestrator call in progress. */
     deciding: number | null
@@ -55,8 +57,18 @@ const QUIET_ATTENTIONS: ReadonlySet<PlanAttention['kind']> = new Set(['paused', 
 function historyItem(entry: JournalEntry): { task: string; item: RemoteTaskHistoryItem } | null {
   switch (entry.kind) {
     case 'decision': {
-      const { kind, task, at, startedAt, decision, verdict, reason, proposal, handoff, costUsd, shadow, escalation } = entry
-      return { task, item: { kind, at, startedAt, decision, verdict, reason, proposal, handoff, costUsd, shadow, ...(escalation ? { escalation: { kind: escalation.kind, node: escalation.node, ...(escalation.action ? { action: escalation.action } : {}) } } : {}) } }
+      const { kind, task, at, startedAt, decision, verdict, reason, proposal, handoff, costUsd, shadow, shiftId, turn, resumed, resetReason, escalation } = entry
+      return {
+        task,
+        item: {
+          kind, at, startedAt, decision, verdict, reason, proposal, handoff, costUsd, shadow,
+          ...(shiftId !== undefined ? { shiftId } : {}),
+          ...(turn !== undefined ? { turn } : {}),
+          ...(resumed !== undefined ? { resumed } : {}),
+          ...(resetReason !== undefined ? { resetReason } : {}),
+          ...(escalation ? { escalation: { kind: escalation.kind, node: escalation.node, ...(escalation.action ? { action: escalation.action } : {}) } } : {})
+        }
+      }
     }
     case 'run': {
       const { kind, task, at, runId, result, commits, costUsd, repos, commitsSkipped } = entry
@@ -97,6 +109,8 @@ export function buildRemotePlanView(snapshot: PlanSnapshot, options: { brief?: b
     if (found) history.set(found.task, [...(history.get(found.task) ?? []), found.item])
   }
   const working = auto?.status === 'running' ? auto.task : null
+  const persistent = plan.orchestrator?.persistent === true
+  const shift = persistent ? activePersistentShift(plan, auto) : null
   return {
     plans,
     active: {
@@ -108,6 +122,7 @@ export function buildRemotePlanView(snapshot: PlanSnapshot, options: { brief?: b
       ...planProgress(plan),
       orchestratorCli: plan.orchestrator?.cli ?? null,
       shadow: plan.orchestrator?.shadow === true,
+      ...(persistent ? { persistent: true, ...(shift ? { shift } : {}) } : {}),
       status: auto?.status ?? 'idle',
       deciding: auto?.answering ? auto.answering.decision : auto?.status === 'deciding' && auto.decisions > 0 ? auto.decisions : null,
       runId: auto?.status === 'running' ? auto.runId : null,

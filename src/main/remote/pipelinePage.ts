@@ -1,5 +1,6 @@
 import { HISTORY_RENDER_SCRIPT, HISTORY_STYLE } from './historyRender'
 import { escapeHtml, safeJsJson } from './pageUtil'
+import { SHIFT_RESET_LABELS } from '../../shared/plan'
 
 /**
  * The remote pipeline page: the project's run as `RemoteRunView` draws it (run
@@ -141,6 +142,7 @@ export function makePipelineHtml(port: number, projectId: string, projectName: s
     .hist-head { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
     .hist-kind { font-weight: 600; }
     .hist-time { margin-left: auto; color: #777; font-size: 11px; }
+    .hist-shift { margin-top: 2px; color: #888; font-size: 11px; }
     .hist-text { margin-top: 2px; color: #aaa; white-space: pre-wrap; }
     .visit-line { display: flex; gap: 8px; align-items: baseline; padding: 3px 0 3px 4px; border-top: 1px solid #2f2f2f; }
     .visit-line.link { cursor: pointer; }
@@ -223,6 +225,42 @@ ${HISTORY_STYLE}
     var TASK_COLOR = { pending: '#666', done: '#4ec9b0', blocked: '#f48771', dropped: '#666' }
     var AUTOPILOT_LABEL = { idle: 'Autopilot off', deciding: 'Orchestrator deciding', running: 'Running', held: 'Held', finished: 'Finished' }
     var ATTENTION_TITLE = { run_failed: 'A run failed', wake: 'The Orchestrator asks for you', checkpoint: 'Checkpoint', review_due: 'Time for a review', no_machine: 'A task cannot start', stuck: 'No task can start', finished: 'The plan is finished', shadow: 'Shadow mode: decision to confirm', orchestrator_failed: 'The Orchestrator failed', paused: 'Paused', outside_run: 'Held for a run outside the plan' }
+    var SHIFT_RESET_LABELS = ${safeJsJson(SHIFT_RESET_LABELS)}
+
+    function formatShiftMeta(item) {
+      if (!item || typeof item.shiftId !== 'number') return ''
+      var text = 'shift #' + item.shiftId
+      if (typeof item.turn === 'number') text += ' · turn ' + item.turn
+      var tags = []
+      if (item.resumed) tags.push('resumed')
+      if (item.resetReason) tags.push('reset: ' + (SHIFT_RESET_LABELS[item.resetReason] || String(item.resetReason).replace(/_/g, ' ')))
+      if (tags.length) text += ' (' + tags.join(', ') + ')'
+      return text
+    }
+    function findDecisionItem(runId, decisionNumber) {
+      var active = planView && planView.active
+      if (!active || runId !== 'plan:' + active.id) return null
+      var tasks = active.tasks || []
+      for (var i = 0; i < tasks.length; i++) {
+        var hist = tasks[i].history || []
+        for (var j = 0; j < hist.length; j++) {
+          if (hist[j].kind === 'decision' && hist[j].decision === decisionNumber) return hist[j]
+        }
+      }
+      return null
+    }
+    function visitShiftMeta(record) {
+      var direct = formatShiftMeta(record)
+      if (direct) return direct
+      if (!openVisit || !openVisit.past || openVisit.node !== 'orchestrator') return ''
+      var found = findDecisionItem(openVisit.runId, openVisit.visit)
+      if (found) return formatShiftMeta(found)
+      var active = planView && planView.active
+      if (active && openVisit.runId === 'plan:' + active.id && active.deciding === openVisit.visit && active.shift) {
+        return formatShiftMeta({ shiftId: active.shift.shiftId, turn: active.shift.turns, resumed: !!active.shift.resumed })
+      }
+      return ''
+    }
 
     document.getElementById('project').textContent = projectName
     var back = document.getElementById('back')
@@ -522,7 +560,7 @@ ${HISTORY_STYLE}
     function orchestratorRecord(item, active) {
       return {
         row: { type: 'orchestrator', agent: true, cli: active.orchestratorCli, visits: [] },
-        record: { outcome: item.verdict || null, startedAt: item.startedAt || item.at, finishedAt: item.finished === false ? null : item.at, costUsd: item.costUsd, error: null }
+        record: { outcome: item.verdict || null, startedAt: item.startedAt || item.at, finishedAt: item.finished === false ? null : item.at, costUsd: item.costUsd, error: null, shiftId: item.shiftId, turn: item.turn, resumed: item.resumed, resetReason: item.resetReason }
       }
     }
     function openOrchestrator(number, item, active) {
@@ -619,6 +657,10 @@ ${HISTORY_STYLE}
       }
       head.appendChild(el('span', 'hist-time', clock(item.at) + (item.costUsd ? ' · $' + item.costUsd.toFixed(3) : '')))
       block.appendChild(head)
+      if (item.kind === 'decision') {
+        var shiftMeta = formatShiftMeta(item)
+        if (shiftMeta) block.appendChild(el('div', 'hist-shift', shiftMeta))
+      }
       block.appendChild(el('div', 'hist-text', item.reason))
       if (item.proposal) block.appendChild(el('div', 'hist-text', 'Proposal: ' + item.proposal))
       if (item.handoff) block.appendChild(el('div', 'hist-text', 'Handoff: ' + item.handoff))
@@ -676,7 +718,12 @@ ${HISTORY_STYLE}
       if (!active) return
       var head = el('div', 'plan-head')
       head.appendChild(el('span', 'plan-title', active.title))
-      head.appendChild(el('span', 'plan-meta', active.done + '/' + active.total + ' · ' + (AUTOPILOT_LABEL[active.status] || active.status) + (active.shadow ? ' · shadow' : '')))
+      var planMeta = active.done + '/' + active.total + ' · ' + (AUTOPILOT_LABEL[active.status] || active.status) + (active.shadow ? ' · shadow' : '')
+      if (active.persistent) {
+        planMeta += ' · persistent'
+        if (active.shift) planMeta += ' · shift #' + active.shift.shiftId + ' · ' + active.shift.turns + '/' + active.shift.maxTurns + ' turns'
+      }
+      head.appendChild(el('span', 'plan-meta', planMeta))
       box.appendChild(head)
       if (active.goal) box.appendChild(el('div', 'plan-goal', active.goal))
       var bar = el('div', 'plan-bar')
@@ -803,6 +850,8 @@ ${HISTORY_RENDER_SCRIPT}
       meta.innerHTML = ''
       var parts = []
       if (row) parts.push(row.type + (row.cli ? ' · ' + row.cli : ''))
+      var shiftMeta = visitShiftMeta(record)
+      if (shiftMeta) parts.push(shiftMeta)
       if (record) {
         parts.push(record.outcome || (record.finishedAt ? 'ended' : 'running...'))
         parts.push(elapsed(record.startedAt, record.finishedAt))
@@ -955,9 +1004,11 @@ ${HISTORY_RENDER_SCRIPT}
         planView = msg.plan
         var nowDeciding = planView && planView.active ? planView.active.deciding : null
         // The Orchestrator call open in the panel has ended: its answer is there now.
-        if (openVisit && openVisit.past && openVisit.node === 'orchestrator' && openVisit.visit === wasDeciding && nowDeciding !== wasDeciding) {
-          openVisit.past.record.finishedAt = new Date().toISOString()
-          requestVisit()
+        if (openVisit && openVisit.past && openVisit.node === 'orchestrator') {
+          if (openVisit.visit === wasDeciding && nowDeciding !== wasDeciding) {
+            openVisit.past.record.finishedAt = new Date().toISOString()
+            requestVisit()
+          }
           renderVisitMeta()
         }
         // A run in progress that is open keeps its visits current.

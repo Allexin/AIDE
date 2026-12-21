@@ -1,6 +1,6 @@
 # Persistent Slice-Scoped Orchestrator Spec
 
-Status: draft.
+Status: implemented.
 
 This specification adds an **opt-in persistent shift mode** for the Plan Orchestrator (`PlanOrchestrator.persistent: true`), allowing it to keep one read-only CLI session (`resumeSessionId`) across a bounded slice of tasks and escalations while strictly preserving AIDE's transactional safety, account-pool isolation, and stateless default for existing plans.
 

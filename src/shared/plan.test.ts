@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest'
+import {
+  activePersistentShift,
+  DEFAULT_PERSISTENT_MAX_TURNS,
+  formatDecisionShiftMeta,
+  formatPlanPersistentStatus,
+  formatShiftResetReason,
+  type OrchestratorShiftState
+} from './plan'
+
+function shift(overrides: Partial<OrchestratorShiftState> = {}): OrchestratorShiftState {
+  return {
+    shiftId: 2,
+    sessionId: 'sess-2',
+    cli: 'claude-code',
+    model: null,
+    effort: null,
+    accountId: null,
+    accountSwitchAt: null,
+    planRevision: 3,
+    configHash: 'cfg',
+    specHash: null,
+    phase: null,
+    turns: 3,
+    startedAt: '2026-12-21T10:00:00.000Z',
+    lastUsedAt: '2026-12-21T10:05:00.000Z',
+    inFlight: null,
+    endedReason: null,
+    ...overrides
+  }
+}
+
+describe('formatShiftResetReason', () => {
+  it('formats known reset reasons into human-readable English', () => {
+    expect(formatShiftResetReason('plan_revision_changed')).toBe('plan revision changed')
+    expect(formatShiftResetReason('idle_ttl_expired')).toBe('idle TTL expired')
+    expect(formatShiftResetReason('in_flight_recovery')).toBe('in-flight recovery')
+    expect(formatShiftResetReason('max_turns')).toBe('max turns reached')
+    expect(formatShiftResetReason('account_unreliable')).toBe('account check unreliable')
+    expect(formatShiftResetReason('prompt_too_large')).toBe('prompt too large')
+  })
+
+  it('falls back to replacing underscores with spaces for unknown codes', () => {
+    expect(formatShiftResetReason('custom_reset_reason')).toBe('custom reset reason')
+  })
+})
+
+describe('formatDecisionShiftMeta', () => {
+  it('returns null when shift metadata is absent (stateless calls)', () => {
+    expect(formatDecisionShiftMeta(null)).toBeNull()
+    expect(formatDecisionShiftMeta(undefined)).toBeNull()
+    expect(formatDecisionShiftMeta({})).toBeNull()
+  })
+
+  it('formats fresh, resumed, and reset shift metadata concisely in English', () => {
+    expect(formatDecisionShiftMeta({ shiftId: 1, turn: 1, resumed: false })).toBe('shift #1 · turn 1')
+    expect(formatDecisionShiftMeta({ shiftId: 2, turn: 3, resumed: true })).toBe('shift #2 · turn 3 (resumed)')
+    expect(formatDecisionShiftMeta({ shiftId: 2, turn: 1, resumed: false, resetReason: 'plan_revision_changed' }))
+      .toBe('shift #2 · turn 1 (reset: plan revision changed)')
+    expect(formatDecisionShiftMeta({ shiftId: 4 })).toBe('shift #4')
+  })
+})
+
+describe('activePersistentShift and formatPlanPersistentStatus', () => {
+  const orch = (extra: Record<string, unknown> = {}) => ({ cli: 'claude-code', prompt: 'Check', ...extra })
+
+  it('returns null for plans without persistent: true even if stale shift state exists', () => {
+    const auto = { shift: shift() }
+    expect(activePersistentShift({ orchestrator: orch() }, auto)).toBeNull()
+    expect(activePersistentShift({ orchestrator: orch({ persistent: false }) }, auto)).toBeNull()
+    expect(formatPlanPersistentStatus({ orchestrator: orch() }, auto)).toBeNull()
+    expect(formatPlanPersistentStatus({ orchestrator: orch({ persistent: false }) }, auto)).toBeNull()
+  })
+
+  it('shows persistent without active shift when no session is alive', () => {
+    const plan = { orchestrator: orch({ persistent: true }) }
+    expect(activePersistentShift(plan, null)).toBeNull()
+    expect(activePersistentShift(plan, { shift: null })).toBeNull()
+    expect(activePersistentShift(plan, { shift: shift({ sessionId: null, inFlight: null, endedReason: 'checkpoint' }) })).toBeNull()
+    expect(formatPlanPersistentStatus(plan, null)).toBe('persistent')
+    expect(formatPlanPersistentStatus(plan, { shift: shift({ sessionId: null, inFlight: null }) })).toBe('persistent')
+  })
+
+  it('shows active shift id and turn counter against default or configured maxTurns', () => {
+    const defaultPlan = { orchestrator: orch({ persistent: true }) }
+    expect(activePersistentShift(defaultPlan, { shift: shift({ shiftId: 2, turns: 3 }) }))
+      .toEqual({ shiftId: 2, turns: 3, maxTurns: DEFAULT_PERSISTENT_MAX_TURNS })
+    expect(formatPlanPersistentStatus(defaultPlan, { shift: shift({ shiftId: 2, turns: 3 }) }))
+      .toBe('persistent · shift #2 · 3/12 turns')
+
+    const customPlan = { orchestrator: orch({ persistent: true, maxTurns: 6 }) }
+    expect(formatPlanPersistentStatus(customPlan, { shift: shift({ shiftId: 1, turns: 2 }) }))
+      .toBe('persistent · shift #1 · 2/6 turns')
+  })
+
+  it('treats an in-flight turn as an alive shift and marks resumed only when resuming a session', () => {
+    const plan = { orchestrator: orch({ persistent: true, maxTurns: 8 }) }
+    const freshInFlight = shift({ shiftId: 1, sessionId: null, turns: 1, inFlight: { decision: 1, startedAt: '2026-12-21T10:00:00.000Z' } })
+    expect(activePersistentShift(plan, { shift: freshInFlight })).toEqual({ shiftId: 1, turns: 1, maxTurns: 8 })
+    expect(formatPlanPersistentStatus(plan, { shift: freshInFlight })).toBe('persistent · shift #1 · 1/8 turns')
+
+    const resumedInFlight = shift({ shiftId: 2, sessionId: 'sess-2', turns: 4, inFlight: { decision: 5, startedAt: '2026-12-21T10:10:00.000Z' } })
+    expect(activePersistentShift(plan, { shift: resumedInFlight })).toEqual({ shiftId: 2, turns: 4, maxTurns: 8, resumed: true })
+  })
+})

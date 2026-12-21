@@ -5,7 +5,7 @@ import { shownFeatures, useFeatureStore } from '../../store/useFeatureStore'
 import { PLAN_RUN_OFF_TEXT } from '../../../../shared/features'
 import { TranscriptView } from '../history/TranscriptView'
 import { journalCommitsText, skippedLabel } from '../../../../shared/pipelineCommits'
-import { planProgress, type AttentionKind, type AutopilotState, type JournalEntry, type PlanAttention, type PlanFile, type PlanTask } from '../../../../shared/plan'
+import { formatDecisionShiftMeta, formatPlanPersistentStatus, planProgress, type AttentionKind, type AutopilotState, type JournalEntry, type PlanAttention, type PlanFile, type PlanSnapshot, type PlanTask } from '../../../../shared/plan'
 
 /**
  * The plan as the parent of the pipeline in the pipeline tab (docs/plan-mode-spec.md):
@@ -42,6 +42,18 @@ function clock(iso: string): string {
 
 export function planNeedsAttention(attention: PlanAttention | null | undefined): boolean {
   return !!attention && !QUIET.has(attention.kind)
+}
+
+/** Compact shift metadata for one numbered Orchestrator call from the current plan snapshot. */
+export function decisionShiftMetaFromSnapshot(snapshot: PlanSnapshot | null, planId: string, decisionNumber: number): string | null {
+  if (!snapshot || snapshot.activeId !== planId) return null
+  const entry = snapshot.journal.find((e) => e.kind === 'decision' && e.decision === decisionNumber)
+  if (entry && entry.kind === 'decision') return formatDecisionShiftMeta(entry)
+  const shift = snapshot.autopilot?.planId === planId ? snapshot.autopilot.shift : null
+  if (shift?.inFlight?.decision === decisionNumber) {
+    return formatDecisionShiftMeta({ shiftId: shift.shiftId, turn: shift.turns, ...(shift.sessionId !== null ? { resumed: true } : {}) })
+  }
+  return null
 }
 
 /** The status bar's plan sensor: progress and what the plan is doing. */
@@ -85,6 +97,7 @@ export function PlanPanel(): React.ReactElement | null {
 function ActivePlan({ plan, journal, auto, control }: { plan: PlanFile; journal: JournalEntry[]; auto: AutopilotState | null; control: Control }): React.ReactElement {
   const { done, total } = planProgress(plan)
   const status = auto?.status ?? 'idle'
+  const persistentStatus = formatPlanPersistentStatus(plan, auto)
   const show = usePlanStore.getState().showDetail
   // Plans run through pipelines: with pipelines off the autopilot cannot start.
   const canRun = useFeatureStore((s) => shownFeatures(s).pipelines)
@@ -92,7 +105,7 @@ function ActivePlan({ plan, journal, auto, control }: { plan: PlanFile; journal:
   return <>
     <div style={{ padding: '2px 10px 4px' }}>
       <div style={{ fontSize: 13, fontWeight: 600 }}>{plan.title}</div>
-      <div style={{ color: '#888' }}>{done}/{total} · {AUTOPILOT_LABEL[status]}{plan.orchestrator?.shadow ? ' · shadow' : ''}{plan.state !== 'approved' ? ` · ${plan.state}` : ''}</div>
+      <div style={{ color: '#888' }}>{done}/{total} · {AUTOPILOT_LABEL[status]}{plan.orchestrator?.shadow ? ' · shadow' : ''}{persistentStatus ? ` · ${persistentStatus}` : ''}{plan.state !== 'approved' ? ` · ${plan.state}` : ''}</div>
       {plan.goal && <div style={{ color: '#999', marginTop: 2 }}>{plan.goal}</div>}
     </div>
     <div style={{ height: 3, margin: '0 10px 6px', background: '#333' }}><div style={{ height: '100%', width: `${total ? Math.round(done * 100 / total) : 0}%`, background: '#4ec9b0' }} /></div>
@@ -159,8 +172,10 @@ function TaskRow({ task, live, entries, planId }: { task: PlanTask; live: boolea
       {entries.map((entry, index) => {
         if (entry.kind === 'decision') {
           const target: PlanDetail = { kind: 'decision', planId, number: entry.decision }
+          const shiftMeta = formatDecisionShiftMeta(entry)
           return <div key={index} onClick={() => show(target)} style={rowStyle(isShown(target))}>
             <span style={{ color: entry.verdict === 'next' || entry.verdict === 'answer' ? '#4ec9b0' : '#f0c674', fontWeight: 600 }}>Orchestrator: {entry.verdict}{entry.escalation?.action ? ` ${entry.escalation.action}` : ''}{entry.escalation ? ` (${entry.escalation.kind} escalation at ${entry.escalation.node})` : ''}{entry.shadow ? ' (shadow)' : ''}</span> <span style={{ color: '#777' }}>{clock(entry.at)}</span>
+            {shiftMeta && <div style={{ color: '#888', fontSize: 11 }}>{shiftMeta}</div>}
             <div style={{ whiteSpace: 'pre-wrap' }}>{entry.reason}</div>
             {entry.escalation?.text && <div style={{ whiteSpace: 'pre-wrap' }}>Answer: {entry.escalation.text}</div>}
             {entry.proposal && <div style={{ whiteSpace: 'pre-wrap' }}>Proposal: {entry.proposal}</div>}
@@ -187,6 +202,7 @@ export function DecisionDetail({ planId, number }: { planId: string; number: num
   const [answer, setAnswer] = useState<unknown>(null)
   const snapshot = usePlanStore((s) => s.snapshot)
   const running = (snapshot?.autopilot?.status === 'deciding' && snapshot.autopilot.decisions === number) || snapshot?.autopilot?.answering?.decision === number
+  const shiftMeta = decisionShiftMetaFromSnapshot(snapshot, planId, number)
   useEffect(() => {
     let alive = true
     const load = (): void => {
@@ -204,6 +220,7 @@ export function DecisionDetail({ planId, number }: { planId: string; number: num
   return <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', background: '#1e1e1e', fontFamily: 'Segoe UI, sans-serif', color: '#ccc', fontSize: 12 }}>
     <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 8, padding: '5px 10px', background: '#252526', borderBottom: '1px solid #333' }}>
       <span style={{ fontWeight: 600 }}>Orchestrator · call {number}</span>
+      {shiftMeta && <span style={{ color: '#888' }}>{shiftMeta}</span>}
       {running && <span style={{ color: '#4ec9b0' }}>● deciding</span>}
       <button style={{ ...buttonStyle, marginLeft: 'auto' }} onClick={() => usePlanStore.getState().showDetail(null)}>Close</button>
     </div>

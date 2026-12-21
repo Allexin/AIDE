@@ -226,6 +226,110 @@ export interface DecisionRecord {
   decision: unknown
 }
 
+/** Default maximum CLI invocations inside one persistent Orchestrator shift. */
+export const DEFAULT_PERSISTENT_MAX_TURNS = 12
+/** Default maximum idle gap in minutes between turns of one persistent Orchestrator shift. */
+export const DEFAULT_PERSISTENT_IDLE_TTL_MIN = 720
+
+/** Human-readable English labels for persistent Orchestrator shift reset reasons. */
+export const SHIFT_RESET_LABELS: Readonly<Record<string, string>> = {
+  in_flight_recovery: 'in-flight recovery',
+  plan_revision_changed: 'plan revision changed',
+  config_changed: 'orchestrator config changed',
+  spec_changed: 'spec changed',
+  phase_changed: 'phase changed',
+  max_turns: 'max turns reached',
+  idle_ttl_expired: 'idle TTL expired',
+  account_unreliable: 'account check unreliable',
+  account_changed: 'account changed',
+  prompt_too_large: 'prompt too large',
+  resume_failed: 'resume failed',
+  outside_run: 'outside run',
+  paused: 'paused',
+  cancelled: 'cancelled',
+  stale_decision: 'stale decision',
+  shadow: 'shadow mode',
+  shadow_superseded: 'shadow superseded',
+  redecide: 'redecide requested',
+  wake: 'woke Strategist',
+  checkpoint: 'checkpoint',
+  review_due: 'review due',
+  run_failed: 'run failed',
+  no_machine: 'no machine',
+  stuck: 'plan stuck',
+  finished: 'plan finished',
+  orchestrator_failed: 'orchestrator failed',
+  escalation_race_lost: 'escalation already answered',
+  answer_rejected: 'escalation answer rejected'
+}
+
+export interface DecisionShiftMeta {
+  shiftId?: number
+  turn?: number
+  resumed?: boolean
+  resetReason?: string
+}
+
+export interface ActiveShiftInfo {
+  shiftId: number
+  turns: number
+  maxTurns: number
+  /** True while a resumed turn of this shift is currently in flight. */
+  resumed?: boolean
+}
+
+/** Human-readable English label for a persistent shift reset reason. */
+export function formatShiftResetReason(reason: string): string {
+  return SHIFT_RESET_LABELS[reason] ?? reason.replace(/_/g, ' ')
+}
+
+/**
+ * Compact shift metadata for one numbered Orchestrator call, e.g.
+ * `shift #2 · turn 3 (resumed)` or `shift #2 · turn 1 (reset: plan revision changed)`.
+ * Returns null for stateless calls.
+ */
+export function formatDecisionShiftMeta(meta: DecisionShiftMeta | null | undefined): string | null {
+  if (!meta || typeof meta.shiftId !== 'number') return null
+  let text = `shift #${meta.shiftId}`
+  if (typeof meta.turn === 'number') text += ` · turn ${meta.turn}`
+  const tags: string[] = []
+  if (meta.resumed) tags.push('resumed')
+  if (meta.resetReason) tags.push(`reset: ${formatShiftResetReason(meta.resetReason)}`)
+  if (tags.length) text += ` (${tags.join(', ')})`
+  return text
+}
+
+/** Active persistent shift summary when the plan uses persistent mode and a shift session is alive. */
+export function activePersistentShift(
+  plan: Pick<PlanFile, 'orchestrator'> | null | undefined,
+  auto: Pick<AutopilotState, 'shift'> | null | undefined
+): ActiveShiftInfo | null {
+  if (plan?.orchestrator?.persistent !== true) return null
+  const shift = auto?.shift
+  if (!shift || (shift.sessionId === null && shift.inFlight == null)) return null
+  const maxTurns = plan.orchestrator.maxTurns ?? DEFAULT_PERSISTENT_MAX_TURNS
+  return {
+    shiftId: shift.shiftId,
+    turns: shift.turns,
+    maxTurns,
+    ...(shift.inFlight != null && shift.sessionId !== null ? { resumed: true } : {})
+  }
+}
+
+/**
+ * Plan header persistent-mode label: `persistent` when enabled, plus
+ * `shift #N · M/K turns` when a shift session is alive. Null when persistent mode is off.
+ */
+export function formatPlanPersistentStatus(
+  plan: Pick<PlanFile, 'orchestrator'> | null | undefined,
+  auto: Pick<AutopilotState, 'shift'> | null | undefined
+): string | null {
+  if (plan?.orchestrator?.persistent !== true) return null
+  const active = activePersistentShift(plan, auto)
+  if (!active) return 'persistent'
+  return `persistent · shift #${active.shiftId} · ${active.turns}/${active.maxTurns} turns`
+}
+
 /** Done and dropped tasks count as finished. */
 export function planProgress(plan: Pick<PlanFile, 'tasks'>): { done: number; total: number } {
   const live = plan.tasks.filter((t) => t.status !== 'dropped')

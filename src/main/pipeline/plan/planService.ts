@@ -3,7 +3,7 @@ import { EventEmitter } from 'events'
 import { readFileSync } from 'fs'
 import { isAbsolute, relative, resolve } from 'path'
 import type { AttentionKind, AutopilotState, DecisionRecord, EscalationDecision, JournalEntry, OrchestratorDecision, OrchestratorShiftState, PlanAttention, PlanFile, PlanOrchestrator, PlanSnapshot, PlanTask, RunVisitInfo, ShiftNoteRecord } from '../../../shared/plan'
-import { planProgress } from '../../../shared/plan'
+import { DEFAULT_PERSISTENT_IDLE_TTL_MIN, DEFAULT_PERSISTENT_MAX_TURNS, planProgress } from '../../../shared/plan'
 import type { Escalation, OrchestratorHandling, ParamDefinition, PlanTaskLink, RunState } from '../engine/types'
 import { compactEscalation } from '../engine/runner'
 import { validateParams } from '../engine/library'
@@ -78,10 +78,7 @@ export interface PlanEnvironment {
   accountSnapshot?(cli: string): Promise<AccountSnapshot>
 }
 
-/** Default maximum CLI invocations inside one persistent Orchestrator shift. */
-export const DEFAULT_PERSISTENT_MAX_TURNS = 12
-/** Default maximum idle gap in minutes between turns of one persistent Orchestrator shift. */
-export const DEFAULT_PERSISTENT_IDLE_TTL_MIN = 720
+export { DEFAULT_PERSISTENT_MAX_TURNS, DEFAULT_PERSISTENT_IDLE_TTL_MIN }
 /** Deterministic character limit for saved `shiftNote` values. */
 export const SHIFT_NOTE_MAX_CHARS = 800
 

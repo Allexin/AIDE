@@ -12,12 +12,13 @@ planning, leave that mode, then call `plan_create`.
 
 - **Strategist** (you): writes and changes the plan, answers what the runs and
   the Orchestrator bring you, talks to the user.
-- **Orchestrator**: a headless agent in a new session, with no context of its
-  own. It wakes when a task ends, checks all is well against the prompt you wrote
-  into the plan, and starts the next task's machine or wakes you. When the plan
-  lets it, it also answers the escalations inside a task's run (a blocked
-  implementer, a loop at its limit) and passes on to you what it cannot decide.
-  It never changes the plan and never stops a run.
+- **Orchestrator**: a headless read-only agent (a new session per call by
+  default, or a bounded persistent shift session when
+  `orchestrator.persistent: true` is set). It wakes when a task ends, checks all
+  is well against the prompt you wrote into the plan, and starts the next task's
+  machine or wakes you. When the plan lets it, it also answers the escalations
+  inside a task's run (a blocked implementer, a loop at its limit) and passes on
+  to you what it cannot decide. It never changes the plan and never stops a run.
 - **AIDE**: keeps the order, starts machines, marks tasks done, holds the plan.
 
 ## Writing a plan
@@ -69,7 +70,10 @@ planning, leave that mode, then call `plan_create`.
   "prompt": "Check that the step met its acceptance and that the next task still makes sense after it. Wake the Strategist if the step changed something a later task relies on, or if the report shows a recurring finding.",
   "maxUnreviewed": 5,
   "shadow": true,
-  "escalations": ["step", "limit"]
+  "escalations": ["step", "limit"],
+  "persistent": false,
+  "maxTurns": 12,
+  "idleTtlMin": 720
 }
 ```
 
@@ -91,6 +95,44 @@ planning, leave that mode, then call `plan_create`.
   decision comes to you. In shadow mode its answer is shown to you instead of
   being given. Say in the prompt what it may decide alone and when it must pass
   on: the prompt is the policy here too.
+
+### Persistent Orchestrator shifts (opt-in)
+
+Leave `persistent` omitted or `false` for the default stateless Orchestrator (a
+fresh session on every call). Set `persistent: true` when you want the
+Orchestrator to keep one read-only CLI session across a bounded shift of tasks
+and in-run escalations:
+
+- `persistent`: default `false`. Enabled only for verified CLI adapters
+  (`claude-code`, `codex`, `antigravity`). With an unverified CLI, AIDE falls
+  back gracefully to stateless mode and records a single journal note.
+- `maxTurns`: positive integer, default `12`. Maximum actual CLI invocations
+  (including schema-validation retries and escalation answers) in one shift
+  before AIDE starts a fresh shift. `maxUnreviewed` remains separate and is
+  never reset by internal shift resets.
+- `idleTtlMin`: positive integer, default `720` (12 hours). Maximum idle gap
+  between turns of the same shift before AIDE starts a fresh shift.
+- **Shift lifecycle and `shiftNote`**: in persistent mode, AIDE uses one unified
+  read-only role across between-task decisions and in-run escalations while
+  keeping their output JSON schemas separate per turn. On every turn, the
+  Orchestrator rewrites a concise `shiftNote` (clipped to 800 characters). AIDE
+  stores the last accepted `shiftNote` separately from the CLI session so a new
+  shift receives the immediately preceding shift's note (when `spec` and `goal`
+  have not changed). Resumed turns receive a compact delta prompt with the
+  current plan state, new run report or escalation, outside commits, your latest
+  answers/notes, and the current turn's output contract.
+- **Automatic resets**: AIDE automatically starts a fresh shift (and records the
+  reset reason) whenever `plan.revision` changes (`plan_edit`), `orchestrator`
+  settings change, the plan's `spec` file changes on disk, the task `phase`
+  changes, `maxTurns` or `idleTtlMin` is reached, the CLI account switches or
+  cannot be verified, the plan holds (`checkpoint`, `review_due`, `wake`,
+  `shadow`, `paused`, `outside_run`, `run_failed`, `orchestrator_failed`,
+  `stuck`, `finished`), `plan_run` runs with `redecide: true` or a superseded
+  shadow decision, a prior call crashed in flight, or a call outcome is
+  discarded (cancelled, lost escalation race, rejected answer, stale decision,
+  or mid-call account switch — discarded turns never overwrite `shiftNote`). If
+  a resumed call fails (including `prompt_too_large`), AIDE automatically runs
+  at most one fresh-bootstrap retry inside the same decision call.
 
 ## While the plan runs
 
