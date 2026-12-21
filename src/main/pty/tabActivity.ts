@@ -17,8 +17,14 @@ import { EventEmitter } from 'events'
  *   'busy' (tabId)           — when an idle tab becomes busy
  *   'draft-cleared' (tabId)  — when a tab's non-whitespace draft becomes empty
  *   'draft-changed' (tabId, hasDraft) — when a tab's hasUserDraft flips
+ *   'compacted' (tabId, source)       — when a tab finishes context compaction
  *   'forget' (tabId)         — when a tab is closed / forgotten
  */
+
+export type CompactionSource = 'auto' | 'manual' | 'app' | 'unknown'
+
+/** Suppress duplicate compaction signals from overlapping detectors (e.g. hook + transcript line). */
+const COMPACTION_DEDUP_MS = 3000
 
 interface DraftState {
   text: string
@@ -170,6 +176,7 @@ function deleteLastWord(state: DraftState): void {
 class TabActivity extends EventEmitter {
   private readonly idle = new Set<string>()
   private readonly drafts = new Map<string, DraftState>()
+  private readonly lastCompactedAt = new Map<string, number>()
 
   markIdle(tabId: string, forceEmit = false): void {
     const hadDraft = this.hasUserDraft(tabId)
@@ -197,6 +204,7 @@ class TabActivity extends EventEmitter {
   /** Data written to a tab by the user; a submit makes it busy, typing tracks unsent draft text. */
   input(tabId: string, data: string): void {
     const hadDraft = this.hasUserDraft(tabId)
+    const hadComposing = hadDraft && !this.isSingleBusyKeyDraft(tabId)
     let state = this.drafts.get(tabId)
     if (!state) {
       state = { text: '', singleBusyKey: false }
@@ -205,7 +213,8 @@ class TabActivity extends EventEmitter {
     const submitted = applyInputToDraft(state, data, this.idle.has(tabId))
     if (submitted) this.markBusy(tabId)
     const hasDraft = this.hasUserDraft(tabId)
-    if (hadDraft !== hasDraft) {
+    const hasComposing = hasDraft && !this.isSingleBusyKeyDraft(tabId)
+    if (hadDraft !== hasDraft || (!hadComposing && hasComposing)) {
       this.emit('draft-changed', tabId, hasDraft)
       if (!hasDraft) this.emit('draft-cleared', tabId)
     }
@@ -222,9 +231,23 @@ class TabActivity extends EventEmitter {
     return !!state && state.text.trim().length > 0
   }
 
+  /** Whether the current draft is only a single hotkey pressed while busy (e.g. permission "y"/"1"). */
+  isSingleBusyKeyDraft(tabId: string): boolean {
+    return !!this.drafts.get(tabId)?.singleBusyKey
+  }
+
+  /** Record that a tab's CLI completed context compaction (deduplicated within a short window). */
+  markCompacted(tabId: string, source: CompactionSource = 'unknown', now: number = Date.now()): void {
+    const prev = this.lastCompactedAt.get(tabId)
+    if (prev !== undefined && now - prev < COMPACTION_DEDUP_MS) return
+    this.lastCompactedAt.set(tabId, now)
+    this.emit('compacted', tabId, source)
+  }
+
   forget(tabId: string): void {
     this.idle.delete(tabId)
     this.drafts.delete(tabId)
+    this.lastCompactedAt.delete(tabId)
     this.emit('forget', tabId)
   }
 }

@@ -19,8 +19,8 @@ import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTr
  * refresh at each turn boundary). Both are the oldest, most stable hook events.
  */
 
-// Events whose payload we forward to AIDE for binding.
-const BINDING_EVENTS = ['SessionStart', 'Stop'] as const
+// Events whose payload we forward to AIDE for binding and compaction lifecycle.
+const BINDING_EVENTS = ['SessionStart', 'Stop', 'PreCompact'] as const
 
 function hooksDir(): string {
   return join(app.getPath('userData'), 'aide-hooks')

@@ -1,7 +1,8 @@
 import type { SettingsField } from '../../../shared/settingsTypes'
 import type { HeadlessCapability } from '../../pipeline/headless/types'
 import type { HookBinding } from '../../hooks/hookServer'
-export type { SettingsField }
+import type { CompactionSource } from '../tabActivity'
+export type { SettingsField, CompactionSource }
 
 export interface CliSession {
   sessionId: string
@@ -101,6 +102,10 @@ export interface CliTool {
 
   /** Interactive command that exits the CLI back to its parent shell. */
   exitCommand?(): string
+
+  /** Interactive command that triggers context compaction in this CLI (e.g. "/compact").
+   *  Omitted when the CLI does not support interactive compaction. */
+  compactCommand?(): string
 
   /** Terminal sequence used to submit an interactive command in the CLI's active keyboard mode. */
   interactiveSubmitSequence?(): string
@@ -259,6 +264,12 @@ export interface CliTool {
    *  Each tool knows its own format — Claude uses message.content[], Qwen uses message.parts[] with thought flag.
    */
   parseThinkingBlocks?(line: string): string[]
+
+  /** Parse a single JSONL session line and return the compaction source if it records
+   *  a completed context compaction, or null otherwise. `prevLine` is the preceding
+   *  non-empty JSONL line when available.
+   */
+  parseCompactionLine?(line: string, prevLine?: string): CompactionSource | null
 
   /** Called by the PTY manager whenever data arrives from the PTY.
    *  The tool can use this to track activity (e.g. reset an inactivity counter).

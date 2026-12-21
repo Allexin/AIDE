@@ -27,6 +27,8 @@ failure, never treated as success.
 | `updater/selfUpdate` process list (`PROCESS_LIST_TIMEOUT_MS`) | 15 s | the PowerShell query for other AIDE instances | the gate sees none; the helper still waits for them |
 | `apply-update.ps1` app exit (`exitLimitSeconds`) | 120 s | every process from the install folder to exit | nothing is touched, AIDE starts again and reports |
 | `apply-update.ps1` new version (`startLimitSeconds`) | 60 s | the `started` marker, or the process exit (which rolls back) | the new version is kept |
+| `apps/appEndpoints` compact warning (`DEFAULT_COMPACT_WARN_TIMEOUT_MS`) | 120 s | the bound tab returning to `idle` after the phase-1 warning prompt | cancels the scheduled `/compact` and notifies `POST /aide/event` (`compact_cancelled`, `reason: "timeout"`) |
+| `apps/appEndpoints` compact execution (`DEFAULT_COMPACT_EXECUTION_TIMEOUT_MS`, `DEFAULT_COMPACT_IDLE_SETTLE_MS`) | 180 s / 3 s | the CLI's `compacted` signal (hook or transcript marker) after `/compact` is submitted | releases the in-progress compact lock without sending a false `compacted` event |
 
 ## Debounce
 

@@ -20,10 +20,11 @@ Once connected:
 │  POST /aide/call             │                                       │
 │  POST /aide/detach           │                               ┌───────┴───────────────────────┐
 │  POST /aide/status (optional)│                               │  AIDE Main Process            │
-│                              │        3. "Ask Agent" task    │  http://127.0.0.1:<aidePort>  │
-│  [Ask Agent] button ─────────┼──────────────────────────────►│  POST /apps/send              │
-└──────────────────────────────┘   Authorization: Bearer       │    │                          │
-                                     <callback.sendToken>      │    ▼ PTY delivery             │
+│  POST /aide/event  (optional)│        3. Tasks & commands    │  http://127.0.0.1:<aidePort>  │
+│  [Ask Agent] / [Compact] ────┼──────────────────────────────►│  POST /apps/send              │
+└──────────────────────────────┘   Authorization: Bearer       │  POST /apps/command           │
+                                     <callback.sendToken>      │    │                          │
+                                                               │    ▼ PTY delivery             │
                                                                │  Bound Agent Tab              │
                                                                │  (Claude / Codex / OpenCode…) │
                                                                └───────────────────────────────┘
@@ -56,8 +57,8 @@ To make your app AIDE-ready:
    - `POST /aide/attach`
    - `POST /aide/call`
    - `POST /aide/detach`
-4. *(Optional)* **Implement `POST /aide/status`** to drive a live busy/idle indicator in your UI.
-5. *(Optional)* **Send user prompts back to the agent** with `POST <callback.sendUrl>` (`Authorization: Bearer <callback.sendToken>`), handling `409 Conflict` (user typing in terminal) and `401 Unauthorized` (disconnected / AIDE restarted).
+4. *(Optional)* **Implement `POST /aide/status`** to drive a live busy/idle indicator in your UI, and **`POST /aide/event`** to react to lifecycle events such as context compaction (`compacted`, `compact_cancelled`).
+5. *(Optional)* **Send user prompts or whitelisted commands back to the agent** with `POST <callback.sendUrl>` or `POST <callback.commandUrl>` (`Authorization: Bearer <callback.sendToken>`), handling `409 Conflict` (user typing in terminal or compact already in progress) and `401 Unauthorized` (disconnected / AIDE restarted).
 
 ---
 
@@ -129,6 +130,7 @@ Verify the Bearer token using a constant-time comparison (`crypto.timingSafeEqua
 | `POST /aide/call` | `30 s` |
 | `POST /aide/detach` | `2 s` (`500 ms` during AIDE shutdown) |
 | `POST /aide/status` | `1 s` |
+| `POST /aide/event` | `1 s` |
 
 ---
 
@@ -197,6 +199,7 @@ Called when an agent claims your app via `app_attach({ id, force? })`.
   },
   "callback": {
     "sendUrl": "http://127.0.0.1:54321/apps/send",
+    "commandUrl": "http://127.0.0.1:54321/apps/command",
     "sendToken": "9d81e4...64-hex-chars"
   }
 }
@@ -356,7 +359,48 @@ If your app does not implement `/aide/status`, return `404` — AIDE silently ig
 
 ---
 
-## 3. Reverse Channel: Sending Tasks from App to Agent
+### 2.6 `POST /aide/event` *(Optional)*
+
+Fire-and-forget lifecycle notifications from AIDE to your app (authenticated with `Authorization: Bearer <secret>`). If your app does not implement `/aide/event`, return `404` — AIDE silently ignores `404` and network errors.
+
+#### `compacted`
+
+Fired when the bound agent tab completes context compaction — whether triggered automatically by the CLI, manually by the user (`/compact`), or by your app via `POST /apps/command`.
+
+```json
+{
+  "sessionId": "550e8400-e29b-41d4-a716-446655440000",
+  "event": "compacted",
+  "source": "app",
+  "timestamp": "2026-12-21T07:30:00.000Z"
+}
+```
+
+- `source`: `"auto"` | `"manual"` | `"app"` | `"unknown"`
+- `timestamp`: ISO 8601 UTC timestamp string
+
+When your app receives `compacted`, it can prompt the agent (via `callback.sendUrl`) to re-call `app_attach` or restore working state/schemas after context compaction.
+
+#### `compact_cancelled`
+
+Fired only to the app that initiated a two-phase `compact` (`warnAgent: true`) if the scheduled `/compact` step is aborted before running:
+
+```json
+{
+  "sessionId": "550e8400-e29b-41d4-a716-446655440000",
+  "event": "compact_cancelled",
+  "reason": "user_draft",
+  "timestamp": "2026-12-21T07:30:00.000Z"
+}
+```
+
+- `reason`: `"user_draft"` (user began typing in the terminal) | `"timeout"` (warning turn did not reach `idle` within 2 minutes) | `"unsupported"` (CLI does not support compaction)
+
+---
+
+## 3. Reverse Channels: App -> Agent
+
+### 3.1 Sending Tasks (`callback.sendUrl` -> `POST /apps/send`)
 
 To send a prompt directly into the attached agent's chat, send an HTTP `POST` to `callback.sendUrl` (provided during `POST /aide/attach`):
 
@@ -398,6 +442,52 @@ Rewrite cloud #4 to be tighter and add a concrete example.
 | `409 Conflict` | `{ "ok": false, "status": "rejected", "error": "..." }` | User currently has unsent draft text in the agent's terminal input box. Show *"Finish or clear your draft in AIDE terminal, then retry"* — do **not** disconnect. |
 | `410 Gone` | `{ "ok": false, "status": "failed", "error": "..." }` | Attached agent tab was closed. Switch UI to **Disconnected**. |
 | Network error / `ECONNREFUSED` | — | AIDE was closed or restarted on a new port. Switch UI to **Disconnected**; keep your manifest file in `endpoints/` so the next AIDE instance finds your app immediately. |
+
+---
+
+### 3.2 Whitelisted Control Commands (`callback.commandUrl` -> `POST /apps/command`)
+
+Instead of raw PTY injection, AIDE exposes a small whitelist of safe control commands authenticated with the same `Authorization: Bearer <callback.sendToken>`.
+
+```http
+POST http://127.0.0.1:<aidePort>/apps/command
+Authorization: Bearer <callback.sendToken>
+Content-Type: application/json
+```
+
+#### Command: `compact`
+
+Triggers the bound CLI's native context compaction command (e.g. `/compact` for Claude Code, Antigravity CLI, Codex, OpenCode 2, and Devin).
+
+```json
+{
+  "command": "compact",
+  "warnAgent": true,
+  "warnText": "Optional warning text sent to the agent before compacting."
+}
+```
+
+- `command` (required): `"compact"`
+- `warnAgent` (optional, boolean, default `false`):
+  - `false`: AIDE immediately sends the CLI's native compact command into the bound tab.
+  - `true` *(graceful two-phase compact)*:
+    1. AIDE first sends `warnText` (or a built-in default notice asking the agent to save important state) formatted as `[App: <name> (<id>) — Compact Notice]:\n...`.
+    2. AIDE waits for the agent to finish that turn and become `idle` (2-minute timeout; automatically cancelled if the user starts typing a message in the terminal, the tab closes, or the app detaches; single permission-prompt hotkeys while busy do not cancel).
+    3. Once `idle`, AIDE automatically sends the CLI's native compact command. If auto-compaction already ran during the warning turn, AIDE skips the duplicate `/compact` and forwards the `compacted` event directly.
+    4. When compaction finishes, AIDE fires `POST /aide/event` with `{ event: "compacted", source: "app", timestamp }`.
+- `warnText` (optional, string, max `65,536` chars): custom warning prompt for `warnAgent: true` (ANSI/control sequences are stripped). Omitted or blank text uses AIDE's default notice.
+
+#### Responses for `POST /apps/command`
+
+| HTTP Status | Body | Meaning |
+| --- | --- | --- |
+| `200 OK` | `{ "ok": true, "command": "compact", "status": "delivered", "phase": "compacting" }` | Immediate compact (`warnAgent: false`) was sent to the bound tab. |
+| `202 Accepted` | `{ "ok": true, "command": "compact", "status": "scheduled", "phase": "warning" }` | Two-phase compact (`warnAgent: true`) delivered the warning prompt; `/compact` will run automatically when the tab returns to `idle`. |
+| `400 Bad Request` | `{ "ok": false, "error": "..." }` | Invalid JSON, unknown `command`, or invalid field types/length. |
+| `401 Unauthorized` | `{ "ok": false, "error": "..." }` | Missing, invalid, or revoked `sendToken`. |
+| `409 Conflict` | `{ "ok": false, "command": "compact", "status": "rejected", "error": "..." }` | User has an unsent draft, tab is still starting, or a compact operation is already in progress for this tab. |
+| `410 Gone` | `{ "ok": false, "command": "compact", "status": "failed", "error": "..." }` | Bound agent tab was closed. |
+| `501 Not Implemented` | `{ "ok": false, "command": "compact", "status": "unsupported", "error": "..." }` | The bound tab's CLI does not support interactive compaction. |
 
 ---
 

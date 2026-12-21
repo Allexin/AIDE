@@ -141,4 +141,44 @@ describe('tabActivity draft tracking and idle state', () => {
       tabActivity.off('forget', onForget)
     }
   })
+
+  it('re-emits draft-changed when a single busy hotkey turns into multi-char typing', () => {
+    const tab = 't-draft-5'
+    const events: Array<{ hasDraft: boolean; singleBusyKey: boolean }> = []
+    const onDraftChanged = (id: string, hasDraft: boolean): void => {
+      if (id === tab) events.push({ hasDraft, singleBusyKey: tabActivity.isSingleBusyKeyDraft(tab) })
+    }
+    tabActivity.on('draft-changed', onDraftChanged)
+    try {
+      tabActivity.input(tab, 's')
+      tabActivity.input(tab, 't')
+      tabActivity.input(tab, 'o')
+      expect(events).toEqual([
+        { hasDraft: true, singleBusyKey: true },
+        { hasDraft: true, singleBusyKey: false }
+      ])
+    } finally {
+      tabActivity.off('draft-changed', onDraftChanged)
+    }
+  })
+
+  it('emits compacted and deduplicates rapid duplicate signals per tab', () => {
+    const tab = 't-draft-6'
+    const events: Array<{ tabId: string; source: string }> = []
+    const onCompacted = (tabId: string, source: string): void => {
+      if (tabId === tab) events.push({ tabId, source })
+    }
+    tabActivity.on('compacted', onCompacted)
+    try {
+      tabActivity.markCompacted(tab, 'manual', 10_000)
+      tabActivity.markCompacted(tab, 'auto', 11_000) // suppressed within 3s dedup window
+      tabActivity.markCompacted(tab, 'auto', 13_500) // emitted after dedup window
+      expect(events).toEqual([
+        { tabId: tab, source: 'manual' },
+        { tabId: tab, source: 'auto' }
+      ])
+    } finally {
+      tabActivity.off('compacted', onCompacted)
+    }
+  })
 })

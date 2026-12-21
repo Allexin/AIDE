@@ -214,6 +214,7 @@ export async function startPipelineServer(): Promise<void> {
         send: (req) => agentMessaging.deliverLocal(req)
       },
       appSendHandler: (authHeader, rawBody) => appEndpoints.handleIncomingSend(authHeader, rawBody),
+      appCommandHandler: (authHeader, rawBody) => appEndpoints.handleIncomingCommand(authHeader, rawBody),
       // A feature switched off in Settings leaves its part out.
       instructions: (context) => {
         const features = projectFeatures(context.projectPath)

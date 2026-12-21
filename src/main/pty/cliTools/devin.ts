@@ -13,7 +13,9 @@
 import { execFile } from 'child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { dirname, join, resolve } from 'path'
-import type { CliTool, CliSession, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext } from './types'
+import type { CliTool, CliSession, CompactionSource, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext } from './types'
+import type { HookBinding } from '../../hooks/hookServer'
+import { tabActivity } from '../tabActivity'
 import { DEVIN_LOCAL_MCP_CONFIG, syncDevinMcpConfig } from './devinMcp'
 import { AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
@@ -197,8 +199,22 @@ export const devinTool: CliTool = {
     return '/exit'
   },
 
+  compactCommand(): string {
+    return '/compact'
+  },
+
   interactiveSubmitSequence(): string {
     return '\r'
+  },
+
+  onHookEvent(binding: HookBinding): void {
+    const payload = binding.payload
+    if (!payload) return
+    if (binding.event === 'SessionStart' && payload.source === 'compact') {
+      const trigger = payload.trigger
+      const source: CompactionSource = trigger === 'manual' || trigger === 'auto' ? trigger : 'unknown'
+      tabActivity.markCompacted(binding.tabId, source)
+    }
   },
 
   // ── Startup health ────────────────────────────────────────────────────────

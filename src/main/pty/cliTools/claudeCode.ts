@@ -4,7 +4,9 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { randomUUID } from 'crypto'
 import { session } from 'electron'
-import type { CliTool, CliSession, SettingsField, UsageInfo, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
+import type { CliTool, CliSession, CompactionSource, SettingsField, UsageInfo, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
+import type { HookBinding } from '../../hooks/hookServer'
+import { tabActivity } from '../tabActivity'
 import { removeLaunchPath, shellLiteral, tabLaunchPath, writeLaunchFile } from './launchFiles'
 import { writeTabHookSettings, cleanupTabHookSettings } from './claudeHooks'
 import { scanSessions as scanDiskSessions, watchSessionsDir, getSessionsDir, readSessionPreview, readSessionHistory, parseHistoryLine } from './claudeCodeScanner'
@@ -31,6 +33,9 @@ let detectedCliVersion: string | null = null
 
 /** Per-tab signal callbacks, set by PtyManager at spawn time. */
 const signalByTab = new Map<string, (event: string) => void>()
+
+/** Last PreCompact trigger observed per tab so the following SessionStart(source="compact") knows manual vs auto. */
+const pendingCompactTriggerByTab = new Map<string, CompactionSource>()
 
 const CLAUDE_JSON = join(homedir(), '.claude.json')
 
@@ -280,8 +285,31 @@ export const claudeCodeTool: CliTool = {
     return '/exit'
   },
 
+  compactCommand(): string {
+    return '/compact'
+  },
+
   interactiveSubmitSequence(): string {
     return '\r'
+  },
+
+  onHookEvent(binding: HookBinding): void {
+    const payload = binding.payload
+    if (!payload) return
+    if (binding.event === 'PreCompact') {
+      const trigger = payload.trigger
+      const source: CompactionSource = trigger === 'manual' || trigger === 'auto' ? trigger : 'unknown'
+      pendingCompactTriggerByTab.set(binding.tabId, source)
+      return
+    }
+    if (binding.event === 'SessionStart' && payload.source === 'compact') {
+      const triggerFromHook = pendingCompactTriggerByTab.get(binding.tabId)
+      pendingCompactTriggerByTab.delete(binding.tabId)
+      const triggerFromPayload = payload.trigger === 'manual' || payload.trigger === 'auto'
+        ? payload.trigger
+        : undefined
+      tabActivity.markCompacted(binding.tabId, triggerFromHook ?? triggerFromPayload ?? 'unknown')
+    }
   },
 
   newSessionCommand(): string {
@@ -630,6 +658,7 @@ export const claudeCodeTool: CliTool = {
   /** Remove the signal callback for a closed tab. */
   deregisterTab(tabId: string): void {
     signalByTab.delete(tabId)
+    pendingCompactTriggerByTab.delete(tabId)
     cleanupTabHookSettings(tabId)
     removeLaunchPath(mcpConfigPath(tabId))
   },
@@ -726,6 +755,17 @@ export const claudeCodeTool: CliTool = {
         .map((b: unknown) => (b as { thinking: string }).thinking)
     } catch {
       return []
+    }
+  },
+
+  parseCompactionLine(line: string): CompactionSource | null {
+    try {
+      const obj = JSON.parse(line) as { type?: unknown; subtype?: unknown; compactMetadata?: { trigger?: unknown } }
+      if (obj.type !== 'system' || obj.subtype !== 'compact_boundary') return null
+      const trigger = obj.compactMetadata?.trigger
+      return trigger === 'manual' || trigger === 'auto' ? trigger : 'unknown'
+    } catch {
+      return null
     }
   },
 

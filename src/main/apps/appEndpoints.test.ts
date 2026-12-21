@@ -14,6 +14,8 @@ import {
 } from './appEndpoints'
 import type { AgentPtyManager } from '../agents/agentMessaging'
 import type { SessionTabInfo } from '../pty/ptyManager'
+import type { CliTool } from '../pty/cliTools/types'
+import type { CompactionSource } from '../pty/tabActivity'
 import { PipelineServer } from '../pipeline/server/pipelineServer'
 import { buildPipelineTools } from '../pipeline/mcp/tools'
 import { McpServer } from '../pipeline/mcp/protocol'
@@ -23,13 +25,20 @@ vi.mock('../diagnostics', () => ({ logEvent: vi.fn() }))
 class FakeActivity extends EventEmitter implements AppActivitySource {
   idle = new Set<string>()
   drafts = new Set<string>()
+  singleBusyKeys = new Set<string>()
 
   isIdle(tabId: string): boolean { return this.idle.has(tabId) }
   hasUserDraft(tabId: string): boolean { return this.drafts.has(tabId) }
+  isSingleBusyKeyDraft(tabId: string): boolean { return this.singleBusyKeys.has(tabId) }
 
   setIdle(tabId: string): void {
     const already = this.idle.has(tabId)
     this.idle.add(tabId)
+    if (this.singleBusyKeys.delete(tabId)) {
+      this.drafts.delete(tabId)
+      this.emit('draft-changed', tabId, false)
+      this.emit('draft-cleared', tabId)
+    }
     if (!already) this.emit('idle', tabId)
   }
 
@@ -37,13 +46,29 @@ class FakeActivity extends EventEmitter implements AppActivitySource {
     if (this.idle.delete(tabId)) this.emit('busy', tabId)
   }
 
+  setDraft(tabId: string, singleBusyKey = false): void {
+    this.drafts.add(tabId)
+    if (singleBusyKey) this.singleBusyKeys.add(tabId)
+    else this.singleBusyKeys.delete(tabId)
+    this.emit('draft-changed', tabId, true)
+  }
+
   clearDraft(tabId: string): void {
-    if (this.drafts.delete(tabId)) this.emit('draft-cleared', tabId)
+    this.singleBusyKeys.delete(tabId)
+    if (this.drafts.delete(tabId)) {
+      this.emit('draft-changed', tabId, false)
+      this.emit('draft-cleared', tabId)
+    }
+  }
+
+  emitCompacted(tabId: string, source: CompactionSource): void {
+    this.emit('compacted', tabId, source)
   }
 
   forget(tabId: string): void {
     this.idle.delete(tabId)
     this.drafts.delete(tabId)
+    this.singleBusyKeys.delete(tabId)
     this.emit('forget', tabId)
   }
 }
@@ -51,6 +76,7 @@ class FakeActivity extends EventEmitter implements AppActivitySource {
 class FakePtyManager implements AgentPtyManager {
   submitted: Array<{ tabId: string; text: string }> = []
   ready = new Set<string>()
+  tools = new Map<string, CliTool>()
 
   constructor(
     private readonly projectPath: string,
@@ -61,7 +87,7 @@ class FakePtyManager implements AgentPtyManager {
 
   getProjectPath(): string { return this.projectPath }
   getTabs(): SessionTabInfo[] { return this.tabs }
-  getTabTool(): null { return null }
+  getTabTool(tabId: string): CliTool | null { return this.tools.get(tabId) ?? null }
   isTabReady(tabId: string): boolean { return this.ready.has(tabId) }
 
   async submitText(tabId: string, text: string): Promise<boolean> {
@@ -82,8 +108,10 @@ interface MockAppServer {
   callRequests: Array<Record<string, unknown>>
   detachCalls: Array<Record<string, unknown>>
   statusCalls: Array<Record<string, unknown>>
+  eventCalls: Array<Record<string, unknown>>
+  eventStatus: number
   healthOverride: Record<string, unknown>
-  currentCallback: { sendUrl: string; sendToken: string; sessionId: string } | null
+  currentCallback: { sendUrl: string; commandUrl: string; sendToken: string; sessionId: string } | null
   close(): Promise<void>
 }
 
@@ -96,6 +124,8 @@ async function startMockApp(secret: string): Promise<MockAppServer> {
     callRequests: [],
     detachCalls: [],
     statusCalls: [],
+    eventCalls: [],
+    eventStatus: 200,
     healthOverride: {},
     currentCallback: null,
     close: async () => {
@@ -128,8 +158,13 @@ async function startMockApp(secret: string): Promise<MockAppServer> {
     }
     if (req.method === 'POST' && req.url === '/aide/attach') {
       mock.attachCalls.push(body)
-      const cb = body.callback as { sendUrl: string; sendToken: string }
-      mock.currentCallback = { sendUrl: cb.sendUrl, sendToken: cb.sendToken, sessionId: String(body.sessionId) }
+      const cb = body.callback as { sendUrl: string; commandUrl: string; sendToken: string }
+      mock.currentCallback = {
+        sendUrl: cb.sendUrl,
+        commandUrl: cb.commandUrl,
+        sendToken: cb.sendToken,
+        sessionId: String(body.sessionId)
+      }
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
         ok: true,
         instructions: 'Use get_doc and set_section to edit the article.',
@@ -161,6 +196,11 @@ async function startMockApp(secret: string): Promise<MockAppServer> {
     if (req.method === 'POST' && req.url === '/aide/status') {
       mock.statusCalls.push(body)
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/aide/event') {
+      mock.eventCalls.push(body)
+      res.writeHead(mock.eventStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: mock.eventStatus === 200 }))
       return
     }
     res.writeHead(404).end()
@@ -225,6 +265,8 @@ describe('External App Access Points', () => {
       { tabId: 'tab-1', sessionId: 's1', title: 'Editor Helper', toolId: 'claude-code', toolName: 'Claude Code' },
       { tabId: 'tab-2', sessionId: 's2', title: 'Second Tab', toolId: 'codex', toolName: 'Codex' }
     ])
+    mgrA.tools.set('tab-1', { id: 'claude-code', name: 'Claude Code', compactCommand: () => '/compact' } as CliTool)
+    mgrA.tools.set('tab-2', { id: 'codex', name: 'Codex', compactCommand: () => '/compact' } as CliTool)
 
     pipelineSrv = new PipelineServer()
     service = new AppEndpointService({
@@ -232,7 +274,10 @@ describe('External App Access Points', () => {
       runtimeDir: () => runtimeDir,
       localPort: () => pipelineSrv.getPort(),
       activity,
-      isAlive: (pid) => pid === process.pid || pid === 77777
+      isAlive: (pid) => pid === process.pid || pid === 77777,
+      compactWarnTimeoutMs: 80,
+      compactExecutionTimeoutMs: 200,
+      compactIdleSettleMs: 40
     })
     detachActivity = service.attach()
 
@@ -251,7 +296,8 @@ describe('External App Access Points', () => {
           detach: (p, t, appId) => service.detachApp(p, t, appId)
         }
       })),
-      appSendHandler: (auth, body) => service.handleIncomingSend(auth, body)
+      appSendHandler: (auth, body) => service.handleIncomingSend(auth, body),
+      appCommandHandler: (auth, body) => service.handleIncomingCommand(auth, body)
     })
     pipelineSrv.registerProject(projA)
   })
@@ -341,6 +387,7 @@ describe('External App Access Points', () => {
     expect(app.attachCalls).toHaveLength(1)
     const firstCallback = app.currentCallback!
     expect(firstCallback.sendUrl).toBe(`http://127.0.0.1:${pipelineSrv.getPort()}/apps/send`)
+    expect(firstCallback.commandUrl).toBe(`http://127.0.0.1:${pipelineSrv.getPort()}/apps/command`)
 
     // 3. Idempotent re-attach from same tab preserves sessionId & sendToken
     const attachedAgain = await service.attachApp(projA, 'tab-1', 'cloud-editor', false)
@@ -498,5 +545,178 @@ describe('External App Access Points', () => {
     const detachRes = await callTool('app_detach')
     expect(detachRes.isError).toBeUndefined()
     expect(JSON.parse(detachRes.text)).toEqual({ ok: true, detached: 'cloud-editor' })
+  })
+
+  it('pushes POST /aide/event on manual/auto compaction and supports immediate POST /apps/command compact', async () => {
+    const app1 = await startMockApp('sec-ev-1')
+    const app2 = await startMockApp('sec-ev-2')
+    app2.eventStatus = 404 // simulate older app without /aide/event
+    cleanups.push(() => app1.close(), () => app2.close())
+
+    writeManifest(runtimeDir, 'app-1', { id: 'app-1', name: 'App One', pid: 77777, baseUrl: app1.baseUrl, secret: app1.secret })
+    writeManifest(runtimeDir, 'app-2', { id: 'app-2', name: 'App Two', pid: 77777, baseUrl: app2.baseUrl, secret: app2.secret })
+
+    const att1 = await service.attachApp(projA, 'tab-1', 'app-1', false)
+    const att2 = await service.attachApp(projA, 'tab-1', 'app-2', false)
+    const cb1 = app1.currentCallback!
+
+    // 1. Passive compaction (auto/manual) notifies every attached app on that tab
+    activity.emitCompacted('tab-1', 'auto')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(app1.eventCalls).toHaveLength(1)
+    expect(app1.eventCalls[0]).toMatchObject({
+      sessionId: att1.sessionId,
+      event: 'compacted',
+      source: 'auto'
+    })
+    expect(typeof app1.eventCalls[0].timestamp).toBe('string')
+    expect(app2.eventCalls).toHaveLength(1)
+    expect(app2.eventCalls[0]).toMatchObject({ sessionId: att2.sessionId, event: 'compacted', source: 'auto' })
+
+    // 2. Command validation guards
+    expect((await postJson(cb1.commandUrl, null, { command: 'compact' })).status).toBe(401)
+    expect((await postJson(cb1.commandUrl, 'wrong-token', { command: 'compact' })).status).toBe(401)
+    expect((await postJson(cb1.commandUrl, cb1.sendToken, { command: 'shell_exec' })).status).toBe(400)
+    expect((await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact', warnAgent: 'yes' })).status).toBe(400)
+    expect((await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact', warnText: 123 })).status).toBe(400)
+
+    // 3. Unsupported CLI returns 501
+    mgrA.tools.set('tab-1', { id: 'custom-cli', name: 'Custom CLI' } as CliTool)
+    const unsupported = await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })
+    expect(unsupported.status).toBe(501)
+    expect(unsupported.json).toMatchObject({ ok: false, command: 'compact', status: 'unsupported' })
+    mgrA.tools.set('tab-1', { id: 'claude-code', name: 'Claude Code', compactCommand: () => '/compact' } as CliTool)
+
+    // 4. Draft conflict returns 409
+    activity.setDraft('tab-1')
+    const draftConflict = await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })
+    expect(draftConflict.status).toBe(409)
+    expect(draftConflict.json).toMatchObject({ ok: false, command: 'compact', status: 'rejected' })
+    activity.clearDraft('tab-1')
+
+    // 5. Immediate compact (warnAgent: false) submits /compact and upgrades detected source to "app"
+    const immediate = await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })
+    expect(immediate.status).toBe(200)
+    expect(immediate.json).toEqual({ ok: true, command: 'compact', status: 'delivered', phase: 'compacting' })
+    expect(mgrA.submitted).toEqual([{ tabId: 'tab-1', text: '/compact' }])
+
+    // Concurrent compact while in progress returns 409
+    const concurrent = await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })
+    expect(concurrent.status).toBe(409)
+
+    // CLI reports compaction finished (e.g. transcript says "manual") -> AIDE reports source: "app"
+    activity.emitCompacted('tab-1', 'manual')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(app1.eventCalls).toHaveLength(2)
+    expect(app1.eventCalls[1]).toMatchObject({
+      sessionId: att1.sessionId,
+      event: 'compacted',
+      source: 'app'
+    })
+
+    // 6. Idle settle releases lock without emitting false compacted event if /compact was cancelled/no-op
+    const noopCompact = await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })
+    expect(noopCompact.status).toBe(200)
+    activity.setBusy('tab-1')
+    activity.setIdle('tab-1')
+    await new Promise((r) => setTimeout(r, 70))
+    expect(app1.eventCalls).toHaveLength(2) // no false compacted event
+    // Lock is released, so another command can proceed (check via draft conflict instead of running)
+    activity.setDraft('tab-1')
+    expect((await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })).json.error).toContain('unsent text')
+    activity.clearDraft('tab-1')
+
+    // 7. Closed tab returns 410 and revokes token
+    mgrA.removeTab('tab-1')
+    const gone = await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })
+    expect(gone.status).toBe(410)
+    expect((await postJson(cb1.commandUrl, cb1.sendToken, { command: 'compact' })).status).toBe(401)
+  })
+
+  it('orchestrates graceful two-phase compact (warnAgent: true), handling idle, permission keys, user draft, timeout, and preempting auto-compact', async () => {
+    const app = await startMockApp('sec-two-phase')
+    app.healthOverride = { name: 'EnTeacher' }
+    cleanups.push(() => app.close())
+    writeManifest(runtimeDir, 'teacher', { id: 'teacher', name: 'EnTeacher', pid: 77777, baseUrl: app.baseUrl, secret: app.secret })
+
+    const att = await service.attachApp(projA, 'tab-1', 'teacher', false)
+    const cb = app.currentCallback!
+
+    // 1. Happy path with custom warnText (ANSI stripped) + single permission hotkey while busy
+    const res1 = await postJson(cb.commandUrl, cb.sendToken, {
+      command: 'compact',
+      warnAgent: true,
+      warnText: 'Save \x1b[32mlesson\x1b[0m state now.'
+    })
+    expect(res1.status).toBe(202)
+    expect(res1.json).toEqual({ ok: true, command: 'compact', status: 'scheduled', phase: 'warning' })
+    expect(mgrA.submitted).toHaveLength(1)
+    expect(mgrA.submitted[0].text).toBe('[App: EnTeacher (teacher) — Compact Notice]:\nSave lesson state now.')
+
+    // Simulate agent running turn and user pressing single permission hotkey "1" (must NOT cancel!)
+    activity.setBusy('tab-1')
+    activity.setDraft('tab-1', true)
+    expect(app.eventCalls).toHaveLength(0)
+
+    // Agent finishes warning turn -> idle triggers phase 2 (/compact)
+    activity.setIdle('tab-1')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mgrA.submitted).toHaveLength(2)
+    expect(mgrA.submitted[1]).toEqual({ tabId: 'tab-1', text: '/compact' })
+
+    // Compaction completes -> app receives compacted with source: "app"
+    activity.emitCompacted('tab-1', 'manual')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(app.eventCalls).toHaveLength(1)
+    expect(app.eventCalls[0]).toMatchObject({ sessionId: att.sessionId, event: 'compacted', source: 'app' })
+
+    // 2. User typing a real draft during warning phase cancels scheduled compact
+    const res2 = await postJson(cb.commandUrl, cb.sendToken, { command: 'compact', warnAgent: true })
+    expect(res2.status).toBe(202)
+    expect(mgrA.submitted[2].text).toContain('Context compaction is about to run.')
+    activity.setBusy('tab-1')
+    activity.setDraft('tab-1', false)
+    await new Promise((r) => setTimeout(r, 30))
+    expect(app.eventCalls).toHaveLength(2)
+    expect(app.eventCalls[1]).toMatchObject({
+      sessionId: att.sessionId,
+      event: 'compact_cancelled',
+      reason: 'user_draft'
+    })
+    activity.clearDraft('tab-1')
+    activity.setIdle('tab-1')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mgrA.submitted).toHaveLength(3) // /compact was NOT sent
+
+    // 3. Warning timeout cancels scheduled compact
+    const res3 = await postJson(cb.commandUrl, cb.sendToken, { command: 'compact', warnAgent: true })
+    expect(res3.status).toBe(202)
+    activity.setBusy('tab-1')
+    await new Promise((r) => setTimeout(r, 120)) // exceeds compactWarnTimeoutMs (80ms)
+    expect(app.eventCalls).toHaveLength(3)
+    expect(app.eventCalls[2]).toMatchObject({
+      sessionId: att.sessionId,
+      event: 'compact_cancelled',
+      reason: 'timeout'
+    })
+    activity.setIdle('tab-1')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mgrA.submitted).toHaveLength(4) // /compact was NOT sent
+
+    // 4. Auto-compaction during warning phase preempts phase 2 (no double compact)
+    const res4 = await postJson(cb.commandUrl, cb.sendToken, { command: 'compact', warnAgent: true })
+    expect(res4.status).toBe(202)
+    activity.setBusy('tab-1')
+    activity.emitCompacted('tab-1', 'auto')
+    await new Promise((r) => setTimeout(r, 30))
+    expect(app.eventCalls).toHaveLength(4)
+    expect(app.eventCalls[3]).toMatchObject({
+      sessionId: att.sessionId,
+      event: 'compacted',
+      source: 'auto'
+    })
+    activity.setIdle('tab-1')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mgrA.submitted).toHaveLength(5) // no duplicate /compact
   })
 })

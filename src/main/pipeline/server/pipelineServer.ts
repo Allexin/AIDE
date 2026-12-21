@@ -10,7 +10,7 @@ import { validateAgainstSchema } from '../engine/schema'
 import type { JsonSchema } from '../engine/types'
 import type { ResultTool } from '../headless/types'
 import type { AgentDeliverRequest, AgentInfo, AgentSendResult } from '../../agents/agentMessaging'
-import type { AppIncomingSendResult } from '../../apps/appEndpoints'
+import type { AppIncomingCommandResult, AppIncomingSendResult } from '../../apps/appEndpoints'
 import { pruneStaleRuntimes, removeAllProjectRuntimes, removeProjectRuntime, writeProjectRuntime } from './runtimeFiles'
 
 /**
@@ -43,6 +43,8 @@ export interface PipelineServerOptions {
   }
   /** Reverse channel for attached external apps (POST /apps/send with Bearer sendToken). */
   appSendHandler?: (authHeader: string | undefined, rawBody: string) => Promise<AppIncomingSendResult>
+  /** Whitelisted control command channel for attached external apps (POST /apps/command with Bearer sendToken). */
+  appCommandHandler?: (authHeader: string | undefined, rawBody: string) => Promise<AppIncomingCommandResult>
 }
 
 /** MCP server name of a step's result channel. */
@@ -212,6 +214,10 @@ export class PipelineServer {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       if (req.method === 'POST' && url.pathname === '/apps/send') {
         await this.handleAppSend(req, res)
+        return
+      }
+      if (req.method === 'POST' && url.pathname === '/apps/command') {
+        await this.handleAppCommand(req, res)
         return
       }
       const projectPath = this.authorized(req)
@@ -443,7 +449,18 @@ export class PipelineServer {
   }
 
   private async handleAppSend(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const handler = this.options?.appSendHandler
+    await this.handleAppCallback(req, res, this.options?.appSendHandler)
+  }
+
+  private async handleAppCommand(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    await this.handleAppCallback(req, res, this.options?.appCommandHandler)
+  }
+
+  private async handleAppCallback(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    handler: ((authHeader: string | undefined, rawBody: string) => Promise<{ httpStatus: number; body: unknown }>) | undefined
+  ): Promise<void> {
     if (!handler) {
       res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'External app endpoint is not available.' }))
       return

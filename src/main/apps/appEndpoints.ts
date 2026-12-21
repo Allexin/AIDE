@@ -9,7 +9,7 @@ import {
   sanitizeRemoteTerminalText,
   type AgentPtyManager
 } from '../agents/agentMessaging'
-import { tabActivity } from '../pty/tabActivity'
+import { tabActivity, type CompactionSource } from '../pty/tabActivity'
 
 /**
  * External App Access Points (docs/external-app-access-points.md).
@@ -32,8 +32,14 @@ const CALL_TIMEOUT_MS = 30_000
 const DETACH_TIMEOUT_MS = 2000
 const SHUTDOWN_DETACH_TIMEOUT_MS = 500
 const STATUS_TIMEOUT_MS = 1000
+const EVENT_TIMEOUT_MS = 1000
+const DEFAULT_COMPACT_WARN_TIMEOUT_MS = 120_000
+const DEFAULT_COMPACT_EXECUTION_TIMEOUT_MS = 180_000
+const DEFAULT_COMPACT_IDLE_SETTLE_MS = 3000
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 const MAX_INCOMING_TEXT_CHARS = 64 * 1024
+const DEFAULT_COMPACT_WARN_TEXT =
+  'Context compaction is about to run. Please save any important state or data now so you can continue smoothly after compaction.'
 
 export interface AppManifest {
   version: number
@@ -103,13 +109,34 @@ export interface AppIncomingSendResult {
   }
 }
 
+export type AppCommandName = 'compact'
+
+export type CompactCancelReason = 'user_draft' | 'timeout' | 'unsupported'
+
+export interface AppIncomingCommandResult {
+  httpStatus: number
+  body: {
+    ok: boolean
+    command?: AppCommandName
+    status?: 'delivered' | 'scheduled' | 'rejected' | 'unsupported' | 'failed'
+    phase?: 'warning' | 'compacting'
+    reason?: string
+    error?: string
+  }
+}
+
 export type DetachReason = 'detached' | 'tab_closed' | 'force_reattach' | 'aide_shutdown'
 
 export interface AppActivitySource {
   isIdle(tabId: string): boolean
   hasUserDraft(tabId: string): boolean
+  isSingleBusyKeyDraft?(tabId: string): boolean
   on(event: 'idle' | 'busy' | 'forget' | 'draft-cleared', listener: (tabId: string) => void): unknown
+  on(event: 'draft-changed', listener: (tabId: string, hasDraft: boolean) => void): unknown
+  on(event: 'compacted', listener: (tabId: string, source: CompactionSource) => void): unknown
   off(event: 'idle' | 'busy' | 'forget' | 'draft-cleared', listener: (tabId: string) => void): unknown
+  off(event: 'draft-changed', listener: (tabId: string, hasDraft: boolean) => void): unknown
+  off(event: 'compacted', listener: (tabId: string, source: CompactionSource) => void): unknown
 }
 
 export interface AppEndpointDeps {
@@ -119,6 +146,10 @@ export interface AppEndpointDeps {
   activity?: AppActivitySource
   isAlive?: (pid: number) => boolean
   httpRequest?: AppHttpRequestFn
+  /** Optional safety-bound overrides (primarily for fast unit tests). */
+  compactWarnTimeoutMs?: number
+  compactExecutionTimeoutMs?: number
+  compactIdleSettleMs?: number
 }
 
 export type AppHttpRequestFn = (
@@ -160,6 +191,19 @@ interface Attachment {
   agentId: string
   agentTitle: string
   agentTool: string
+}
+
+interface ActiveCompact {
+  tabId: string
+  appId: string
+  sessionId: string
+  projectPath: string
+  phase: 'warning' | 'compacting'
+  /** Guards against stale idle notifications arriving while phase-1 paste is still echoing. */
+  warningSubmitted: boolean
+  warnTimer: ReturnType<typeof setTimeout> | null
+  execTimer: ReturnType<typeof setTimeout> | null
+  idleSettleTimer: ReturnType<typeof setTimeout> | null
 }
 
 function defaultIsAlive(pid: number): boolean {
@@ -385,41 +429,74 @@ export class AppEndpointService {
   private readonly byToken = new Map<string, Attachment>()
   /** Queued app messages for tabs that are still starting. */
   private readonly pending = new Map<string, { projectPath: string; messages: string[] }>()
+  /** Active app-initiated compact operations indexed by tabId. */
+  private readonly activeCompacts = new Map<string, ActiveCompact>()
 
   private readonly activity: AppActivitySource
   private readonly isAlive: (pid: number) => boolean
   private readonly request: AppHttpRequestFn
+  private readonly compactWarnTimeoutMs: number
+  private readonly compactExecutionTimeoutMs: number
+  private readonly compactIdleSettleMs: number
 
   constructor(private readonly deps: AppEndpointDeps) {
     this.activity = deps.activity ?? tabActivity
     this.isAlive = deps.isAlive ?? defaultIsAlive
     this.request = deps.httpRequest ?? defaultAppHttpRequest
+    this.compactWarnTimeoutMs = deps.compactWarnTimeoutMs ?? DEFAULT_COMPACT_WARN_TIMEOUT_MS
+    this.compactExecutionTimeoutMs = deps.compactExecutionTimeoutMs ?? DEFAULT_COMPACT_EXECUTION_TIMEOUT_MS
+    this.compactIdleSettleMs = deps.compactIdleSettleMs ?? DEFAULT_COMPACT_IDLE_SETTLE_MS
   }
 
-  /** Subscribe to tab activity events for auto-detach, queue flush, and status push. */
+  /** Subscribe to tab activity events for auto-detach, queue flush, status push, and compaction lifecycle. */
   attach(): () => void {
     const onIdle = (tabId: string): void => {
       void this.flush(tabId)
       this.pushStatusForTab(tabId, 'idle')
+      void this.handleTabIdleForCompact(tabId)
     }
     const onBusy = (tabId: string): void => {
       this.pushStatusForTab(tabId, 'busy')
+      const active = this.activeCompacts.get(tabId)
+      if (active?.phase === 'compacting' && active.idleSettleTimer) {
+        clearTimeout(active.idleSettleTimer)
+        active.idleSettleTimer = null
+      }
     }
     const onDraftCleared = (tabId: string): void => {
       void this.flush(tabId)
     }
+    const onDraftChanged = (tabId: string, hasDraft: boolean): void => {
+      if (!hasDraft) return
+      const active = this.activeCompacts.get(tabId)
+      if (
+        active?.phase === 'warning' &&
+        active.warningSubmitted &&
+        !this.activity.isSingleBusyKeyDraft?.(tabId)
+      ) {
+        this.cancelScheduledCompact(tabId, 'user_draft', true)
+      }
+    }
+    const onCompacted = (tabId: string, detectedSource: CompactionSource): void => {
+      this.handleTabCompacted(tabId, detectedSource)
+    }
     const onForget = (tabId: string): void => {
+      this.clearActiveCompact(tabId)
       this.pending.delete(tabId)
       void this.detachTab(tabId, 'tab_closed')
     }
     this.activity.on('idle', onIdle)
     this.activity.on('busy', onBusy)
     this.activity.on('draft-cleared', onDraftCleared)
+    this.activity.on('draft-changed', onDraftChanged)
+    this.activity.on('compacted', onCompacted)
     this.activity.on('forget', onForget)
     return () => {
       this.activity.off('idle', onIdle)
       this.activity.off('busy', onBusy)
       this.activity.off('draft-cleared', onDraftCleared)
+      this.activity.off('draft-changed', onDraftChanged)
+      this.activity.off('compacted', onCompacted)
       this.activity.off('forget', onForget)
     }
   }
@@ -530,6 +607,7 @@ export class AppEndpointService {
     const sessionId = isSameOwner ? existingLocal.sessionId : randomUUID()
     const sendToken = isSameOwner ? existingLocal.sendToken : randomBytes(32).toString('hex')
     const sendUrl = `http://127.0.0.1:${port}/apps/send`
+    const commandUrl = `http://127.0.0.1:${port}/apps/command`
 
     const nextAttachment: Attachment = {
       appId,
@@ -574,6 +652,7 @@ export class AppEndpointService {
           },
           callback: {
             sendUrl,
+            commandUrl,
             sendToken
           }
         },
@@ -758,6 +837,155 @@ export class AppEndpointService {
     }
   }
 
+  /** Handle `POST /apps/command` from an attached external app (whitelisted control commands). */
+  async handleIncomingCommand(authHeader: string | undefined, rawBody: string): Promise<AppIncomingCommandResult> {
+    const token = extractBearerToken(authHeader)
+    if (!token) {
+      return { httpStatus: 401, body: { ok: false, error: 'Missing Authorization Bearer token.' } }
+    }
+    const attachment = this.findAttachmentByToken(token)
+    if (!attachment) {
+      return { httpStatus: 401, body: { ok: false, error: 'Invalid or revoked token.' } }
+    }
+
+    const parsed = parseJsonSafe(rawBody)
+    if (!parsed) {
+      return { httpStatus: 400, body: { ok: false, error: 'Request body must be a JSON object.' } }
+    }
+    if (typeof parsed.command !== 'string' || !parsed.command.trim()) {
+      return { httpStatus: 400, body: { ok: false, error: '"command" must be a non-empty string.' } }
+    }
+    const command = parsed.command.trim()
+    if (command !== 'compact') {
+      return {
+        httpStatus: 400,
+        body: { ok: false, error: `Unsupported command "${command}". Supported commands: compact.` }
+      }
+    }
+    if (parsed.warnAgent !== undefined && typeof parsed.warnAgent !== 'boolean') {
+      return { httpStatus: 400, body: { ok: false, command, error: '"warnAgent" must be a boolean.' } }
+    }
+    if (parsed.warnText !== undefined && typeof parsed.warnText !== 'string') {
+      return { httpStatus: 400, body: { ok: false, command, error: '"warnText" must be a string.' } }
+    }
+    if (typeof parsed.warnText === 'string' && parsed.warnText.length > MAX_INCOMING_TEXT_CHARS) {
+      return {
+        httpStatus: 400,
+        body: { ok: false, command, error: `"warnText" exceeds maximum length of ${MAX_INCOMING_TEXT_CHARS} characters.` }
+      }
+    }
+
+    const mgr = this.findManagerByPath(attachment.projectPath)
+    const tab = mgr?.getTabs().find((t) => t.tabId === attachment.tabId)
+    if (!mgr || !tab) {
+      this.removeAttachment(attachment)
+      return { httpStatus: 410, body: { ok: false, command, status: 'failed', error: 'Attached agent tab is closed.' } }
+    }
+
+    const tool = mgr.getTabTool(attachment.tabId)
+    const compactCmd = tool?.compactCommand?.()
+    if (!compactCmd) {
+      return {
+        httpStatus: 501,
+        body: {
+          ok: false,
+          command,
+          status: 'unsupported',
+          error: `CLI "${tab.toolName}" does not support the "compact" command.`
+        }
+      }
+    }
+
+    if (!mgr.isTabReady(attachment.tabId)) {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          command,
+          status: 'rejected',
+          error: 'Attached agent tab is still starting. Retry once ready.'
+        }
+      }
+    }
+
+    if (this.activity.hasUserDraft(attachment.tabId)) {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          command,
+          status: 'rejected',
+          error: 'The target tab has unsent text in its input box. Wait for the user to finish first.'
+        }
+      }
+    }
+
+    if (this.activeCompacts.has(attachment.tabId)) {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          command,
+          status: 'rejected',
+          error: 'A compact operation is already in progress for this tab.'
+        }
+      }
+    }
+
+    const warnAgent = parsed.warnAgent === true
+    if (!warnAgent) {
+      const active = this.startCompactingPhase(attachment)
+      const sent = await mgr.submitText(attachment.tabId, compactCmd)
+      if (!sent) {
+        if (this.activeCompacts.get(attachment.tabId) === active) this.clearActiveCompact(attachment.tabId)
+        this.removeAttachment(attachment)
+        return { httpStatus: 410, body: { ok: false, command, status: 'failed', error: 'Attached agent tab is closed.' } }
+      }
+      logEvent('app-endpoint-compact-started', { appId: attachment.appId, tabId: attachment.tabId, warnAgent: false })
+      return {
+        httpStatus: 200,
+        body: { ok: true, command, status: 'delivered', phase: 'compacting' }
+      }
+    }
+
+    const customWarn = typeof parsed.warnText === 'string' ? sanitizeRemoteTerminalText(parsed.warnText).trim() : ''
+    const warnBody = customWarn || DEFAULT_COMPACT_WARN_TEXT
+    const formattedWarn = formatAppMessage(attachment.appName, attachment.appId, warnBody, 'Compact Notice')
+
+    const active: ActiveCompact = {
+      tabId: attachment.tabId,
+      appId: attachment.appId,
+      sessionId: attachment.sessionId,
+      projectPath: attachment.projectPath,
+      phase: 'warning',
+      warningSubmitted: false,
+      warnTimer: null,
+      execTimer: null,
+      idleSettleTimer: null
+    }
+    active.warnTimer = setTimeout(() => {
+      if (this.activeCompacts.get(attachment.tabId) === active) {
+        this.cancelScheduledCompact(attachment.tabId, 'timeout', true)
+      }
+    }, this.compactWarnTimeoutMs)
+    this.activeCompacts.set(attachment.tabId, active)
+
+    const sent = await mgr.submitText(attachment.tabId, formattedWarn)
+    if (!sent) {
+      if (this.activeCompacts.get(attachment.tabId) === active) this.clearActiveCompact(attachment.tabId)
+      this.removeAttachment(attachment)
+      return { httpStatus: 410, body: { ok: false, command, status: 'failed', error: 'Attached agent tab is closed.' } }
+    }
+    if (this.activeCompacts.get(attachment.tabId) === active) {
+      active.warningSubmitted = true
+    }
+    logEvent('app-endpoint-compact-started', { appId: attachment.appId, tabId: attachment.tabId, warnAgent: true })
+    return {
+      httpStatus: 202,
+      body: { ok: true, command, status: 'scheduled', phase: 'warning' }
+    }
+  }
+
   /** Detach all apps attached to a specific tab (called on tab close). */
   async detachTab(tabId: string, reason: DetachReason = 'tab_closed'): Promise<void> {
     const owned = [...this.byApp.values()].filter((a) => a.tabId === tabId)
@@ -779,6 +1007,9 @@ export class AppEndpointService {
 
   /** Detach all active apps cleanly on AIDE shutdown. */
   async shutdown(): Promise<void> {
+    for (const tabId of [...this.activeCompacts.keys()]) {
+      this.clearActiveCompact(tabId)
+    }
     const all = [...this.byApp.values()]
     this.byApp.clear()
     this.byToken.clear()
@@ -867,6 +1098,10 @@ export class AppEndpointService {
   }
 
   private removeAttachment(attachment: Attachment): void {
+    const active = this.activeCompacts.get(attachment.tabId)
+    if (active && active.sessionId === attachment.sessionId && active.phase === 'warning') {
+      this.clearActiveCompact(attachment.tabId)
+    }
     if (this.byApp.get(attachment.appId) === attachment) {
       this.byApp.delete(attachment.appId)
     }
@@ -904,6 +1139,148 @@ export class AppEndpointService {
         STATUS_TIMEOUT_MS
       ).catch(() => {
         // Optional endpoint on the app side: ignore 404/network errors silently.
+      })
+    }
+  }
+
+  private pushEventToAttachment(attachment: Attachment, payload: Record<string, unknown>): void {
+    void this.request(
+      attachment.baseUrl,
+      attachment.secret,
+      'POST',
+      '/aide/event',
+      { sessionId: attachment.sessionId, ...payload },
+      EVENT_TIMEOUT_MS
+    ).catch(() => {
+      // Optional endpoint on the app side: ignore 404/network errors silently.
+    })
+  }
+
+  private startCompactingPhase(attachment: Attachment): ActiveCompact {
+    const active: ActiveCompact = {
+      tabId: attachment.tabId,
+      appId: attachment.appId,
+      sessionId: attachment.sessionId,
+      projectPath: attachment.projectPath,
+      phase: 'compacting',
+      warningSubmitted: true,
+      warnTimer: null,
+      execTimer: null,
+      idleSettleTimer: null
+    }
+    active.execTimer = setTimeout(() => {
+      if (this.activeCompacts.get(attachment.tabId) === active) {
+        this.clearActiveCompact(attachment.tabId)
+      }
+    }, this.compactExecutionTimeoutMs)
+    this.activeCompacts.set(attachment.tabId, active)
+    return active
+  }
+
+  private clearActiveCompact(tabId: string): ActiveCompact | undefined {
+    const active = this.activeCompacts.get(tabId)
+    if (!active) return undefined
+    if (active.warnTimer) clearTimeout(active.warnTimer)
+    if (active.execTimer) clearTimeout(active.execTimer)
+    if (active.idleSettleTimer) clearTimeout(active.idleSettleTimer)
+    this.activeCompacts.delete(tabId)
+    return active
+  }
+
+  private cancelScheduledCompact(tabId: string, reason: CompactCancelReason, notifyApp: boolean): void {
+    const active = this.clearActiveCompact(tabId)
+    if (!active) return
+    logEvent('app-endpoint-compact-cancelled', { appId: active.appId, tabId, phase: active.phase, reason })
+    if (!notifyApp) return
+    const attachment = this.byApp.get(active.appId)
+    if (attachment && attachment.sessionId === active.sessionId) {
+      this.pushEventToAttachment(attachment, {
+        event: 'compact_cancelled',
+        reason,
+        timestamp: new Date().toISOString()
+      })
+    }
+  }
+
+  private async handleTabIdleForCompact(tabId: string): Promise<void> {
+    const active = this.activeCompacts.get(tabId)
+    if (!active) return
+
+    if (active.phase === 'warning') {
+      if (!active.warningSubmitted) return
+      if (this.activity.hasUserDraft(tabId)) {
+        this.cancelScheduledCompact(tabId, 'user_draft', true)
+        return
+      }
+      const mgr = this.findManagerByPath(active.projectPath)
+      if (!mgr || !mgr.getTabs().some((t) => t.tabId === tabId)) {
+        this.clearActiveCompact(tabId)
+        return
+      }
+      const compactCmd = mgr.getTabTool(tabId)?.compactCommand?.()
+      if (!compactCmd) {
+        this.cancelScheduledCompact(tabId, 'unsupported', true)
+        return
+      }
+
+      if (active.warnTimer) {
+        clearTimeout(active.warnTimer)
+        active.warnTimer = null
+      }
+      active.phase = 'compacting'
+      active.execTimer = setTimeout(() => {
+        if (this.activeCompacts.get(tabId) === active) {
+          this.clearActiveCompact(tabId)
+        }
+      }, this.compactExecutionTimeoutMs)
+
+      try {
+        const sent = await mgr.submitText(tabId, compactCmd)
+        if (!sent && this.activeCompacts.get(tabId) === active) {
+          this.clearActiveCompact(tabId)
+        }
+      } catch (err) {
+        logEvent('app-endpoint-compact-submit-failed', { tabId, message: err instanceof Error ? err.message : String(err) }, 'warn')
+        if (this.activeCompacts.get(tabId) === active) {
+          this.clearActiveCompact(tabId)
+        }
+      }
+      return
+    }
+
+    // phase === 'compacting': if the CLI returned to idle without emitting a compacted
+    // signal (e.g. user cancelled /compact or conversation had nothing to compact),
+    // release the in-progress lock after a brief settle window without sending a false event.
+    if (active.idleSettleTimer) clearTimeout(active.idleSettleTimer)
+    active.idleSettleTimer = setTimeout(() => {
+      if (this.activeCompacts.get(tabId) === active) {
+        this.clearActiveCompact(tabId)
+      }
+    }, this.compactIdleSettleMs)
+  }
+
+  private handleTabCompacted(tabId: string, detectedSource: CompactionSource): void {
+    const active = this.activeCompacts.get(tabId)
+    let source: CompactionSource = detectedSource
+    if (active) {
+      if (active.phase === 'compacting') {
+        source = 'app'
+      }
+      // Whether phase was 'compacting' (expected completion) or 'warning' (auto/manual
+      // compaction preempted phase 2), clear the pending compact state so we never double-compact.
+      this.clearActiveCompact(tabId)
+    }
+
+    const owned = [...this.byApp.values()].filter((a) => a.tabId === tabId)
+    if (owned.length === 0) return
+
+    const timestamp = new Date().toISOString()
+    logEvent('app-endpoint-compacted', { tabId, source, apps: owned.length })
+    for (const attachment of owned) {
+      this.pushEventToAttachment(attachment, {
+        event: 'compacted',
+        source,
+        timestamp
       })
     }
   }

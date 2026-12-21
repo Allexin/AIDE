@@ -52,6 +52,7 @@ interface InactivityState {
 }
 interface OpenCodeHookState {
   sessionId: string | null
+  status: string
   busy: boolean
   attention: boolean
 }
@@ -198,6 +199,10 @@ export const openCodeTool: CliTool = {
     const payload = binding.payload
     if (!payload) return
 
+    const status =
+      typeof payload.status === 'string' && payload.status.length > 0
+        ? payload.status
+        : (payload.busy === true ? 'busy' : 'idle')
     const busy =
       payload.busy === true ||
       (typeof payload.status === 'string' && payload.status.length > 0 && payload.status !== 'idle')
@@ -206,9 +211,17 @@ export const openCodeTool: CliTool = {
     const prev = hookStateByTab.get(binding.tabId)
     hookStateByTab.set(binding.tabId, {
       sessionId: binding.sessionId,
+      status,
       busy,
       attention
     })
+
+    if (
+      payload.compacted === true ||
+      (!!prev && prev.sessionId === binding.sessionId && prev.status === 'compacting' && status === 'idle')
+    ) {
+      tabActivity.markCompacted(binding.tabId, 'unknown')
+    }
 
     // Only signal completion when the same session finishes a turn (not when
     // switching tabs from a busy session to a different idle session) or when
@@ -228,6 +241,10 @@ export const openCodeTool: CliTool = {
 
   newSessionCommand(): string {
     return 'opencode --standalone'
+  },
+
+  compactCommand(): string {
+    return '/compact'
   },
 
   resumeCommand(sessionId: string): string {

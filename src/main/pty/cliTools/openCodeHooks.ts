@@ -102,7 +102,23 @@ export default Plugin.define({
     sync()
     const removeHome = ctx.ui?.slot?.({ append: "home.footer.status", render: () => { sync(); return null } })
     const removePrompt = ctx.ui?.slot?.({ append: "prompt.footer.status", render: () => { sync(); return null } })
-    const stopListen = ctx.data?.listen?.(() => sync())
+    const stopListen = ctx.data?.listen?.((ev) => {
+      if (ev && (ev.type === "session.compacted" || ev.type === "compaction")) {
+        try {
+          const route = ctx.ui?.router?.current?.()
+          const sid = route && route.type === "session" && typeof route.sessionID === "string" && route.sessionID
+            ? route.sessionID
+            : null
+          fetch(hookUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session_id: sid, status: "idle", busy: false, attention: false, compacted: true }),
+            signal: AbortSignal.timeout(2000),
+          }).catch(() => {})
+        } catch {}
+      }
+      sync()
+    })
 
     return () => {
       try { stopListen?.() } catch {}

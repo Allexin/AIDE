@@ -13,7 +13,7 @@ import { homedir } from 'os'
 import { findExecutable, listProcesses } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import { dirname, join } from 'path'
-import type { CliTool, CliSession, SettingsField, HistoryEntry, UsageInfo, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
+import type { CliTool, CliSession, CompactionSource, SettingsField, HistoryEntry, UsageInfo, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
 import { shellLiteral } from './launchFiles'
 import { AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
 import { CODEX_SESSION_CONTEXT_TOOL } from '../../pipeline/mcp/tools'
@@ -294,6 +294,10 @@ export const codexTool: CliTool = {
     return '/exit'
   },
 
+  compactCommand(): string {
+    return '/compact'
+  },
+
   interactiveSubmitSequence(): string {
     return '\r'
   },
@@ -379,6 +383,34 @@ export const codexTool: CliTool = {
     return entry.blocks
       .filter((block): block is { type: 'thinking'; thinking: string } => block.type === 'thinking')
       .map((block) => block.thinking)
+  },
+
+  parseCompactionLine(line: string, prevLine?: string): CompactionSource | null {
+    try {
+      const obj = JSON.parse(line) as { type?: unknown; payload?: Record<string, unknown> }
+      const isCompacted =
+        obj.type === 'compacted' ||
+        (obj.type === 'event_msg' && obj.payload?.type === 'context_compacted')
+      if (!isCompacted) return null
+      const trigger = obj.payload?.trigger
+      if (trigger === 'manual' || trigger === 'auto') return trigger
+      if (prevLine) {
+        try {
+          const prev = JSON.parse(prevLine) as { type?: unknown; payload?: Record<string, unknown> }
+          if (
+            prev.type === 'event_msg' &&
+            prev.payload?.type === 'user_message' &&
+            typeof prev.payload.message === 'string' &&
+            /^\/compact(?:\s|$)/i.test(prev.payload.message.trim())
+          ) {
+            return 'manual'
+          }
+        } catch { /* ignore malformed prevLine */ }
+      }
+      return 'unknown'
+    } catch {
+      return null
+    }
   },
 
   detectTitleEvent(tabId: string, prevTitle: string | null, newTitle: string): void {

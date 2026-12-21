@@ -3,6 +3,7 @@ import type { FSWatcher } from 'fs'
 import type { BrowserWindow } from 'electron'
 import type { CliTool } from '../pty/cliTools/types'
 import type { HistoryBlock } from '../pty/cliTools/types'
+import { tabActivity } from '../pty/tabActivity'
 
 interface TabState {
   sessionId: string
@@ -10,6 +11,8 @@ interface TabState {
   tool: CliTool
   blocks: string[]    // thinking texts in order
   offset: number      // byte offset read so far
+  lastLine?: string   // preceding non-empty JSONL line for compaction source classification
+  bootstrapped: boolean
   watcher: FSWatcher | null
   unsubscribeHistory: (() => void) | null
 }
@@ -17,9 +20,15 @@ interface TabState {
 export class ThinkingWatcher {
   private readonly win: BrowserWindow
   private tabs = new Map<string, TabState>()
+  private readonly onTabIdle = (tabId: string): void => {
+    const state = this.tabs.get(tabId)
+    if (!state || !state.filePath || !state.bootstrapped) return
+    this.readNew(tabId, true)
+  }
 
   constructor(win: BrowserWindow) {
     this.win = win
+    tabActivity.on('idle', this.onTabIdle)
   }
 
   /** Start watching a session file. filePath comes from tool.getSessionFilePath().
@@ -56,6 +65,7 @@ export class ThinkingWatcher {
       tool,
       blocks: [],
       offset: 0,
+      bootstrapped: false,
       watcher: null,
       unsubscribeHistory: null
     }
@@ -78,20 +88,20 @@ export class ThinkingWatcher {
 
     if (!filePath) return
 
-    // Read whatever already exists in the file
-    this.readNew(tabId)
-
-    // Watch for appends
+    // Watch for appends. Read existing lines during bootstrap without firing live compaction events.
     if (existsSync(filePath)) {
+      this.readNew(tabId, false)
+      state.bootstrapped = true
       this.attachWatcher(tabId)
     } else {
-      // File may not exist yet (brand new session); poll until it appears
+      // File may not exist yet (brand new session); poll until it appears.
+      state.bootstrapped = true
       const interval = setInterval(() => {
         const s = this.tabs.get(tabId)
         if (!s) { clearInterval(interval); return }
         if (existsSync(s.filePath)) {
           clearInterval(interval)
-          this.readNew(tabId)
+          this.readNew(tabId, true)
           this.attachWatcher(tabId)
         }
       }, 500)
@@ -119,6 +129,7 @@ export class ThinkingWatcher {
   }
 
   disposeAll(): void {
+    tabActivity.off('idle', this.onTabIdle)
     for (const tabId of this.tabs.keys()) {
       this.stopWatching(tabId)
     }
@@ -132,14 +143,14 @@ export class ThinkingWatcher {
 
     try {
       state.watcher = watch(state.filePath, () => {
-        this.readNew(tabId)
+        this.readNew(tabId, true)
       })
     } catch {
       // File gone or permission issue — ignore
     }
   }
 
-  private readNew(tabId: string): void {
+  private readNew(tabId: string, emitCompaction: boolean): void {
     const state = this.tabs.get(tabId)
     if (!state || !existsSync(state.filePath)) return
 
@@ -166,11 +177,18 @@ export class ThinkingWatcher {
       for (const line of lines) {
         const trimmed = line.trim()
         if (!trimmed) continue
+        if (emitCompaction && state.tool.parseCompactionLine) {
+          const compactionSource = state.tool.parseCompactionLine(trimmed, state.lastLine)
+          if (compactionSource) {
+            tabActivity.markCompacted(tabId, compactionSource)
+          }
+        }
         const blocks = state.tool.parseThinkingBlocks?.(trimmed) ?? []
         if (blocks.length > 0) {
           state.blocks.push(...blocks)
           foundNew = true
         }
+        state.lastLine = trimmed
       }
 
       if (foundNew) {

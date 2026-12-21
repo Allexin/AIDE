@@ -185,6 +185,33 @@ describe('openCodeTool hook lifecycle', () => {
       })
       expect(tabActivity.isIdle(tabId)).toBe(true)
       expect(signals).toEqual(['completeAndWait', 'completeAndWait'])
+
+      // Compaction status transition (compacting -> idle) emits tabActivity 'compacted'
+      const compacted: string[] = []
+      const onCompacted = (id: string, source: string): void => {
+        if (id === tabId) compacted.push(source)
+      }
+      tabActivity.on('compacted', onCompacted)
+      try {
+        expect(openCodeTool.compactCommand?.()).toBe('/compact')
+        openCodeTool.onHookEvent?.({
+          tabId,
+          event: 'State',
+          sessionId: 'ses_2',
+          transcriptPath: null,
+          payload: { session_id: 'ses_2', status: 'compacting', busy: true, attention: false }
+        })
+        openCodeTool.onHookEvent?.({
+          tabId,
+          event: 'State',
+          sessionId: 'ses_2',
+          transcriptPath: null,
+          payload: { session_id: 'ses_2', status: 'idle', busy: false, attention: false }
+        })
+        expect(compacted).toEqual(['unknown'])
+      } finally {
+        tabActivity.off('compacted', onCompacted)
+      }
     } finally {
       openCodeTool.deregisterTab?.(tabId)
       tabActivity.forget(tabId)

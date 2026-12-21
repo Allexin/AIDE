@@ -19,6 +19,7 @@ import { shellLiteral } from './launchFiles'
 import { cleanupAntigravityTabSettings, writeAntigravityTabSettings } from './antigravityHooks'
 import { ANTIGRAVITY_MCP_CONFIG, syncAntigravityMcpConfig } from './antigravityMcp'
 import {
+  extractUserRequestText,
   getAntigravityTranscriptPath,
   listAntigravitySessions,
   parseAntigravityThinkingBlocks,
@@ -39,7 +40,7 @@ import {
 } from './antigravityUsage'
 import { tuiReadyForInput } from './startupHealth'
 import { tabActivity } from '../tabActivity'
-import type { CliSession, CliTool, HistoryEntry, LaunchAdditions, LaunchContext, SettingsField, TabReadyContext, UsageInfo } from './types'
+import type { CliSession, CliTool, CompactionSource, HistoryEntry, LaunchAdditions, LaunchContext, SettingsField, TabReadyContext, UsageInfo } from './types'
 
 const TOOL_ID = 'antigravity'
 const TOOL_NAME = 'Google Antigravity'
@@ -279,6 +280,10 @@ export const antigravityTool: CliTool = {
     return '/exit'
   },
 
+  compactCommand(): string {
+    return '/compact'
+  },
+
   interactiveSubmitSequence(): string {
     return '\r'
   },
@@ -467,6 +472,26 @@ export const antigravityTool: CliTool = {
 
   parseThinkingBlocks(line: string): string[] {
     return parseAntigravityThinkingBlocks(line)
+  },
+
+  parseCompactionLine(line: string, prevLine?: string): CompactionSource | null {
+    try {
+      const obj = JSON.parse(line) as { type?: unknown; status?: unknown }
+      if (obj.type !== 'CHECKPOINT') return null
+      if (typeof obj.status === 'string' && obj.status !== 'DONE') return null
+      if (prevLine) {
+        try {
+          const prev = JSON.parse(prevLine) as { type?: unknown; content?: unknown }
+          if (prev.type === 'USER_INPUT' && typeof prev.content === 'string') {
+            const req = extractUserRequestText(prev.content)
+            if (/^\/compact(?:\s|$)/i.test(req)) return 'manual'
+          }
+        } catch { /* ignore malformed prevLine */ }
+      }
+      return 'auto'
+    } catch {
+      return null
+    }
   },
 
   // ── Context insert ────────────────────────────────────────────────────────
