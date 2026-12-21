@@ -1,8 +1,14 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { dirname, join } from 'path'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { AIDE_WORK_INSTRUCTION, CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, codexDiscoveryCue, codexSessionContextText, codexSessionStartHookOutput, serverInstructions } from './tools'
 import { McpServer, type ToolContext } from './protocol'
 import { pipelineEvents } from '../events'
 import { logEvent } from '../../diagnostics'
+import { getProjectUserPath } from '../../config/projectUserData'
+import { ALL_FEATURES_ON } from '../../../shared/features'
+import type { RunReport } from '../engine/runner'
 
 vi.mock('../../diagnostics', () => ({ logEvent: vi.fn() }))
 
@@ -419,5 +425,181 @@ describe('MCP safety fixes (§3.1)', () => {
     const errRes = await tool.handler({ machineId: 'missing' }, ctx)
     expect(errRes.isError).toBe(true)
     expect(JSON.parse(errRes.text)).toMatchObject({ machineId: 'missing', ok: false, error: 'Unknown machine "missing".' })
+  })
+})
+
+describe('bounded reports and cached memory counters (§4.1)', () => {
+  const tempDirs: string[] = []
+  const makeTempProject = (): { projectPath: string; ctx: ToolContext } => {
+    const projectPath = mkdtempSync(join(tmpdir(), 'aide-tools-41-'))
+    tempDirs.push(projectPath)
+    return {
+      projectPath,
+      ctx: { projectPath, connectionId: 'c1', tabId: null, clientInfo: null }
+    }
+  }
+
+  const makeRunReport = (runId: string, overrides: Partial<RunReport> = {}): RunReport => ({
+    runId,
+    machine: { id: 'code-feature', name: 'Code feature' },
+    params: { taskSpec: 'SECRET_PARAM_SHOULD_BE_STRIPPED' },
+    result: 'success',
+    startedAt: '2026-12-21T10:00:00.000Z',
+    finishedAt: '2026-12-21T10:05:00.000Z',
+    startCommit: null,
+    costUsd: 0.12,
+    commits: [],
+    visits: [{ node: 'implement', visit: 1, outcome: 'pass', durationMs: 1000, costUsd: 0.12, error: null }],
+    loops: {},
+    summaries: [{ node: 'implement', visit: 1, summary: 'Done.' }],
+    nonBlockingFindings: [],
+    checks: [],
+    pipelineIssues: [],
+    amendments: [],
+    escalations: [],
+    ...overrides
+  })
+
+  afterEach(() => {
+    while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  })
+
+  it('pipeline_report defaults runId to active run, then latest run, or fails when none exist', async () => {
+    const { ctx } = makeTempProject()
+    let active: { runId: string } | null = { runId: 'run-active' }
+    let recent: Array<{ runId: string }> = [{ runId: 'run-latest' }, { runId: 'run-older' }]
+    const reports: Record<string, RunReport> = {
+      'run-active': makeRunReport('run-active'),
+      'run-latest': makeRunReport('run-latest')
+    }
+    const manager = {
+      activeRun: () => active,
+      runs: () => recent,
+      report: (_p: string, id: string) => reports[id] ?? null
+    }
+    const tool = buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager: manager as never }))
+      .find((t) => t.name === 'pipeline_report')!
+
+    // Active run takes precedence when runId omitted.
+    const activeRes = await tool.handler({}, ctx)
+    expect(activeRes.isError).toBeUndefined()
+    expect(JSON.parse(activeRes.text)).toMatchObject({ runId: 'run-active', durationMin: 5 })
+
+    // Falls back to latest run when no active run.
+    active = null
+    const latestRes = await tool.handler({}, ctx)
+    expect(latestRes.isError).toBeUndefined()
+    expect(JSON.parse(latestRes.text)).toMatchObject({ runId: 'run-latest' })
+
+    // Fails cleanly when no runs exist.
+    recent = []
+    const noneRes = await tool.handler({}, ctx)
+    expect(noneRes).toEqual({ text: 'No runs found.', isError: true })
+  })
+
+  it('pipeline_report validates pagination, strips params, pages and spills sanitized detail JSON via SpillStore', async () => {
+    const { projectPath, ctx } = makeTempProject()
+    const smallReport = makeRunReport('run-small')
+    const bigReport = makeRunReport('run-big', {
+      nonBlockingFindings: Array.from({ length: 40 }, (_, i) => `Finding ${i}: ${'F'.repeat(50)}`)
+    })
+    const manager = {
+      activeRun: () => null,
+      runs: () => [{ runId: 'run-big' }],
+      report: (_p: string, id: string) => (id === 'run-small' ? smallReport : id === 'run-big' ? bigReport : null)
+    }
+    const tool = buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager: manager as never }))
+      .find((t) => t.name === 'pipeline_report')!
+
+    // Pagination validation
+    expect((await tool.handler({ runId: 'run-small', detail: true, offset: -1 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ runId: 'run-small', detail: true, maxChars: 199 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ runId: 'run-small', detail: true, maxChars: 50_001 }, ctx)).isError).toBe(true)
+    expect((await tool.handler({ runId: '' }, ctx)).isError).toBe(true)
+
+    // Small detail fits inline -> returns sanitized full JSON directly with params stripped.
+    const inlineRes = await tool.handler({ runId: 'run-small', detail: true }, ctx)
+    expect(inlineRes.isError).toBeUndefined()
+    const inlineParsed = JSON.parse(inlineRes.text) as Record<string, unknown>
+    expect(inlineParsed.runId).toBe('run-small')
+    expect(inlineParsed.params).toBeUndefined()
+    expect(inlineRes.text).not.toContain('SECRET_PARAM_SHOULD_BE_STRIPPED')
+
+    // Large detail over maxChars -> pages serialized sanitized JSON and spills to SpillStore (not raw report.json).
+    const pagedRes = await tool.handler({ runId: 'run-big', detail: true, maxChars: 400 }, ctx)
+    expect(pagedRes.isError).toBeUndefined()
+    const paged = JSON.parse(pagedRes.text) as {
+      runId: string
+      machine: string
+      result: string
+      reportText: string
+      truncated: boolean
+      totalChars: number
+      offset: number
+      nextOffset: number | null
+      path: string
+    }
+    expect(paged).toMatchObject({
+      runId: 'run-big',
+      machine: 'code-feature',
+      result: 'success',
+      truncated: true,
+      offset: 0,
+      nextOffset: 400
+    })
+    expect(paged.reportText.length).toBe(400)
+    expect(paged.path).toContain(getProjectUserPath(projectPath, 'mcp-spill'))
+    expect(paged.path).not.toContain('report.json')
+    const spilled = JSON.parse(readFileSync(paged.path, 'utf8')) as Record<string, unknown>
+    expect(spilled.runId).toBe('run-big')
+    expect(spilled.params).toBeUndefined()
+    expect(JSON.stringify(spilled)).not.toContain('SECRET_PARAM_SHOULD_BE_STRIPPED')
+
+    // Non-fatal spill failure returns persistError without throwing.
+    const { projectPath: brokenProject, ctx: brokenCtx } = makeTempProject()
+    const spillRoot = getProjectUserPath(brokenProject, 'mcp-spill')
+    mkdirSync(dirname(spillRoot), { recursive: true })
+    writeFileSync(spillRoot, 'block-dir', 'utf8')
+    const fallbackRes = await tool.handler({ runId: 'run-big', detail: true, maxChars: 400 }, brokenCtx)
+    expect(fallbackRes.isError).toBeUndefined()
+    const fallback = JSON.parse(fallbackRes.text) as { reportText: string; path?: string; persistError?: string }
+    expect(fallback.reportText.length).toBe(400)
+    expect(fallback.path).toBeUndefined()
+    expect(typeof fallback.persistError).toBe('string')
+  })
+
+  it('surfaces non-zero cached memory counts in pipeline_hello and plan_status only when pipelines are enabled', async () => {
+    const { ctx } = makeTempProject()
+    let summary = { pendingCandidates: 0, openNotes: 0, staleLessons: 0 }
+    const cachedSummary = vi.fn(async () => ({ ...summary }))
+    const memory = { cachedSummary } as never
+    const plans = {
+      status: () => ({ id: 'p1', title: 'Plan', state: 'approved', revision: 1, active: true })
+    } as never
+
+    const callWith = async (toolName: string, features = ALL_FEATURES_ON) => {
+      const tool = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', memory, plans, features }))
+        .find((t) => t.name === toolName)!
+      return tool.handler({}, ctx)
+    }
+
+    // All zeros -> omitted from both pipeline_hello and plan_status.
+    const helloZero = await callWith('pipeline_hello')
+    expect(helloZero.text).not.toContain('Pipeline memory:')
+    const planZero = JSON.parse((await callWith('plan_status')).text) as Record<string, unknown>
+    expect(planZero.memory).toBeUndefined()
+
+    // Non-zero counts with pipelines enabled -> surfaced in both.
+    summary = { pendingCandidates: 2, openNotes: 1, staleLessons: 3 }
+    const helloNonZero = await callWith('pipeline_hello')
+    expect(helloNonZero.text).toContain('Pipeline memory: 2 pending candidates, 1 open note, 3 stale lessons (memory_proposals / memory_list).')
+    const planNonZero = JSON.parse((await callWith('plan_status')).text) as { memory?: typeof summary }
+    expect(planNonZero.memory).toEqual({ pendingCandidates: 2, openNotes: 1, staleLessons: 3 })
+
+    // Pipelines disabled -> plan_status omits memory and never calls cachedSummary.
+    cachedSummary.mockClear()
+    const planNoPipelines = JSON.parse((await callWith('plan_status', { ...ALL_FEATURES_ON, pipelines: false })).text) as Record<string, unknown>
+    expect(planNoPipelines.memory).toBeUndefined()
+    expect(cachedSummary).not.toHaveBeenCalled()
   })
 })

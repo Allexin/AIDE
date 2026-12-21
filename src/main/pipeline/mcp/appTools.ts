@@ -1,4 +1,5 @@
-import type { ToolContext, ToolDefinition } from './protocol'
+import type { ToolContext, ToolDefinition, ToolResult } from './protocol'
+import { SpillStore, type SpillWriteResult } from './spill'
 import type {
   AppAttachResult,
   AppCallResult,
@@ -8,11 +9,76 @@ import type {
 
 /** External App Access Points MCP tools (`app_list`, `app_attach`, `app_call`, `app_detach`). */
 
+export const APP_INLINE_MAX_CHARS = 32_000
+export const APP_ERROR_MAX_CHARS = 4_000
+const MAX_PERSIST_ERROR_CHARS = 500
+
 export interface AppToolEnvironment {
   list?: (projectPath: string, tabId: string | null) => Promise<AppEndpointInfo[]>
   attach?: (projectPath: string, tabId: string | null, id: string, force: boolean) => Promise<AppAttachResult>
   call?: (projectPath: string, tabId: string | null, action: string, args: Record<string, unknown>, appId?: string) => Promise<AppCallResult>
   detach?: (projectPath: string, tabId: string | null, appId?: string) => Promise<AppDetachResult>
+}
+
+function clipError(message: string, maxChars: number): string {
+  if (message.length <= maxChars) return message
+  return `${message.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+function buildTruncatedAppPayload(rawText: string, maxChars: number, spill: SpillWriteResult): string {
+  const location = spill.path !== null
+    ? { artifactPath: spill.path }
+    : { persistError: clipError(spill.persistError, MAX_PERSIST_ERROR_CHARS) }
+  const make = (previewLen: number): string => JSON.stringify({
+    truncated: true,
+    totalChars: rawText.length,
+    preview: rawText.slice(0, previewLen),
+    ...location
+  })
+
+  let lo = 0
+  let hi = Math.min(rawText.length, maxChars)
+  let best = make(0)
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    const candidate = make(mid)
+    if (candidate.length <= maxChars) {
+      best = candidate
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return best
+}
+
+function capAppText(
+  projectPath: string,
+  prefix: string,
+  text: string,
+  maxChars: number = APP_INLINE_MAX_CHARS,
+  isError: boolean = false
+): ToolResult {
+  if (text.length <= maxChars) {
+    return isError ? { text, isError: true } : { text }
+  }
+  const spill = SpillStore.forProject(projectPath).writeText(prefix, text, 'txt')
+  const payload = buildTruncatedAppPayload(text, maxChars, spill)
+  return isError ? { text: payload, isError: true } : { text: payload }
+}
+
+function capAppJson(
+  projectPath: string,
+  prefix: string,
+  value: unknown,
+  maxChars: number = APP_INLINE_MAX_CHARS
+): ToolResult {
+  const serialized = JSON.stringify(value)
+  if (serialized.length <= maxChars) {
+    return { text: serialized }
+  }
+  const spill = SpillStore.forProject(projectPath).writeJson(prefix, value)
+  return { text: buildTruncatedAppPayload(serialized, maxChars, spill) }
 }
 
 export function buildAppTools(env: () => AppToolEnvironment): ToolDefinition[] {
@@ -31,7 +97,7 @@ export function buildAppTools(env: () => AppToolEnvironment): ToolDefinition[] {
         const list = env().list
         if (!list) return { text: 'External app access points are not available in this AIDE instance.', isError: true }
         const apps = await list(context.projectPath, context.tabId)
-        return { text: JSON.stringify({ apps }) }
+        return capAppJson(context.projectPath, 'app-list', { apps })
       }
     },
     {
@@ -65,9 +131,10 @@ export function buildAppTools(env: () => AppToolEnvironment): ToolDefinition[] {
         }
         try {
           const result = await attach(context.projectPath, context.tabId, args.id.trim(), args.force === true)
-          return { text: JSON.stringify(result) }
+          return capAppJson(context.projectPath, 'app-attach', result)
         } catch (err) {
-          return { text: err instanceof Error ? err.message : String(err), isError: true }
+          const message = err instanceof Error ? err.message : String(err)
+          return capAppText(context.projectPath, 'app-attach-error', message, APP_INLINE_MAX_CHARS, true)
         }
       }
     },
@@ -111,12 +178,18 @@ export function buildAppTools(env: () => AppToolEnvironment): ToolDefinition[] {
         const appId = typeof args.appId === 'string' && args.appId.trim() ? args.appId.trim() : undefined
         const result = await call(context.projectPath, context.tabId, args.action.trim(), actionArgs, appId)
         if (!result.ok) {
-          return { text: result.error ?? 'External app action failed.', isError: true }
+          return capAppText(
+            context.projectPath,
+            'app-call-error',
+            result.error ?? 'External app action failed.',
+            APP_ERROR_MAX_CHARS,
+            true
+          )
         }
         if (typeof result.result === 'string') {
-          return { text: result.result }
+          return capAppText(context.projectPath, 'app-call', result.result, APP_INLINE_MAX_CHARS)
         }
-        return { text: JSON.stringify(result.result ?? null) }
+        return capAppJson(context.projectPath, 'app-call', result.result ?? null, APP_INLINE_MAX_CHARS)
       }
     },
     {

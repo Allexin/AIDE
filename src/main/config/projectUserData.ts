@@ -1,16 +1,22 @@
-import { createHash } from 'crypto'
+import crypto from 'crypto'
 import { constants, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { hostname, userInfo } from 'os'
 import { join } from 'path'
 import { isWindows } from '../platform'
 
+const safeSegmentCache = new Map<string, string>()
+
 function safePathSegment(value: string): string {
+  const cached = safeSegmentCache.get(value)
+  if (cached !== undefined) return cached
   const readable = value
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
     .replace(/[. ]+$/g, '')
     .slice(0, 80) || 'user'
-  const suffix = createHash('sha256').update(value).digest('hex').slice(0, 8)
-  return `${readable}--${suffix}`
+  const suffix = crypto.createHash('sha256').update(value).digest('hex').slice(0, 8)
+  const segment = `${readable}--${suffix}`
+  safeSegmentCache.set(value, segment)
+  return segment
 }
 
 function currentUserIdentity(): string {
@@ -22,6 +28,10 @@ function currentUserIdentity(): string {
   const authority = process.env.USERDOMAIN?.trim() || hostname()
   return `${authority}.${username}`
 }
+
+// Precompute the process's default user directory segment outside hot read paths
+// so calls like `MemoryService.cachedSummary()` perform no SHA-256 hashing on cache misses.
+safePathSegment(currentUserIdentity())
 
 export function getProjectUserDirectory(projectDir: string): string {
   return join(projectDir, '.aide', 'users', safePathSegment(currentUserIdentity()))

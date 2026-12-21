@@ -212,6 +212,13 @@ export interface MemoryProposalsResult {
   notes: PipelineNote[]
 }
 
+/** Lightweight non-blocking counts of pending/open/stale memory items. */
+export interface MemorySummary {
+  pendingCandidates: number
+  openNotes: number
+  staleLessons: number
+}
+
 /** Combined snapshot shown in the Pipeline/Plan tab Lessons view. */
 export interface MemorySnapshot {
   revision: number

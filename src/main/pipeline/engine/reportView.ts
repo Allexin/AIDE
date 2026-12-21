@@ -41,17 +41,25 @@ export interface CompactReport {
 
 const MAX_FINDINGS = 20
 
+function computeDurationMin(startedAt: string, finishedAt: string): number {
+  const startMs = Date.parse(startedAt)
+  const endMs = Date.parse(finishedAt)
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return 0
+  return Math.round((endMs - startMs) / 6000) / 10
+}
+
 export function compactReport(report: RunReport & { reason?: string | null; note?: string }): CompactReport {
   const visits: Record<string, number> = {}
   for (const v of report.visits) visits[v.node] = Math.max(visits[v.node] ?? 0, v.visit)
   const several = reportHasSeveralRepos(report)
   const findings = [...new Set(report.nonBlockingFindings.map((f) => f.trim()).filter(Boolean))]
+  const pipelineIssues = report.pipelineIssues ?? []
   return {
     runId: report.runId,
     machine: report.machine.id,
     result: report.result,
     reason: report.reason ? clip(report.reason, 600) : null,
-    durationMin: Math.round((Date.parse(report.finishedAt) - Date.parse(report.startedAt)) / 6000) / 10,
+    durationMin: computeDurationMin(report.startedAt, report.finishedAt),
     costUsd: Math.round(report.costUsd * 1000) / 1000,
     ...(report.uncostedVisits ? { costUnknownVisits: report.uncostedVisits } : {}),
     commits: report.commits.map((c) => ({ ...(several && c.repo ? { repo: c.repo } : {}), sha: c.sha, subject: c.message.split('\n')[0], files: c.files.length })),
@@ -61,7 +69,14 @@ export function compactReport(report: RunReport & { reason?: string | null; note
     summaries: report.summaries.map((s) => ({ step: s.node, ...(s.visit ? { visit: s.visit } : {}), summary: clip(s.summary, 400) })),
     nonBlockingFindings: findings.slice(0, MAX_FINDINGS).map((f) => clip(f, 240)).concat(findings.length > MAX_FINDINGS ? [`… and ${findings.length - MAX_FINDINGS} more (pipeline_report detail: true)`] : []),
     checks: (report.checks ?? []).map((c) => ({ step: c.node, command: clip(c.command, 200), result: c.passed ? 'passed' : 'failed', runs: c.runs })),
-    pipelineIssues: (report.pipelineIssues ?? []).slice(0, MAX_FINDINGS).map((p) => ({ step: p.step, issue: clip(p.issue, 300) })),
+    pipelineIssues: pipelineIssues
+      .slice(0, MAX_FINDINGS)
+      .map((p) => ({ step: p.step, issue: clip(p.issue, 300) }))
+      .concat(
+        pipelineIssues.length > MAX_FINDINGS
+          ? [{ step: '...', issue: `… and ${pipelineIssues.length - MAX_FINDINGS} more (pipeline_report detail: true)` }]
+          : []
+      ),
     amendments: (report.amendments ?? []).map((a) => ({ step: a.node, text: clip(a.text, 240) })),
     decisions: report.escalations.filter((e) => e.answer).map((e) => ({ step: e.node, kind: e.kind, action: e.answer!.action, by: e.answer!.by, text: clip(e.answer!.text, 240) })),
     ...(report.uncommitted?.length ? { uncommitted: report.uncommitted.slice(0, MAX_FINDINGS).concat(report.uncommitted.length > MAX_FINDINGS ? [`… and ${report.uncommitted.length - MAX_FINDINGS} more (pipeline_report detail: true)`] : []) } : {}),

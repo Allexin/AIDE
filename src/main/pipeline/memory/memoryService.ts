@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto'
 import { EventEmitter } from 'events'
 import { statSync } from 'fs'
+import { readFile } from 'fs/promises'
 import {
   LESSONS_SCHEMA_VERSION,
   type LessonApprover,
@@ -15,6 +16,7 @@ import {
   type MemoryLessonsResult,
   type MemoryProposalsResult,
   type MemorySnapshot,
+  type MemorySummary,
   type ProjectLesson
 } from '../../../shared/pipelineMemory'
 import type { GitSetup } from '../gitConfig'
@@ -40,10 +42,18 @@ import {
  *   'changed' (projectPath: string) after any committed `apply()` mutation.
  */
 
+export const DEFAULT_SUMMARY_TTL_MS = 5_000
+
 export interface MemoryServiceEnvironment {
   memoryDir(projectPath: string): string
   gitSetup?(projectPath: string): Promise<GitSetup>
   lockOptions?: LockOptions
+  /** TTL for `cachedSummary()` entries in ms (default: 5000). */
+  summaryTtlMs?: number
+  /** Clock for deterministic testing of `cachedSummary()` TTL. */
+  now?: () => number
+  /** Optional async UTF-8 file reader override for deterministic concurrency tests. */
+  readFile?: (filePath: string) => Promise<string>
 }
 
 export interface MemoryApplyOptions {
@@ -205,12 +215,136 @@ function coerceDisplayLesson(raw: unknown, fallbackId: string, now: string): Pro
 }
 
 export class MemoryService extends EventEmitter {
+  private readonly summaryCache = new Map<string, { value: MemorySummary; expiresAt: number }>()
+  private readonly summaryInFlight = new Map<string, { gen: string; promise: Promise<MemorySummary> }>()
+  private readonly summaryProjectGen = new Map<string, number>()
+  private summaryGlobalGen = 0
+
   constructor(private readonly env: MemoryServiceEnvironment) {
     super()
+    this.on('changed', (projectPath: string) => {
+      this.invalidateSummary(projectPath)
+    })
   }
 
   store(projectPath: string): MemoryStore {
     return new MemoryStore(projectPath, this.env.memoryDir(projectPath), this.env.lockOptions)
+  }
+
+  private summaryGen(projectPath: string): string {
+    return `${this.summaryGlobalGen}:${this.summaryProjectGen.get(projectPath) ?? 0}`
+  }
+
+  invalidateSummary(projectPath?: string): void {
+    if (projectPath === undefined) {
+      this.summaryGlobalGen++
+      this.summaryCache.clear()
+      this.summaryInFlight.clear()
+      return
+    }
+    this.summaryProjectGen.set(projectPath, (this.summaryProjectGen.get(projectPath) ?? 0) + 1)
+    this.summaryCache.delete(projectPath)
+    this.summaryInFlight.delete(projectPath)
+  }
+
+  private async readTextSafe(filePath: string): Promise<string | null> {
+    try {
+      return this.env.readFile ? await this.env.readFile(filePath) : await readFile(filePath, 'utf8')
+    } catch {
+      return null
+    }
+  }
+
+  private async readSummaryAsync(projectPath: string): Promise<MemorySummary> {
+    const store = this.store(projectPath)
+    const [candidatesRaw, notesRaw, validationRaw] = await Promise.all([
+      this.readTextSafe(store.candidatesPath()),
+      this.readTextSafe(store.pipelineNotesPath()),
+      this.readTextSafe(store.validationPath())
+    ])
+
+    let pendingCandidates = 0
+    if (candidatesRaw) {
+      for (const line of candidatesRaw.split('\n')) {
+        if (!line) continue
+        try {
+          const parsed = JSON.parse(line) as { status?: unknown }
+          if (parsed?.status === 'pending') pendingCandidates++
+        } catch {
+          // Ignore malformed JSONL lines.
+        }
+      }
+    }
+
+    let openNotes = 0
+    if (notesRaw) {
+      for (const line of notesRaw.split('\n')) {
+        if (!line) continue
+        try {
+          const parsed = JSON.parse(line) as { status?: unknown }
+          if (parsed?.status === 'open') openNotes++
+        } catch {
+          // Ignore malformed JSONL lines.
+        }
+      }
+    }
+
+    let staleLessons = 0
+    if (validationRaw) {
+      try {
+        const parsed = JSON.parse(validationRaw) as unknown
+        if (isPlainObject(parsed)) {
+          for (const [key, entry] of Object.entries(parsed)) {
+            if (!key || FORBIDDEN_IDS.has(key)) continue
+            if (isPlainObject(entry) && entry.status === 'needs_review') staleLessons++
+          }
+        }
+      } catch {
+        // Ignore malformed validation cache.
+      }
+    }
+
+    return { pendingCandidates, openNotes, staleLessons }
+  }
+
+  /**
+   * Non-blocking async cached counts of pending Curator candidates, open pipeline notes,
+   * and stale (`needs_review`) lessons read strictly from lightweight per-user local files
+   * (`candidates.jsonl`, `pipeline-notes.jsonl`, `validation.json`).
+   *
+   * Never blocks on synchronous filesystem I/O, acquires file locks, runs git,
+   * reads `lessons.json`, or hashes files on disk. Generation tracking ensures
+   * stale in-flight reads cannot repopulate an invalidated cache entry.
+   */
+  async cachedSummary(projectPath: string): Promise<MemorySummary> {
+    const nowMs = this.env.now ? this.env.now() : Date.now()
+    const cached = this.summaryCache.get(projectPath)
+    if (cached && nowMs < cached.expiresAt) {
+      return { ...cached.value }
+    }
+
+    const gen = this.summaryGen(projectPath)
+    const inFlight = this.summaryInFlight.get(projectPath)
+    if (inFlight && inFlight.gen === gen) {
+      return { ...(await inFlight.promise) }
+    }
+
+    const promise = this.readSummaryAsync(projectPath)
+    this.summaryInFlight.set(projectPath, { gen, promise })
+    try {
+      const value = await promise
+      if (this.summaryGen(projectPath) === gen) {
+        const completedMs = this.env.now ? this.env.now() : Date.now()
+        const ttlMs = this.env.summaryTtlMs ?? DEFAULT_SUMMARY_TTL_MS
+        this.summaryCache.set(projectPath, { value, expiresAt: completedMs + ttlMs })
+      }
+      return { ...value }
+    } finally {
+      const current = this.summaryInFlight.get(projectPath)
+      if (current && current.promise === promise) {
+        this.summaryInFlight.delete(projectPath)
+      }
+    }
   }
 
   private async resolveGitSetupSafe(projectPath: string): Promise<GitSetup | undefined> {
@@ -276,6 +410,7 @@ export class MemoryService extends EventEmitter {
 
     if (hasLessonsFile || tx.validationExists()) {
       await tx.commit({ validation: validationMap })
+      this.invalidateSummary(projectPath)
     }
 
     return { revision, lessons: entries }

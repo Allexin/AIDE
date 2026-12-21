@@ -1,6 +1,7 @@
 import type { ToolContext, ToolDefinition, ToolResult } from './protocol'
 import type { PlanService } from '../plan/planService'
 import type { PlanOp } from '../plan/planFile'
+import type { MemoryService } from '../memory/memoryService'
 import { enabledClisSection, type EnabledCliInfo } from './tools'
 
 /**
@@ -11,6 +12,9 @@ import { enabledClisSection, type EnabledCliInfo } from './tools'
 
 export interface PlanToolEnvironment {
   plans?: PlanService
+  memory?: MemoryService
+  /** Whether the pipelines feature is enabled for the project (default: true). */
+  pipelinesEnabled?: boolean
   guide?: () => string
   /** Headless CLIs currently enabled in AIDE Settings. */
   enabledClis?: () => EnabledCliInfo[]
@@ -172,7 +176,17 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
       name: 'plan_status',
       description: 'Progress of a plan in a few fields: counts, next task, blocked tasks, what the autopilot and the run are doing, what the plan is waiting for.',
       inputSchema: OBJECT({ planId: PLAN_ID }),
-      handler: guarded((args, { projectPath }) => ok(JSON.stringify(plans().status(projectPath, optional(args.planId)))))
+      handler: guarded(async (args, { projectPath }) => {
+        const status = plans().status(projectPath, optional(args.planId))
+        const current = env()
+        if (current.pipelinesEnabled !== false && current.memory) {
+          const summary = await current.memory.cachedSummary(projectPath)
+          if (summary.pendingCandidates > 0 || summary.openNotes > 0 || summary.staleLessons > 0) {
+            return ok(JSON.stringify({ ...status, memory: summary }))
+          }
+        }
+        return ok(JSON.stringify(status))
+      })
     },
     {
       name: 'plan_run',

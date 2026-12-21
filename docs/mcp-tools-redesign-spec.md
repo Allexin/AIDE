@@ -1,6 +1,6 @@
 # AIDE MCP Tools Redesign Specification
 
-Status: in-progress (Slice 1 implemented; Slices 2–4 planned as rolling-horizon milestones).
+Status: in-progress (Slice 1 implemented; Slice 2 Task 1 implemented, Task 2 pending; Slices 3–4 planned as rolling-horizon milestones).
 Companion docs: `docs/plan-mode-spec.md`, `docs/pipeline-orchestration-plan.md`, `docs/aide-mcp-launch.md`.
 
 ## 1. Goals
@@ -89,12 +89,70 @@ Redesign AIDE's MCP tool surface for **LLM agents** as the primary consumer:
 
 ---
 
-## 4. Future Rolling-Horizon Slices (Milestones — Expanded from Ground Truth)
+## 4. Slice 2 — Bounded Reports/Memory/Apps & Pure JSON Contracts (Active)
 
-- **Slice 2 (`slice-2-outputs-json-memory`, milestone):**
-  - Sanitized bounded paging/spill for `pipeline_report(detail: true)` (never exposing raw `report.json` with `params`; default `runId` to active/latest run; `NaN` guard on `durationMin`), `memory_proposals` cursor/limit paging, `app_list`/`app_attach`/`app_call` size caps + spill without re-invoking side-effecting calls.
-  - Pure single-object JSON across `pipeline_start`, `pipeline_answer`, `pipeline_resume`, `pipeline_validate` (with top-level `valid` + targeted validation not poisoned by unrelated unreadable files), `pipeline_status`, `pipeline_stop`, `pipeline_amend`, `pipeline_reload`, `pipeline_list` (`[]` when empty), `plan_list` (`[]` when empty), `plan_run`, `plan_pause`, `plan_activate`; fix `pipeline_answer`/`pipeline_resume` with `wait` when `runId` omitted; flat JSON `pipeline_wait` (`timeout` / `short_cache` / `user_input`); `since` returned on every action; structured `currentRevision` on `plan_edit`/`memory_apply` conflicts.
-  - Strip `sha256`/`checkedAt` noise from `memory_list`; add non-blocking cached memory counters to `pipeline_hello`/`plan_status` (respecting `pipelines: false`); keep `compactReport` safe for Orchestrator prompts (separate MCP projection or stored amendment source tag).
+### 4.1 Task 1 (`mcp-bounded-reports-memory-apps`): Bounded Reports, Memory Tools, Cached Counters & App Caps
+
+1. **Bounded sanitized `pipeline_report` & `compactReport` polish (`src/main/pipeline/mcp/tools.ts`, `src/main/pipeline/engine/reportView.ts`):**
+   - In `reportView.ts`:
+     - Guard `durationMin` against missing/unparseable `startedAt` or `finishedAt` (return `0` instead of `NaN` / `null`).
+     - When `pipelineIssues` exceeds `MAX_FINDINGS` (20), append an explicit omitted-count entry (`{ step: '...', issue: '… and N more (pipeline_report detail: true)' }`) instead of silently dropping items.
+     - Keep `compactReport` sizes and fields compatible with Orchestrator prompts (no `ENGINE_VERSION` bump).
+   - In `pipeline_report` (`tools.ts`):
+     - Make `runId` optional: default to the active run, or when none is active, the latest run from `manager().runs(projectPath)[0]?.runId` (return `fail('No runs found.')` if none exist).
+     - Add optional `offset?: number` and `maxChars?: number` (validated via `validatePagination`, default `32_000`, min `200`, max `50_000`) for `detail: true`.
+     - For `detail: true`, always strip `params` (`const { params: _params, ...full } = report`). Never return a path to raw on-disk `report.json` (which contains `params` and may not exist for interim runs).
+     - If serialized `full` fits within `maxChars` and `offset` is omitted or `0`: return `full` directly as JSON.
+     - Otherwise, page the serialized sanitized JSON with `pageText` and persist the sanitized `full` JSON via `SpillStore.forProject(projectPath).writeJson('pipeline-report', full)`, returning `{ runId: report.runId, machine: report.machine.id, result: report.result, reportText: paged.text, truncated: paged.truncated, totalChars: paged.totalChars, offset: paged.offset, nextOffset: paged.nextOffset, ...(spill.path ? { path: spill.path } : { persistError: spill.persistError }) }`.
+
+2. **Noise-free `memory_list`, cursor-paged `memory_proposals`, conflict JSON in `memory_apply`, and non-blocking cached counters (`src/main/pipeline/memory/memoryService.ts`, `src/main/pipeline/mcp/memoryTools.ts`, `src/main/pipeline/mcp/tools.ts`, `src/main/pipeline/plan/planService.ts`, `src/main/pipeline/index.ts`):**
+   - **`memory_list`**: add optional `includeMeta?: boolean` (default `false`). When `false`, omit 64-char `sha256` digests from each `lesson.linkedFiles` entry (keep `path` and optional `repo`) and omit `validation.checkedAt` (keep `validation.status`, `validation.reason`, and `usage`), keeping `MemoryService.listLessons()` unchanged for UI callers.
+   - **`memory_proposals`**: add optional `limit?: number` (integer 1..200, default `50`), `afterCandidateId?: string`, and `afterNoteId?: string` (stable per-collection ID cursors so dismissing items never skips records). Look up the cursor ID in the full list (so even if the cursor item was dismissed/resolved, slicing resumes cleanly after its position) and return `{ candidates, notes, totalCandidates, totalNotes, hasMoreCandidates, hasMoreNotes, nextCandidateCursor, nextNoteCursor }`. Validate `limit` strictly.
+   - **`memory_apply`**: on `LessonsConflictError` when `expectedRevision`/`actualRevision` are known, return `isError: true` with JSON `{ error: err.message, code: 'revision_conflict', expectedRevision, currentRevision }`.
+   - **Cached non-blocking memory summary (`MemoryService.cachedSummary(projectPath)`):**
+     - Read ONLY lightweight per-user local files (`candidates.jsonl`, `pipeline-notes.jsonl`, `validation.json`) without acquiring file locks, running git, or hashing files. Cache per `projectPath` with a short TTL (e.g. 5s) and invalidate on `'changed'`. Return `{ pendingCandidates, openNotes, staleLessons }`.
+     - Surface this summary **only when at least one count > 0 and `features.pipelines` is enabled**:
+       - `pipeline_hello`: append one concise line (`Pipeline memory: ... (memory_proposals / memory_list).`).
+       - `plan_status`: include `memory: { pendingCandidates, openNotes, staleLessons }`.
+
+3. **Bounded external app outputs (`src/main/pipeline/mcp/appTools.ts`):**
+   - Enforce a `32_000` char cap on `app_call` inline output (and `4_000` chars on `app_call` error strings): when exceeded, spill the full payload via `SpillStore.forProject(projectPath)` (`writeText` for strings, `writeJson` for objects) and return `{ truncated: true, totalChars, preview, ...(spill.path ? { artifactPath: spill.path } : { persistError: spill.persistError }) }` without re-invoking the app.
+   - Enforce a `32_000` char cap on `app_list` and `app_attach` JSON responses: if exceeded, spill full JSON via `SpillStore.forProject(projectPath)` and return a compact preview + `{ truncated: true, totalChars, ...(spill.path ? { artifactPath: spill.path } : { persistError: spill.persistError }) }`.
+
+### 4.2 Task 2 (`mcp-pure-json-and-wait-contracts`): Pure JSON Contracts, Flat `pipeline_wait`, Cursors & Validation Polish
+
+1. **Flat JSON `pipeline_wait` & consistent `since` cursors (`src/main/pipeline/mcp/tools.ts`, `src/main/pipeline/mcp/planTools.ts`):**
+   - `pipeline_wait` ALWAYS returns valid flat JSON:
+     - Delivered `PipelineEvent`: unchanged `{ id, runId, type, at, data }`
+     - User input: `{ type: 'user_input', since, summary }`
+     - Timeout: `{ type: 'timeout', since, state: string | null, action: 'wait_again', summary }`
+     - 5-minute prompt cache: `{ type: 'short_cache', since, action: 'stop_waiting', summary: SHORT_CACHE_TEXT }`
+   - Use `lastProjectEventId(projectPath)` consistently as `since` across `pipeline_start`, `pipeline_answer`, `pipeline_resume`, and `plan_run` (since run-scoped waits also cover project-level `plan_attention`).
+   - Fix `pipeline_answer` and `pipeline_resume` silently skipping `wait` when `runId` was omitted (resolve `runId` cleanly and always wait when `args.wait !== undefined`).
+
+2. **Eliminate `"Prose\n{JSON}"` hybrids and empty-list prose across pipeline & plan tools (`src/main/pipeline/mcp/tools.ts`, `src/main/pipeline/mcp/planTools.ts`):**
+   - `pipeline_list`: return `{ machines: [] }` when empty (never prose).
+   - `pipeline_validate`: return pure JSON `{ valid: boolean, project, machines, unreadableFiles }` (no `"All valid.\n"` / `"Problems found.\n"` prefix). When `machineId` is specified, compute `valid` from the selected machine(s) + `project.errors` only (do NOT poison targeted validation with unrelated `unreadableFiles`).
+   - `pipeline_start`:
+     - Hide `planTask` from `inputSchema` and reject it cleanly when `features.plans === false`.
+     - Return pure JSON: `{ runId, since, ...(warnings.length ? { warnings } : {}), ...(wait !== undefined ? { event } : {}) }` (removing repetitive `launcherPath` prose and broken `--since 0` advice).
+   - `pipeline_status`:
+     - When no active run: pure JSON `{ active: false, recentRuns }` (no `"No active run.\n"` prefix).
+     - When `runId` refers to an inactive stored run: return `{ runId, machine, status, result, startedAt, finishedAt }` (instead of only `status` and `result`).
+   - `pipeline_stop`: pure JSON `{ ok: true, mode, ...(mode === 'abandon' ? { uncommitted: left, clean: left.length === 0 } : {}) }`.
+   - `pipeline_amend`: pure JSON `{ ok: true, outcome }`.
+   - `pipeline_reload`: pure JSON `{ ok: true }` on success; on problems return `isError: true` with JSON `{ error: 'Not reloaded', problems }`.
+   - `pipeline_answer` / `pipeline_resume`: pure JSON `{ ok: true, runId, since, ...(wait !== undefined ? { event } : {}) }`.
+   - `plan_list`: return `{ plans: [] }` when empty (never prose).
+   - `plan_run`: pure JSON `{ ok: true, planId, since, ...(wait !== undefined ? { event } : {}) }`.
+   - `plan_pause`: pure JSON `{ ok: true, outcome }`.
+   - `plan_activate`: pure JSON `{ ok: true, planId }`.
+   - `plan_edit`: on revision mismatch (`PlanRevisionConflictError` or structured check), return `isError: true` with JSON `{ error: err.message, code: 'revision_conflict', expectedRevision, currentRevision }`.
+
+---
+
+## 5. Future Rolling-Horizon Slices (Milestones — Expanded from Ground Truth)
+
 - **Slice 3 (`slice-3-remove-plan-approve`, milestone):**
   - Remove `plan_approve` MCP tool; whitelist `newPlan()` fields in `planFile.ts` and default new plans to `state: "approved"`; add optional `activate?: boolean` to `plan_create` with partial-success `{ id, state, revision, tasks, active, activateError? }` (never `isError` after plan is created); auto-promote legacy `draft` files on explicit `activate` after busy check; update Desktop `PlanView.tsx`, Remote `pipelinePage.ts`, `resources/docs/plan-guide.md`, and `docs/plan-mode-spec.md`.
 - **Slice 4 (`slice-4-consolidate-and-rename`, milestone):**

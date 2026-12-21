@@ -1,7 +1,10 @@
+import crypto from 'crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { readFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { getProjectUserPath } from '../../config/projectUserData'
 import type { LessonCandidate, PipelineNote } from '../../../shared/pipelineMemory'
 import { MemoryService } from './memoryService'
 import { LessonsConflictError, computeFileSha256 } from './memoryStore'
@@ -467,5 +470,144 @@ describe('MemoryService', () => {
     const updated = await service.apply(projectPath, [{ op: 'update_lesson', id: 'unique-id', title: 'Updated unique' }])
     expect(updated.revision).toBe(4)
     expect(store.readLessons().lessons[2].title).toBe('Updated unique')
+  })
+
+  it('cachedSummary reads lightweight local files asynchronously with per-project TTL and changed-event invalidation without git, locks, or hashing', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aide-memory-summary-'))
+    tempDirs.push(root)
+    const projectA = join(root, 'project-a')
+    const projectB = join(root, 'project-b')
+    const memA = join(root, 'mem-a')
+    const memB = join(root, 'mem-b')
+    mkdirSync(projectA, { recursive: true })
+    mkdirSync(projectB, { recursive: true })
+
+    let nowMs = 1_000_000
+    let gitCalls = 0
+    const service = new MemoryService({
+      memoryDir: (p) => (p === projectA ? memA : memB),
+      gitSetup: async () => {
+        gitCalls++
+        throw new Error('gitSetup must not be called by cachedSummary')
+      },
+      summaryTtlMs: 5_000,
+      now: () => nowMs
+    })
+
+    // Missing local files return zeros without creating directories or lock files.
+    expect(await service.cachedSummary(projectA)).toEqual({ pendingCandidates: 0, openNotes: 0, staleLessons: 0 })
+    expect(existsSync(memA)).toBe(false)
+    expect(existsSync(join(projectA, '.aide'))).toBe(false)
+    expect(gitCalls).toBe(0)
+
+    // Write local files directly (simulating Curator + validation cache) without invalidating cache yet.
+    const storeA = service.store(projectA)
+    await storeA.appendCandidate(makeCandidate({ id: 'c1', status: 'pending' }))
+    await storeA.appendCandidate(makeCandidate({ id: 'c2', status: 'dismissed' }))
+    await storeA.appendPipelineNote(makeNote({ id: 'n1', status: 'open' }))
+    await storeA.appendPipelineNote(makeNote({ id: 'n2', status: 'dismissed' }))
+    await storeA.writeValidation({
+      l1: { status: 'needs_review', checkedAt: '2026-12-21T10:00:00.000Z', reason: 'changed' },
+      l2: { status: 'ok', checkedAt: '2026-12-21T10:00:00.000Z' }
+    })
+
+    // Still within TTL -> returns cached zeros.
+    nowMs += 4_999
+    expect(await service.cachedSummary(projectA)).toEqual({ pendingCandidates: 0, openNotes: 0, staleLessons: 0 })
+
+    // Project B has an independent cache entry.
+    const storeB = service.store(projectB)
+    await storeB.appendPipelineNote(makeNote({ id: 'nb1', status: 'open' }))
+    expect(await service.cachedSummary(projectB)).toEqual({ pendingCandidates: 0, openNotes: 1, staleLessons: 0 })
+
+    // After TTL expires -> re-reads fresh counts for project A (still zero git calls).
+    nowMs += 1
+    expect(await service.cachedSummary(projectA)).toEqual({ pendingCandidates: 1, openNotes: 1, staleLessons: 1 })
+    expect(gitCalls).toBe(0)
+
+    // Mutate local files and emit 'changed' -> immediate invalidation without waiting for TTL.
+    await storeA.appendCandidate(makeCandidate({ id: 'c3', status: 'pending' }))
+    expect(await service.cachedSummary(projectA)).toEqual({ pendingCandidates: 1, openNotes: 1, staleLessons: 1 })
+    service.emit('changed', projectA)
+    expect(await service.cachedSummary(projectA)).toEqual({ pendingCandidates: 2, openNotes: 1, staleLessons: 1 })
+
+    // Applying a dismissal via MemoryService.apply() automatically emits 'changed' and invalidates cache.
+    await service.apply(projectA, [{ op: 'dismiss_candidate', candidateId: 'c1' }])
+    expect(await service.cachedSummary(projectA)).toEqual({ pendingCandidates: 1, openNotes: 1, staleLessons: 1 })
+    expect(gitCalls).toBe(0)
+  })
+
+  it('prevents stale in-flight async cachedSummary reads from repopulating invalidated cache entries', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aide-memory-summary-race-'))
+    tempDirs.push(root)
+    const projectPath = join(root, 'project')
+    const memDir = join(root, 'mem')
+    mkdirSync(projectPath, { recursive: true })
+
+    let resolveStarted!: () => void
+    const firstReadStarted = new Promise<void>((resolve) => { resolveStarted = resolve })
+    let releaseFirstRead!: () => void
+    const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve })
+    let firstReadBlocked = false
+    const readFileSpy = vi.fn(async (filePath: string) => {
+      if (!firstReadBlocked && filePath.endsWith('candidates.jsonl')) {
+        firstReadBlocked = true
+        resolveStarted()
+        await firstReadGate
+        return ''
+      }
+      return readFile(filePath, 'utf8')
+    })
+
+    const service = new MemoryService({
+      memoryDir: () => memDir,
+      summaryTtlMs: 60_000,
+      readFile: readFileSpy
+    })
+
+    // Start first async summary read while candidates.jsonl is empty; it pauses in flight.
+    const stalePromise = service.cachedSummary(projectPath)
+    await firstReadStarted
+
+    // While first read is in flight, a candidate is appended and the cache is invalidated.
+    await service.store(projectPath).appendCandidate(makeCandidate({ id: 'c-new', status: 'pending' }))
+    service.emit('changed', projectPath)
+
+    // Complete the stale read first: it must NOT repopulate the invalidated cache.
+    releaseFirstRead()
+    expect(await stalePromise).toEqual({ pendingCandidates: 0, openNotes: 0, staleLessons: 0 })
+
+    // Subsequent call must observe the fresh state instead of stale cached zeros.
+    expect(await service.cachedSummary(projectPath)).toEqual({ pendingCandidates: 1, openNotes: 0, staleLessons: 0 })
+  })
+
+  it('cachedSummary with production getProjectUserPath resolver performs no SHA-256 hashing on cache misses', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aide-memory-prod-path-'))
+    tempDirs.push(root)
+    const projectPath = join(root, 'project')
+    mkdirSync(projectPath, { recursive: true })
+
+    const service = new MemoryService({
+      memoryDir: (p) => getProjectUserPath(p, 'memory'),
+      summaryTtlMs: 5_000
+    })
+
+    await service.store(projectPath).appendCandidate(makeCandidate({ id: 'c-prod', status: 'pending' }))
+    await service.store(projectPath).appendPipelineNote(makeNote({ id: 'n-prod', status: 'open' }))
+
+    const hashSpy = vi.spyOn(crypto, 'createHash')
+    try {
+      const summary = await service.cachedSummary(projectPath)
+      expect(summary).toEqual({ pendingCandidates: 1, openNotes: 1, staleLessons: 0 })
+      expect(hashSpy).not.toHaveBeenCalled()
+
+      // Even after invalidation (second cache miss), still zero hashing.
+      service.invalidateSummary(projectPath)
+      const second = await service.cachedSummary(projectPath)
+      expect(second).toEqual({ pendingCandidates: 1, openNotes: 1, staleLessons: 0 })
+      expect(hashSpy).not.toHaveBeenCalled()
+    } finally {
+      hashSpy.mockRestore()
+    }
   })
 })

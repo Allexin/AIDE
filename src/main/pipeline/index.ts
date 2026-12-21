@@ -110,6 +110,7 @@ export const memoryService = new MemoryService({
   memoryDir: (projectPath) => getProjectUserPath(projectPath, 'memory'),
   gitSetup: (projectPath) => resolveGitSetup(projectPath)
 })
+pipelineManager.on('memory-changed', (projectPath: string) => memoryService.invalidateSummary(projectPath))
 
 /**
  * Why `feature` cannot be turned off in `projectPath` now, or null: pipelines while a run
@@ -382,6 +383,7 @@ export function attachPipelineProject(projectPath: string, win: BrowserWindow): 
     stopConfigWatch()
     planService.forget(projectPath)
     pipelineManager.forget(projectPath)
+    memoryService.invalidateSummary(projectPath)
     orchestrators.forgetProject(projectPath)
     void appEndpoints.detachProject(projectPath)
     pipelineServer.unregisterProject(projectPath)

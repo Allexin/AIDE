@@ -1,6 +1,7 @@
 import type { ToolDefinition, ToolResult } from './protocol'
-import type { LessonLinkedFileInput, MemoryApplyOp } from '../../../shared/pipelineMemory'
+import type { LessonLinkedFileInput, LessonViewEntry, MemoryApplyOp } from '../../../shared/pipelineMemory'
 import type { MemoryService } from '../memory/memoryService'
+import { LessonsConflictError } from '../memory/memoryStore'
 
 /**
  * Strategist MCP tools for project lessons and pipeline memory
@@ -234,6 +235,62 @@ export function parseMemoryApplyOps(raw: unknown): MemoryApplyOp[] {
   })
 }
 
+const DEFAULT_PROPOSALS_LIMIT = 50
+const MIN_PROPOSALS_LIMIT = 1
+const MAX_PROPOSALS_LIMIT = 200
+
+function stripLessonMeta(entry: LessonViewEntry): Record<string, unknown> {
+  const linkedFiles = entry.lesson.linkedFiles?.map((lf) => ({
+    ...(lf.repo !== undefined ? { repo: lf.repo } : {}),
+    path: lf.path
+  }))
+  const lesson = linkedFiles
+    ? { ...entry.lesson, linkedFiles }
+    : entry.lesson
+  const validation = {
+    status: entry.validation.status,
+    ...(entry.validation.reason !== undefined ? { reason: entry.validation.reason } : {})
+  }
+  return {
+    lesson,
+    validation,
+    ...(entry.usage ? { usage: entry.usage } : {})
+  }
+}
+
+interface CursorPage<T> {
+  items: T[]
+  total: number
+  hasMore: boolean
+  nextCursor: string | null
+}
+
+function pageByIdCursor<T extends { id: string }>(
+  allItems: T[],
+  matches: (item: T) => boolean,
+  afterId: string | undefined,
+  limit: number
+): CursorPage<T> {
+  let total = 0
+  for (const item of allItems) {
+    if (matches(item)) total++
+  }
+
+  let afterCursor: T[]
+  if (afterId !== undefined) {
+    const idx = allItems.findIndex((item) => item.id === afterId)
+    afterCursor = idx >= 0 ? allItems.slice(idx + 1) : []
+  } else {
+    afterCursor = allItems
+  }
+
+  const matching = afterCursor.filter(matches)
+  const items = matching.slice(0, limit)
+  const hasMore = matching.length > limit
+  const nextCursor = hasMore ? items[items.length - 1].id : null
+  return { items, total, hasMore, nextCursor }
+}
+
 export function buildMemoryTools(env: () => MemoryToolEnvironment): ToolDefinition[] {
   const memory = (): MemoryService => {
     const service = env().memory
@@ -257,6 +314,10 @@ export function buildMemoryTools(env: () => MemoryToolEnvironment): ToolDefiniti
         machineId: {
           type: 'string',
           description: 'Optional machine id: return only lessons that apply to this machine.'
+        },
+        includeMeta: {
+          type: 'boolean',
+          description: 'Include full metadata (linkedFiles sha256 digests and validation checkedAt/issues). Default: false.'
         }
       }),
       handler: guarded(async (args, { projectPath }) => {
@@ -264,6 +325,10 @@ export function buildMemoryTools(env: () => MemoryToolEnvironment): ToolDefiniti
         if (statusFilter !== 'all' && statusFilter !== 'ok' && statusFilter !== 'needs_review') {
           return fail('"status" must be "all", "ok", or "needs_review".')
         }
+        if (args.includeMeta !== undefined && typeof args.includeMeta !== 'boolean') {
+          return fail('"includeMeta" must be a boolean.')
+        }
+        const includeMeta = args.includeMeta === true
         const machineId = typeof args.machineId === 'string' && args.machineId.trim() ? args.machineId.trim() : undefined
         const result = await memory().listLessons(projectPath)
         const filtered = result.lessons.filter((entry) => {
@@ -271,20 +336,78 @@ export function buildMemoryTools(env: () => MemoryToolEnvironment): ToolDefiniti
           if (machineId && entry.lesson.machines?.length && !entry.lesson.machines.includes(machineId)) return false
           return true
         })
-        return ok({ revision: result.revision, lessons: filtered })
+        const lessons = includeMeta ? filtered : filtered.map(stripLessonMeta)
+        return ok({ revision: result.revision, lessons })
       })
     },
     {
       name: 'memory_proposals',
-      description: 'List pending Curator lesson candidates and open pipeline health notes from per-user local memory (.aide/users/<user>/memory/).',
+      description: 'List pending Curator lesson candidates and open pipeline health notes from per-user local memory (.aide/users/<user>/memory/) with stable ID cursor pagination.',
       inputSchema: OBJECT({
         includeResolved: {
           type: 'boolean',
           description: 'Include already approved/dismissed candidates and dismissed notes (default: false).'
+        },
+        limit: {
+          type: 'integer',
+          minimum: MIN_PROPOSALS_LIMIT,
+          maximum: MAX_PROPOSALS_LIMIT,
+          description: `Maximum items to return per collection (integer ${MIN_PROPOSALS_LIMIT}..${MAX_PROPOSALS_LIMIT}, default: ${DEFAULT_PROPOSALS_LIMIT}).`
+        },
+        afterCandidateId: {
+          type: 'string',
+          description: 'Stable cursor from nextCandidateCursor to resume listing candidates after that id.'
+        },
+        afterNoteId: {
+          type: 'string',
+          description: 'Stable cursor from nextNoteCursor to resume listing notes after that id.'
         }
       }),
       handler: guarded(async (args, { projectPath }) => {
-        return ok(await memory().listProposals(projectPath, { includeResolved: args.includeResolved === true }))
+        if (args.includeResolved !== undefined && typeof args.includeResolved !== 'boolean') {
+          return fail('"includeResolved" must be a boolean.')
+        }
+        let limit = DEFAULT_PROPOSALS_LIMIT
+        if (args.limit !== undefined) {
+          if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < MIN_PROPOSALS_LIMIT || args.limit > MAX_PROPOSALS_LIMIT) {
+            return fail(`"limit" must be an integer between ${MIN_PROPOSALS_LIMIT} and ${MAX_PROPOSALS_LIMIT}.`)
+          }
+          limit = args.limit
+        }
+        if (args.afterCandidateId !== undefined && (typeof args.afterCandidateId !== 'string' || !args.afterCandidateId.trim())) {
+          return fail('"afterCandidateId" must be a non-empty string.')
+        }
+        if (args.afterNoteId !== undefined && (typeof args.afterNoteId !== 'string' || !args.afterNoteId.trim())) {
+          return fail('"afterNoteId" must be a non-empty string.')
+        }
+        const includeResolved = args.includeResolved === true
+        const afterCandidateId = typeof args.afterCandidateId === 'string' ? args.afterCandidateId.trim() : undefined
+        const afterNoteId = typeof args.afterNoteId === 'string' ? args.afterNoteId.trim() : undefined
+
+        // Read the full lists so cursors remain valid even if the cursor item was dismissed/approved.
+        const all = await memory().listProposals(projectPath, { includeResolved: true })
+        const candPage = pageByIdCursor(
+          all.candidates,
+          (c) => includeResolved || c.status === 'pending',
+          afterCandidateId,
+          limit
+        )
+        const notePage = pageByIdCursor(
+          all.notes,
+          (n) => includeResolved || n.status === 'open',
+          afterNoteId,
+          limit
+        )
+        return ok({
+          candidates: candPage.items,
+          notes: notePage.items,
+          totalCandidates: candPage.total,
+          totalNotes: notePage.total,
+          hasMoreCandidates: candPage.hasMore,
+          hasMoreNotes: notePage.hasMore,
+          nextCandidateCursor: candPage.nextCursor,
+          nextNoteCursor: notePage.nextCursor
+        })
       })
     },
     {
@@ -306,8 +429,23 @@ export function buildMemoryTools(env: () => MemoryToolEnvironment): ToolDefiniti
           }
           baseRevision = args.baseRevision
         }
-        const result = await memory().apply(projectPath, ops, { baseRevision, actor: 'strategist' })
-        return ok(result)
+        try {
+          const result = await memory().apply(projectPath, ops, { baseRevision, actor: 'strategist' })
+          return ok(result)
+        } catch (err) {
+          if (err instanceof LessonsConflictError && (err.expectedRevision !== undefined || err.actualRevision !== undefined)) {
+            return {
+              text: JSON.stringify({
+                error: err.message,
+                code: 'revision_conflict',
+                ...(err.expectedRevision !== undefined ? { expectedRevision: err.expectedRevision } : {}),
+                ...(err.actualRevision !== undefined ? { currentRevision: err.actualRevision } : {})
+              }),
+              isError: true
+            }
+          }
+          throw err
+        }
       })
     }
   ]

@@ -4,12 +4,13 @@ import { orchestrators } from '../orchestrators'
 import { clip, inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
 import type { PipelineManager } from '../manager'
 import type { SmokeResult } from '../smoke'
-import { pageText, validatePagination } from './spill'
+import { SpillStore, pageText, validatePagination } from './spill'
 import { machineFileSchema } from '../engine/machineSchema'
 import { compactReport } from '../engine/reportView'
 import { ENGINE_CHANGES, ENGINE_VERSION, outdatedMachine } from '../engine/compat'
 import type { PlanService } from '../plan/planService'
 import type { MemoryService } from '../memory/memoryService'
+import type { MemorySummary } from '../../../shared/pipelineMemory'
 import { buildPlanTools } from './planTools'
 import { buildMemoryTools } from './memoryTools'
 import { buildViewTools, type ViewToolEnvironment } from './viewTools'
@@ -319,6 +320,21 @@ function waitText(result: WaitResult, env: ToolEnvironment, projectPath: string,
   return `${state ? `${state}. ` : ''}No event: all is in order and nothing needs checking. Wait again with the same since.`
 }
 
+function formatMemorySummaryLine(summary: MemorySummary): string | null {
+  const parts: string[] = []
+  if (summary.pendingCandidates > 0) {
+    parts.push(`${summary.pendingCandidates} pending ${summary.pendingCandidates === 1 ? 'candidate' : 'candidates'}`)
+  }
+  if (summary.openNotes > 0) {
+    parts.push(`${summary.openNotes} open ${summary.openNotes === 1 ? 'note' : 'notes'}`)
+  }
+  if (summary.staleLessons > 0) {
+    parts.push(`${summary.staleLessons} stale ${summary.staleLessons === 1 ? 'lesson' : 'lessons'}`)
+  }
+  if (parts.length === 0) return null
+  return `Pipeline memory: ${parts.join(', ')} (memory_proposals / memory_list).`
+}
+
 export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[] {
   const tools: ToolDefinition[] = [
     {
@@ -326,16 +342,18 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       description: ['Start here for pipeline orchestration.', workInstructionFor(env().workInstruction?.() ?? AIDE_WORK_INSTRUCTION, env().features ?? ALL_FEATURES_ON).trim(), 'Confirms the connection to AIDE and returns the rules for the Strategist and how to receive pipeline events.'].filter(Boolean).join(' '),
       inputSchema: OBJECT({}),
       handler: async (_args, context) => {
-        const { aideVersion, launcherPath, manager: pipelines, features = ALL_FEATURES_ON } = env()
+        const { aideVersion, launcherPath, manager: pipelines, memory, features = ALL_FEATURES_ON } = env()
         orchestrators.hello({ projectPath: context.projectPath, connectionId: context.connectionId, tabId: context.tabId, client: context.clientInfo })
         // The project's git mode in one line (docs/pipeline-git-modes-spec.md §7); pipeline_validate lists the problems of an invalid config.
         const git = pipelines ? (await pipelines.projectCheck(context.projectPath)).git : null
         const clis = env().enabledClis?.()
         const cliLine = clis ? `Enabled headless CLIs: ${clis.length ? clis.map((c) => `${c.id} (${c.name})`).join(', ') : 'none (enable a CLI in AIDE Settings)'}.` : null
+        const memoryLine = features.pipelines && memory ? formatMemorySummaryLine(await memory.cachedSummary(context.projectPath)) : null
         const text = [
           `Connected to AIDE ${aideVersion} for project ${context.projectPath}.`,
           ...(git ? [`Project ${git}${git === 'git: invalid config' ? ' (pipeline_validate lists the problems)' : ''}.`] : []),
           ...(cliLine ? [cliLine] : []),
+          ...(memoryLine ? [memoryLine] : []),
           '',
           ...(features.plans ? ORCHESTRATOR_RULES : ORCHESTRATOR_RULES_WITHOUT_PLANS),
           '',
@@ -519,14 +537,57 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     },
     {
       name: 'pipeline_report',
-      description: 'Report of a run: result, commits, visits per step, loop iterations, agent summaries, non-blocking findings (first 20), pipeline issues the agents reported, instructions added, decisions taken, cost. detail: true returns the full report: every finding and visit with its outcome, duration and error, and the full escalations.',
-      inputSchema: OBJECT({ runId: { type: 'string' }, detail: { type: 'boolean' } }, ['runId']),
+      description: 'Report of a run (defaults to the active run, or the latest run when none is active): result, commits, visits per step, loop iterations, agent summaries, non-blocking findings (first 20), pipeline issues the agents reported, instructions added, decisions taken, cost. detail: true returns the sanitized full report (params stripped), paged and spilled when larger than maxChars.',
+      inputSchema: OBJECT({
+        runId: { type: 'string', description: 'Run id; defaults to the active run, or the latest run when none is active.' },
+        detail: { type: 'boolean', description: 'Return the sanitized full report (params stripped), paged/spilled if larger than maxChars.' },
+        offset: { type: 'number', description: 'Character offset into the full report JSON when detail is true (non-negative integer, default 0).' },
+        maxChars: { type: 'number', description: 'Maximum characters to return for detail: true (integer 200..50000, default 32000).' }
+      }),
       handler: (args, { projectPath }) => {
-        const report = manager().report(projectPath, String(args.runId))
-        if (!report) return fail(`No report for run ${String(args.runId)}.`)
+        if (args.runId !== undefined && (typeof args.runId !== 'string' || !args.runId.trim())) {
+          return fail('"runId" must be a non-empty string.')
+        }
+        const paging = validatePagination(
+          { offset: args.offset, maxChars: args.maxChars },
+          { defaultMaxChars: 32_000, minMaxChars: 200, maxMaxChars: 50_000 }
+        )
+        if (!paging.ok) return fail(paging.error)
+
+        const m = manager()
+        const runId = typeof args.runId === 'string'
+          ? args.runId.trim()
+          : (m.activeRun(projectPath)?.runId ?? m.runs(projectPath)[0]?.runId)
+        if (!runId) return fail('No runs found.')
+
+        const report = m.report(projectPath, runId)
+        if (!report) return fail(`No report for run ${runId}.`)
         if (args.detail !== true) return data(compactReport(report))
+
         const { params: _params, ...full } = report
-        return data(full)
+        const serialized = JSON.stringify(full)
+        if (serialized.length <= paging.maxChars && (paging.offset === undefined || paging.offset === 0)) {
+          return data(full)
+        }
+        const paged = pageText(serialized, {
+          offset: paging.offset ?? 0,
+          maxChars: paging.maxChars,
+          keep: 'head',
+          minMaxChars: 200,
+          maxMaxChars: 50_000
+        })
+        const spill = SpillStore.forProject(projectPath).writeJson('pipeline-report', full)
+        return data({
+          runId: report.runId,
+          machine: report.machine.id,
+          result: report.result,
+          reportText: paged.text,
+          truncated: paged.truncated,
+          totalChars: paged.totalChars,
+          offset: paged.offset,
+          nextOffset: paged.nextOffset,
+          ...(spill.path ? { path: spill.path } : { persistError: spill.persistError })
+        })
       }
     },
     {
@@ -730,6 +791,8 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     },
     ...buildPlanTools(() => ({
       plans: env().plans,
+      memory: env().memory,
+      pipelinesEnabled: (env().features ?? ALL_FEATURES_ON).pipelines,
       guide: env().planGuide,
       enabledClis: env().enabledClis,
       lastEvent: lastProjectEventId,
