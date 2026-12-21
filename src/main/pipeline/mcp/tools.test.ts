@@ -29,13 +29,24 @@ describe('work instruction', () => {
     expect(text).not.toContain(AIDE_WORK_INSTRUCTION)
     expect(text).not.toContain('  ')
     expect(text).toContain('pipeline_hello')
-    expect(text).toContain('toolbar_guide')
+    expect(text).toContain('aide_guide')
   })
 
-  it('the pipeline_hello description follows the instruction in effect', () => {
-    expect(helloDescription()).toContain(AIDE_WORK_INSTRUCTION)
-    expect(helloDescription(() => 'Only when asked.')).toContain('Only when asked.')
-    expect(helloDescription(() => '')).not.toContain(AIDE_WORK_INSTRUCTION)
+  it('the pipeline_hello description stays concise and omits the duplicated workInstruction', () => {
+    expect(helloDescription()).not.toContain(AIDE_WORK_INSTRUCTION)
+    expect(helloDescription(() => 'Only when asked.')).not.toContain('Only when asked.')
+    expect(helloDescription(() => '')).toBe(helloDescription())
+    expect(helloDescription()).toContain('Start here for pipeline orchestration.')
+  })
+
+  it('keeps serverInstructions compact first-sentence index within 240 chars', () => {
+    const text = serverInstructions()
+    const firstSentence = text.slice(0, text.indexOf('. ') + 1)
+    expect(firstSentence.length).toBeGreaterThan(0)
+    expect(firstSentence.length).toBeLessThanOrEqual(240)
+    expect(firstSentence).toContain('aide_guide')
+    expect(firstSentence).toContain('plan_*')
+    expect(firstSentence).toContain('pipeline_*')
   })
 
   it('initialize reads instructions given as a function at every call', async () => {
@@ -224,7 +235,7 @@ describe('waiting for events', () => {
 
 describe('enabled CLIs exposure', () => {
   const ctx: ToolContext = { projectPath: '/projects/clis', connectionId: 'c', tabId: null, clientInfo: null }
-  const callTool = async (name: string, enabled: Array<{ id: string; name: string }>) => {
+  const callTool = async (name: string, enabled: Array<{ id: string; name: string }>, args: Record<string, unknown> = {}) => {
     const tool = buildPipelineTools(() => ({
       aideVersion: 't',
       launcherPath: 'l',
@@ -232,22 +243,22 @@ describe('enabled CLIs exposure', () => {
       authoringGuide: () => '# Guide body',
       planGuide: () => '# Plan body'
     })).find((t) => t.name === name)!
-    return tool.handler({}, ctx)
+    return tool.handler(args, ctx)
   }
 
-  it('lists only enabled CLIs in pipeline_hello, pipeline_guide, plan_guide, and pipeline_schema', async () => {
+  it('lists only enabled CLIs in pipeline_hello, aide_guide(pipeline/plan), and pipeline_schema', async () => {
     const onlyOpenCode = [{ id: 'open-code', name: 'OpenCode 2' }]
 
     const hello = await callTool('pipeline_hello', onlyOpenCode)
     expect(hello.text).toContain('Enabled headless CLIs: open-code (OpenCode 2).')
     expect(hello.text).not.toContain('codex')
 
-    const guide = await callTool('pipeline_guide', onlyOpenCode)
+    const guide = await callTool('aide_guide', onlyOpenCode, { topic: 'pipeline' })
     expect(guide.text).toContain('## Enabled CLIs in this AIDE')
     expect(guide.text).toContain('- `open-code` (OpenCode 2)')
     expect(guide.text.indexOf('## Enabled CLIs in this AIDE')).toBeLessThan(guide.text.indexOf('# Guide body'))
 
-    const planGuide = await callTool('plan_guide', onlyOpenCode)
+    const planGuide = await callTool('aide_guide', onlyOpenCode, { topic: 'plan' })
     expect(planGuide.text).toContain('## Enabled CLIs in this AIDE')
     expect(planGuide.text).toContain('- `open-code` (OpenCode 2)')
 
@@ -895,6 +906,8 @@ describe('pure JSON contracts, flat pipeline_wait & cursors (§4.2)', () => {
   it('ORCHESTRATOR_RULES drops plan approval step and buildPipelineTools exposes no plan_approve alias', async () => {
     const joined = ORCHESTRATOR_RULES.join(' ')
     expect(joined).toContain('plan_create')
+    expect(joined).toContain('aide_guide(topic: "plan")')
+    expect(joined).not.toContain('plan_guide')
     expect(joined).not.toContain('once approved')
     expect(joined).not.toContain('plan_approve')
 
@@ -907,5 +920,176 @@ describe('pure JSON contracts, flat pipeline_wait & cursors (§4.2)', () => {
       { projectPath: '/p', connectionId: 'c1', tabId: null }
     ) as { error?: { code: number; message: string } }
     expect(response.error?.message).toContain('Unknown tool')
+  })
+})
+
+describe('guide consolidation, description trimming & pipeline_status merge (§6.1)', () => {
+  const ctx: ToolContext = { projectPath: '/projects/s61', connectionId: 'c1', tabId: null, clientInfo: null }
+
+  it('removes pipeline_guide, plan_guide, toolbar_guide, and pipeline_runs without aliases while keeping pipeline_schema and pipeline_validate', async () => {
+    const tools = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', plans: {} as never }))
+    const names = tools.map((t) => t.name)
+    for (const removed of ['pipeline_guide', 'plan_guide', 'toolbar_guide', 'pipeline_runs']) {
+      expect(names).not.toContain(removed)
+    }
+    expect(names).toContain('pipeline_schema')
+    expect(names).toContain('pipeline_validate')
+    expect(names).toContain('aide_guide')
+
+    const server = new McpServer({ name: 'aide', version: '1.0', instructions: '' }, () => tools)
+    for (const removed of ['pipeline_guide', 'plan_guide', 'toolbar_guide', 'pipeline_runs']) {
+      const response = await server.handle(
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: removed, arguments: {} } },
+        { projectPath: '/p', connectionId: 'c1', tabId: null }
+      ) as { error?: { message: string } }
+      expect(response.error?.message).toContain('Unknown tool')
+    }
+  })
+
+  it('aide_guide routes all topics, keeps discovery keywords, validates unknown/non-string topics, and loads viewer-guide.md', async () => {
+    const viewerDoc = readFileSync(join(__dirname, '../../../../resources/docs/viewer-guide.md'), 'utf8')
+    expect(viewerDoc).toContain('range')
+    expect(viewerDoc).toContain('marks')
+    expect(viewerDoc).toContain('parent.postMessage')
+    expect(viewerDoc).toContain('dot')
+
+    const tool = buildPipelineTools(() => ({
+      aideVersion: '2.3.4',
+      launcherPath: 'L',
+      authoringGuide: () => '# Authoring',
+      planGuide: () => '# Plans',
+      toolbarGuide: () => '# Toolbar',
+      viewerGuide: () => viewerDoc
+    })).find((t) => t.name === 'aide_guide')!
+
+    // Discovery keywords and full enum when all features are enabled.
+    expect(tool.description).toContain('AIDE docs')
+    expect(tool.description).toContain('plans')
+    expect(tool.description).toContain('pipeline authoring')
+    expect(tool.description).toContain('toolbar buttons')
+    expect(tool.description).toContain('viewer HTML/image marks')
+    const topicProp = (tool.inputSchema as { properties: { topic: { enum: string[] } } }).properties.topic
+    expect(topicProp.enum).toEqual(['aide', 'pipeline', 'plan', 'toolbar', 'viewer'])
+
+    // Default topic ('aide')
+    const def = await tool.handler({}, ctx)
+    expect(def.isError).toBeUndefined()
+    expect(def.text).toContain('AIDE v2.3.4')
+    expect(def.text).toContain('`pipeline`')
+    expect(def.text).toContain('`plan`')
+    expect(def.text).toContain('`toolbar`')
+    expect(def.text).toContain('`viewer`')
+
+    // Local bundled topics
+    const pipe = await tool.handler({ topic: 'pipeline' }, ctx)
+    expect(pipe.isError).toBeUndefined()
+    expect(pipe.text).toContain('# Authoring')
+    expect(pipe.text).toContain('## Engine versions')
+
+    const plan = await tool.handler({ topic: 'plan' }, ctx)
+    expect(plan.isError).toBeUndefined()
+    expect(plan.text).toBe('# Plans')
+
+    const toolbar = await tool.handler({ topic: 'toolbar' }, ctx)
+    expect(toolbar.isError).toBeUndefined()
+    expect(toolbar.text).toBe('# Toolbar')
+
+    const viewer = await tool.handler({ topic: 'viewer' }, ctx)
+    expect(viewer.isError).toBeUndefined()
+    expect(viewer.text).toBe(viewerDoc)
+
+    // Unknown and non-string topics return isError: true listing available topics
+    const unknown = await tool.handler({ topic: 'unknown' }, ctx)
+    expect(unknown.isError).toBe(true)
+    expect(unknown.text).toContain('Unknown guide topic "unknown"')
+    expect(unknown.text).toContain('aide, pipeline, plan, toolbar, viewer')
+
+    for (const badTopic of [123, null, true, []]) {
+      const bad = await tool.handler({ topic: badTopic }, ctx)
+      expect(bad.isError).toBe(true)
+      expect(bad.text).toContain('Available topics:')
+    }
+  })
+
+  it('trims view_show description to 3-4 concise sentences pointing to aide_guide(topic: "viewer")', () => {
+    const viewTool = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L' })).find((t) => t.name === 'view_show')!
+    const sentences = viewTool.description.split(/\.\s+/).filter(Boolean)
+    expect(sentences.length).toBeGreaterThanOrEqual(3)
+    expect(sentences.length).toBeLessThanOrEqual(4)
+    expect(viewTool.description).toContain('aide_guide')
+    expect(viewTool.description).toContain('viewer')
+    expect(viewTool.description).toContain('range')
+    expect(viewTool.description).toContain('marks')
+    expect(viewTool.description).toContain('sandbox')
+  })
+
+  it('pipeline_status merges pipeline_runs via validated recentLimit (0..20) for inactive, active, and specific-run queries', async () => {
+    const allRuns = Array.from({ length: 25 }, (_, i) => ({
+      runId: `run-${i + 1}`,
+      machineId: 'code-feature',
+      status: 'finished',
+      result: 'success'
+    }))
+    let active: { runId: string; describe: () => Record<string, unknown> } | null = null
+    const manager = {
+      activeRun: () => active,
+      runs: () => allRuns,
+      runState: (_p: string, id: string) => id === 'run-2'
+        ? { runId: 'run-2', machineId: 'code-feature', status: 'finished', result: 'success', startedAt: '2026-12-21T10:00:00.000Z', finishedAt: '2026-12-21T10:05:00.000Z' }
+        : null
+    }
+    const statusTool = buildPipelineTools(() => ({ aideVersion: '1.0', launcherPath: 'L', manager: manager as never }))
+      .find((t) => t.name === 'pipeline_status')!
+
+    // Validation of recentLimit and runId
+    for (const badLimit of [-1, 21, 1.5, '5', null, Number.NaN]) {
+      const res = await statusTool.handler({ recentLimit: badLimit }, ctx)
+      expect(res.isError).toBe(true)
+      expect(res.text).toBe('"recentLimit" must be an integer between 0 and 20.')
+    }
+    for (const badRunId of ['', '   ', 42]) {
+      const res = await statusTool.handler({ runId: badRunId }, ctx)
+      expect(res.isError).toBe(true)
+      expect(res.text).toBe('"runId" must be a non-empty string.')
+    }
+
+    // Inactive: defaults to 5 recent runs
+    const inactiveDefault = JSON.parse((await statusTool.handler({}, ctx)).text) as { active: boolean; recentRuns: unknown[] }
+    expect(inactiveDefault.active).toBe(false)
+    expect(inactiveDefault.recentRuns).toHaveLength(5)
+
+    // Inactive: recentLimit: 20 returns up to 20
+    const inactiveMax = JSON.parse((await statusTool.handler({ recentLimit: 20 }, ctx)).text) as { active: boolean; recentRuns: unknown[] }
+    expect(inactiveMax.active).toBe(false)
+    expect(inactiveMax.recentRuns).toHaveLength(20)
+
+    // Inactive: recentLimit: 0 returns empty recentRuns
+    const inactiveZero = JSON.parse((await statusTool.handler({ recentLimit: 0 }, ctx)).text) as { active: boolean; recentRuns: unknown[] }
+    expect(inactiveZero).toEqual({ active: false, recentRuns: [] })
+
+    // Specific inactive runId: omits recentRuns by default and when recentLimit is 0, includes when recentLimit > 0
+    const specificDefault = JSON.parse((await statusTool.handler({ runId: 'run-2' }, ctx)).text) as Record<string, unknown>
+    expect(specificDefault.runId).toBe('run-2')
+    expect(specificDefault.recentRuns).toBeUndefined()
+
+    const specificZero = JSON.parse((await statusTool.handler({ runId: 'run-2', recentLimit: 0 }, ctx)).text) as Record<string, unknown>
+    expect(specificZero.recentRuns).toBeUndefined()
+
+    const specificWithRecent = JSON.parse((await statusTool.handler({ runId: 'run-2', recentLimit: 3 }, ctx)).text) as { runId: string; recentRuns: unknown[] }
+    expect(specificWithRecent.runId).toBe('run-2')
+    expect(specificWithRecent.recentRuns).toHaveLength(3)
+
+    // Active run: omits recentRuns by default and when recentLimit is 0, includes when recentLimit > 0
+    active = { runId: 'run-active', describe: () => ({ runId: 'run-active', status: 'running', step: 'implement' }) }
+    const activeDefault = JSON.parse((await statusTool.handler({}, ctx)).text) as Record<string, unknown>
+    expect(activeDefault).toMatchObject({ runId: 'run-active', status: 'running', recentEvents: [] })
+    expect(activeDefault.recentRuns).toBeUndefined()
+
+    const activeZero = JSON.parse((await statusTool.handler({ recentLimit: 0 }, ctx)).text) as Record<string, unknown>
+    expect(activeZero.recentRuns).toBeUndefined()
+
+    const activeWithRecent = JSON.parse((await statusTool.handler({ recentLimit: 4 }, ctx)).text) as { runId: string; recentRuns: unknown[] }
+    expect(activeWithRecent.runId).toBe('run-active')
+    expect(activeWithRecent.recentRuns).toHaveLength(4)
   })
 })

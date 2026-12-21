@@ -65,16 +65,19 @@ describe('plan MCP tool schemas', () => {
     expect(opProps?.task?.properties?.milestone).toMatchObject({ type: 'boolean' })
     expect(opProps?.into?.items?.properties?.milestone).toMatchObject({ type: 'boolean' })
   })
-  it('exposes optional boolean activate on plan_create and removes plan_approve completely', () => {
+  it('exposes optional boolean activate on plan_create and removes plan_approve and plan_guide completely', () => {
     const tools = buildPlanTools(() => ({
       waitAfter: dummyWait,
       lastEvent: () => 0
     }))
     expect(tools.find((t) => t.name === 'plan_approve')).toBeUndefined()
+    expect(tools.find((t) => t.name === 'plan_guide')).toBeUndefined()
     const createTool = tools.find((t) => t.name === 'plan_create')!
     expect(createTool.description).toContain('approved')
     expect(createTool.description).toContain('plan_run')
     expect((createTool.inputSchema as SchemaObj).properties?.activate).toMatchObject({ type: 'boolean' })
+    const orchCliDesc = ((createTool.inputSchema as SchemaObj).properties?.orchestrator?.properties?.cli as { description?: string } | undefined)?.description
+    expect(orchCliDesc).toContain('aide_guide(topic: "plan")')
   })
 })
 

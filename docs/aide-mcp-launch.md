@@ -31,7 +31,7 @@ the server in its own config.
   declares `aideMcp` (`aideMcpField`). Unsupported CLIs show it disabled with
   the reason. Turning it off gives the CLI no server at its next launch.
 - **The server says when to use it**: its `instructions` (`serverInstructions`)
-  and the `pipeline_hello` description tell the agent to use plans and
+  and Codex's `SessionStart` context tell the agent to use plans and
   pipelines on its own whenever a task is big enough that implementation
   details would crowd out its strategic view: the details go to pipeline runs,
   the agent stays the Strategist.
@@ -39,13 +39,12 @@ the server in its own config.
   `src/main/pipeline/mcp/tools.ts`) is shown read-only in Settings → CLI
   Settings, next to an **Override** button. An override (`agents.
   workInstructionOverride` in the app config, `null` for AIDE's) replaces it in
-  the server instructions and the `pipeline_hello` description; an empty one
+  the server instructions (and Codex's `SessionStart` context); an empty one
   gives agents no instruction, and the tools stay available. AIDE's text is
   never copied into the config, so AIDE updates to it reach everyone who has
   not overridden it, and **Use AIDE's instruction** drops an override at any
   time. The server reads the setting at every `initialize`, so it applies to
-  sessions started after saving. Not every client shows server instructions; every client shows tool
-  descriptions.
+  sessions started after saving.
 
 A tab started before AIDE's server came up has no server; AIDE starts the
 server before it opens any project.
@@ -97,20 +96,23 @@ after an AIDE restart.
 Agent-facing docs stay inside AIDE (`resources/docs/`) and reach agents only
 through the server, so they always match the running AIDE:
 
-| Tool | Doc |
+| Tool / topic | Doc |
 |---|---|
 | `pipeline_hello` | Strategist rules and event delivery (`ORCHESTRATOR_RULES`, `eventDeliveryText` in `src/main/pipeline/mcp/tools.ts`) |
-| `pipeline_guide` | `pipeline-authoring.md` plus the engine version history |
-| `plan_guide` | `plan-guide.md` |
-| `toolbar_guide` | `toolbar.md` |
+| `aide_guide` (`topic: "aide"`, default) | AIDE overview, GitHub source/docs links, and index of local `aide_guide` topics |
+| `aide_guide` (`topic: "pipeline"`) | Enabled CLIs, `pipeline-authoring.md`, and engine version history (gated by `features.pipelines`) |
+| `aide_guide` (`topic: "plan"`) | Enabled CLIs and `plan-guide.md` (gated by `features.plans`) |
+| `aide_guide` (`topic: "toolbar"`) | `toolbar.md` |
+| `aide_guide` (`topic: "viewer"`) | `viewer-guide.md` (`view_show` range bounds, image marks, HTML sandbox) |
 
-The server instructions name the three guides, so a client that defers tool
-schemas still knows they exist. Docs are not copied into projects any more: on
-project open AIDE deletes the old copies `.aide/docs/toolbar.md` and
-`.aide/docs/orchestration-mcp.md` when they were created before 2027
-(`src/main/config/legacyDocs.ts`). A prompt that depends on a guide (the
-toolbar AI helper) tells the agent to report a missing AIDE MCP to the user
-instead of guessing.
+The server instructions list `aide_guide` and its enabled topics, so a client
+that defers tool schemas still knows they exist. Docs are not copied into
+projects any more: on project open AIDE deletes the old copies
+`.aide/docs/toolbar.md` and `.aide/docs/orchestration-mcp.md` when they were
+created before 2027 (`src/main/config/legacyDocs.ts`). A prompt that depends on
+a guide (the toolbar AI helper) tells the agent to call `aide_guide` with
+`topic: "toolbar"` and report a missing AIDE MCP to the user instead of
+guessing.
 
 ## A session started outside AIDE
 

@@ -207,7 +207,10 @@ describe('PipelineManager through the MCP tools', () => {
       stepType: 'commit',
       artifactPath: expect.stringMatching(/outputs[/\\]commit-1\.json$/)
     })
-    expect((await call(server, dir, 'pipeline_runs')).data).toEqual([expect.objectContaining({ runId, status: 'finished' })])
+    expect((await call(server, dir, 'pipeline_status', { recentLimit: 20 })).data).toMatchObject({
+      runId,
+      recentRuns: [expect.objectContaining({ runId, status: 'finished' })]
+    })
   })
 
   it('does not mix a previous visit output into an in-progress repeated check visit', async () => {

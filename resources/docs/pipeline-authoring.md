@@ -2,7 +2,7 @@
 
 This guide is for the agent asked to **prepare pipelines for a project**. You
 write machine files and role files; AIDE executes them. Returned by the
-`pipeline_guide` MCP tool.
+`aide_guide` MCP tool with `topic: "pipeline"`.
 
 ## 1. Workflow
 

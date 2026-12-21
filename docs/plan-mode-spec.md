@@ -5,7 +5,7 @@ object; it does not wrap each harness's own planning mode. A model may think in 
 mode, but what it hands over is the same JSON file.
 
 Status: implemented. The agent-facing guide is `resources/docs/plan-guide.md`
-(the `plan_guide` tool); orchestration is `docs/pipeline-orchestration-plan.md`.
+(the `aide_guide` tool with `topic: "plan"`); orchestration is `docs/pipeline-orchestration-plan.md`.
 
 ## Roles
 

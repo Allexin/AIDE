@@ -43,7 +43,7 @@ export interface ToolEnvironment {
   manager?: PipelineManager
   /** Headless CLIs currently enabled in AIDE Settings. */
   enabledClis?: () => EnabledCliInfo[]
-  /** Authoring guide text (`pipeline_guide`). */
+  /** Authoring guide text (`aide_guide` topic `"pipeline"`). */
   authoringGuide?: () => string
   /** Smoke test of a machine (`pipeline_smoke`). */
   smoke?: (projectPath: string, machineId: string, pingAgents: boolean, options?: { signal?: AbortSignal }) => Promise<SmokeResult>
@@ -51,10 +51,12 @@ export interface ToolEnvironment {
   plans?: PlanService
   /** Project lessons and Curator proposals (`memory_*` tools). */
   memory?: MemoryService
-  /** Plan guide text (`plan_guide`). */
+  /** Plan guide text (`aide_guide` topic `"plan"`). */
   planGuide?: () => string
-  /** Toolbar guide text (`toolbar_guide`). */
+  /** Toolbar guide text (`aide_guide` topic `"toolbar"`). */
   toolbarGuide?: () => string
+  /** File viewer guide text (`aide_guide` topic `"viewer"`). */
+  viewerGuide?: () => string
   /** The work instruction in effect (AIDE's or the user's override); empty for none. */
   workInstruction?: () => string
   /** The prompt-cache lifetime of the agent in a tab, when AIDE can tell. */
@@ -76,7 +78,7 @@ export interface ToolEnvironment {
 
 export const ORCHESTRATOR_RULES = [
   'You are the Strategist of this project: you decide what gets done, and AIDE and other agents do it.',
-  'AIDE executes pipeline machines deterministically: it spawns step agents, runs checks, repeats loops, commits and reports. Work that takes several tasks goes into an AIDE plan (plan_guide, plan_create): once shown to the user and active, plan_run walks it task by task, and an Orchestrator, a short-lived agent with no context of its own, checks each step and starts the next one, or wakes you; when the plan lets it, it also answers the escalations inside a step, and passes on to you what it cannot decide. You write and change the plan, answer what the runs and the Orchestrator bring you, and talk to the user. For one concrete task, plan or no plan, pipeline_start runs a machine directly.',
+  'AIDE executes pipeline machines deterministically: it spawns step agents, runs checks, repeats loops, commits and reports. Work that takes several tasks goes into an AIDE plan (aide_guide(topic: "plan"), plan_create): once shown to the user and active, plan_run walks it task by task, and an Orchestrator, a short-lived agent with no context of its own, checks each step and starts the next one, or wakes you; when the plan lets it, it also answers the escalations inside a step, and passes on to you what it cannot decide. You write and change the plan, answer what the runs and the Orchestrator bring you, and talk to the user. For one concrete task, plan or no plan, pipeline_start runs a machine directly.',
   'While a run is executing, leave the working tree to it: do not edit files yourself. Plan edits go through plan_edit and are safe at any time.',
   'Do not give step agents a way out in task texts or params ("if you cannot finish, escalate"): they take it early. A step that should stop has blocked / plan_wrong and escalations for real obstacles. When an implementer reports blocked without naming a real obstacle, retry the step with a concrete instruction to start implementing.',
   'Never start a run in the same batch of calls as the edits it depends on: if an edit fails, the run starts on stale documents.',
@@ -127,13 +129,14 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     ...(features.webView ? ['web view (web_view)'] : []),
     'file tree (filetree_highlight)',
     'apps (app_*)',
-    ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (agent_spawn)'] : [])
+    ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (agent_spawn)'] : []),
+    'guides (aide_guide)'
   ]
   const intro = [
     `AIDE tools: ${summaryParts.join(', ')}.`,
     ...(features.pipelines ? ['Pipeline orchestration (pipeline_* tools): AIDE runs pipeline machines — multi-step agent work with checks, review loops and commits — deterministically, and you orchestrate them.'] : []),
     ...(features.pipelines ? ['Project lessons (memory_list, memory_proposals, memory_apply): inspect approved pipeline lessons and Curator proposals, and approve, update, revalidate, or dismiss them.'] : []),
-    ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; plan_guide says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
+    ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; aide_guide(topic: "plan") says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
     ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
     ...(features.agents ? ['Subagents (agent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use agent_wait for results.'] : []),
     'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.',
@@ -141,17 +144,18 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
     'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
     'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
   ].join(' ')
-  const guides = [
-    ...(features.pipelines ? ['pipeline_guide (writing machines)'] : []),
-    ...(features.plans ? ['plan_guide (writing plans)'] : []),
-    'toolbar_guide (toolbar buttons in aide/toolbar.json)',
-    'aide_guide (questions about AIDE itself — points to its GitHub source & docs)'
+  const guideTopics = [
+    'aide (questions about AIDE itself — GitHub source & docs)',
+    ...(features.pipelines ? ['pipeline (writing machines)'] : []),
+    ...(features.plans ? ['plan (writing plans)'] : []),
+    'toolbar (toolbar buttons in aide/toolbar.json)',
+    'viewer (view_show ranges, image marks, HTML sandbox)'
   ]
   const rest = [
     // The work instruction sends agents to pipeline runs: it goes with pipelines.
     features.pipelines ? workInstructionFor(workInstruction, features).trim() : '',
     features.pipelines ? 'Start with pipeline_hello: it returns the rules and how to receive pipeline events.' : '',
-    `Guides, read when the task calls for them: ${guides.join(', ')}.`
+    `Guides via aide_guide(topic), read when the task calls for them: ${guideTopics.join(', ')}.`
   ].filter(Boolean).join(' ')
   return [intro, rest].filter(Boolean).join('\n\n')
 }
@@ -163,7 +167,7 @@ export const CODEX_SESSION_CONTEXT_TOOL = 'aide_session_context'
 export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): string {
   const examples = [
     ...(features.pipelines ? ['`pipeline_hello`'] : []),
-    ...(features.plans ? ['`plan_guide`'] : []),
+    '`aide_guide`',
     '`view_show`',
     ...(features.webView ? ['`web_view`'] : []),
     '`filetree_highlight`',
@@ -351,7 +355,7 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
   const tools: ToolDefinition[] = [
     {
       name: 'pipeline_hello',
-      description: ['Start here for pipeline orchestration.', workInstructionFor(env().workInstruction?.() ?? AIDE_WORK_INSTRUCTION, features).trim(), 'Confirms the connection to AIDE and returns the rules for the Strategist and how to receive pipeline events.'].filter(Boolean).join(' '),
+      description: 'Start here for pipeline orchestration. Confirms the connection to AIDE and returns the Strategist rules, enabled CLIs, project git setup, and how to receive pipeline events.',
       inputSchema: OBJECT({}),
       handler: async (_args, context) => {
         const { aideVersion, launcherPath, manager: pipelines, memory, features = ALL_FEATURES_ON } = env()
@@ -449,20 +453,44 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     },
     {
       name: 'pipeline_status',
-      description: 'Status of the active run (or a given run): current step, loop iterations, visits per step, pending escalation, the last few events.',
-      inputSchema: OBJECT({ runId: RUN_ID }),
+      description: 'Status of the active run (or a given run): current step, loop iterations, visits per step, pending escalation, the last few events, and optionally recent project runs (defaults to 5 recent runs when inactive; pass recentLimit 0..20 to list up to 20 recent runs even when a run is active or a runId is specified).',
+      inputSchema: OBJECT({
+        runId: RUN_ID,
+        recentLimit: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 20,
+          description: 'Number of recent project runs to include (0..20). Defaults to 5 when no run is active; pass > 0 to also include recentRuns when querying an active or specific run.'
+        }
+      }),
       handler: (args, { projectPath }) => {
+        if (args.runId !== undefined && (typeof args.runId !== 'string' || !args.runId.trim())) {
+          return fail('"runId" must be a non-empty string.')
+        }
+        let explicitRecentLimit: number | undefined
+        if (args.recentLimit !== undefined) {
+          if (typeof args.recentLimit !== 'number' || !Number.isInteger(args.recentLimit) || args.recentLimit < 0 || args.recentLimit > 20) {
+            return fail('"recentLimit" must be an integer between 0 and 20.')
+          }
+          explicitRecentLimit = args.recentLimit
+        }
         const m = manager()
         const run = m.activeRun(projectPath)
         const runId = typeof args.runId === 'string' ? args.runId : run?.runId
-        if (!runId) return data({ active: false, recentRuns: m.runs(projectPath).slice(0, 5) })
+        if (!runId) {
+          const limit = explicitRecentLimit ?? 5
+          return data({ active: false, recentRuns: limit > 0 ? m.runs(projectPath).slice(0, limit) : [] })
+        }
+        const recentRunsField = () => explicitRecentLimit !== undefined && explicitRecentLimit > 0
+          ? { recentRuns: m.runs(projectPath).slice(0, explicitRecentLimit) }
+          : {}
         if (run && run.runId === runId) {
           const recent = pipelineEvents.since(projectPath, runId, 0).slice(-5).map((e) => ({ id: e.id, type: e.type, summary: e.data.summary }))
-          return data({ ...run.describe(), recentEvents: recent })
+          return data({ ...run.describe(), recentEvents: recent, ...recentRunsField() })
         }
         const state = m.runState(projectPath, runId)
         return state
-          ? data({ runId, machine: state.machineId, status: state.status, result: state.result, startedAt: state.startedAt, finishedAt: state.finishedAt })
+          ? data({ runId, machine: state.machineId, status: state.status, result: state.result, startedAt: state.startedAt, finishedAt: state.finishedAt, ...recentRunsField() })
           : fail(`Unknown run ${runId}.`)
       }
     },
@@ -748,14 +776,6 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       }
     },
     {
-      name: 'pipeline_runs',
-      description: 'Recent runs of this project with their status.',
-      inputSchema: OBJECT({}),
-      handler: (_args, { projectPath }) => {
-        return data(manager().runs(projectPath).slice(0, 20))
-      }
-    },
-    {
       name: 'pipeline_schema',
       description: 'JSON Schema of a machine file (aide/pipelines/*.json), for authoring machines.',
       inputSchema: OBJECT({}),
@@ -764,51 +784,94 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
         return data(machineFileSchema(clis?.map((c) => c.id)))
       }
     },
-    {
-      name: 'pipeline_guide',
-      description: 'How to author pipeline machines and role files for this project: the step tree, loops, contracts, examples. Read before writing machines.',
-      inputSchema: OBJECT({}),
-      handler: () => {
-        const guide = env().authoringGuide?.()
-        if (!guide) return fail('The authoring guide is not available.')
-        const clis = env().enabledClis?.()
-        const header = clis ? `${enabledClisSection(clis)}\n\n` : ''
-        return ok(`${header}${guide}\n\n${engineVersionsText()}`)
+    (() => {
+      const enabledTopics = (f: FeatureSet): string[] => [
+        'aide',
+        ...(f.pipelines ? ['pipeline'] : []),
+        ...(f.plans ? ['plan'] : []),
+        'toolbar',
+        'viewer'
+      ]
+      const listedTopics = enabledTopics(features)
+      const keywordParts = [
+        'AIDE docs (UI, settings, shortcuts, remote access, troubleshooting)',
+        ...(features.plans ? ['plans (plan format, tasks, Orchestrator prompt, autopilot)'] : []),
+        ...(features.pipelines ? ['pipeline authoring (step tree, loops, contracts, role files)'] : []),
+        'toolbar buttons (aide/toolbar.json)',
+        'viewer HTML/image marks (view_show range, marks, sandbox)'
+      ]
+      return {
+        name: 'aide_guide',
+        description: `Read AIDE reference guides by topic (default "aide"): ${keywordParts.join(', ')}.`,
+        inputSchema: OBJECT({
+          topic: {
+            type: 'string',
+            enum: listedTopics,
+            description: `Guide topic (default "aide"): ${listedTopics.join(', ')}.`
+          }
+        }),
+        handler: (args) => {
+          const current = env()
+          const currentFeatures = current.features ?? ALL_FEATURES_ON
+          const activeTopics = enabledTopics(currentFeatures)
+          if (args.topic !== undefined && typeof args.topic !== 'string') {
+            return fail(`"topic" must be a string. Available topics: ${activeTopics.join(', ')}.`)
+          }
+          const topic = args.topic === undefined ? 'aide' : args.topic
+          if (topic === 'aide') {
+            const version = current.aideVersion
+            const localTopics = [
+              ...(currentFeatures.pipelines ? ['- `pipeline` — authoring pipeline machines, role files, enabled CLIs, and engine version history'] : []),
+              ...(currentFeatures.plans ? ['- `plan` — writing plans, tasks, Orchestrator prompts, autopilot, and enabled CLIs'] : []),
+              '- `toolbar` — configuring toolbar buttons in `aide/toolbar.json` and personal `toolbar.json`',
+              '- `viewer` — `view_show` range bounds, image mark schemas/coordinates, and HTML sandbox messaging'
+            ]
+            return ok([
+              `AIDE v${version} is open-source: https://github.com/Allexin/AIDE`,
+              '',
+              'When the user asks how to use AIDE, where a feature or setting lives, what shortcuts exist, or how something works internally, inspect the actual docs and source on GitHub instead of guessing:',
+              '- Repository: https://github.com/Allexin/AIDE',
+              `- Raw files (main / release tag v${version}): https://raw.githubusercontent.com/Allexin/AIDE/main/<path> (or replace \`main\` with \`v${version}\`)`,
+              '- File tree API: https://api.github.com/repos/Allexin/AIDE/git/trees/main?recursive=1',
+              '',
+              'Where to look first:',
+              '- `README.md` — user-facing overview of AIDE features and UI',
+              '- `AGENTS.md` — architecture, panels, config paths, and conventions',
+              '- `docs/` — feature specs (remote access, self-update, file viewer, crash diagnostics, etc.)',
+              '- `src/main/` and `src/renderer/src/` — exact implementation, shortcuts, settings, and UI',
+              '',
+              'Bundled local `aide_guide(topic)` references (no network needed):',
+              ...localTopics
+            ].join('\n'))
+          }
+          if (topic === 'pipeline') {
+            if (!currentFeatures.pipelines) return fail(featureOffText('pipelines'))
+            const guide = current.authoringGuide?.()
+            if (!guide) return fail('The authoring guide is not available.')
+            const clis = current.enabledClis?.()
+            const header = clis ? `${enabledClisSection(clis)}\n\n` : ''
+            return ok(`${header}${guide}\n\n${engineVersionsText()}`)
+          }
+          if (topic === 'plan') {
+            if (!currentFeatures.plans) return fail(featureOffText('plans'))
+            const guide = current.planGuide?.()
+            if (!guide) return fail('The plan guide is not available.')
+            const clis = current.enabledClis?.()
+            const header = clis ? `${enabledClisSection(clis)}\n\n` : ''
+            return ok(`${header}${guide}`)
+          }
+          if (topic === 'toolbar') {
+            const guide = current.toolbarGuide?.()
+            return guide ? ok(guide) : fail('The toolbar guide is not available.')
+          }
+          if (topic === 'viewer') {
+            const guide = current.viewerGuide?.()
+            return guide ? ok(guide) : fail('The viewer guide is not available.')
+          }
+          return fail(`Unknown guide topic "${topic}". Available topics: ${activeTopics.join(', ')}.`)
+        }
       }
-    },
-    {
-      name: 'toolbar_guide',
-      description: 'How AIDE toolbar buttons are configured: aide/toolbar.json (shared) and the personal toolbar.json, button fields, variables, log channels, sounds. Read it before editing either file.',
-      inputSchema: OBJECT({}),
-      handler: () => {
-        const guide = env().toolbarGuide?.()
-        return guide ? ok(guide) : fail('The toolbar guide is not available.')
-      }
-    },
-    {
-      name: 'aide_guide',
-      description: 'How to answer user questions about AIDE itself (UI, settings, shortcuts, remote access, accounts, CLIs, troubleshooting): points to AIDE\'s public GitHub repository so you can inspect the actual docs and source code instead of guessing.',
-      inputSchema: OBJECT({}),
-      handler: () => {
-        const version = env().aideVersion
-        return ok([
-          `AIDE v${version} is open-source: https://github.com/Allexin/AIDE`,
-          '',
-          'When the user asks how to use AIDE, where a feature or setting lives, what shortcuts exist, or how something works internally, inspect the actual docs and source on GitHub instead of guessing:',
-          '- Repository: https://github.com/Allexin/AIDE',
-          `- Raw files (main / release tag v${version}): https://raw.githubusercontent.com/Allexin/AIDE/main/<path> (or replace \`main\` with \`v${version}\`)`,
-          '- File tree API: https://api.github.com/repos/Allexin/AIDE/git/trees/main?recursive=1',
-          '',
-          'Where to look first:',
-          '- `README.md` — user-facing overview of AIDE features and UI',
-          '- `AGENTS.md` — architecture, panels, config paths, and conventions',
-          '- `docs/` — feature specs (remote access, self-update, file viewer, crash diagnostics, etc.)',
-          '- `src/main/` and `src/renderer/src/` — exact implementation, shortcuts, settings, and UI',
-          '',
-          'Use whatever tool you have available (web fetch, curl, or gh) to read the relevant files and give an accurate answer. For pipelines, plans, and toolbar buttons, the local MCP guides (`pipeline_guide`, `plan_guide`, `toolbar_guide`) are already bundled and need no network.'
-        ].join('\n'))
-      }
-    },
+    })(),
     {
       name: CODEX_SESSION_CONTEXT_TOOL,
       description: 'Return full feature-aware AIDE discovery guidance formatted for the Codex SessionStart hook.',
@@ -838,8 +901,6 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
       plans: env().plans,
       memory: env().memory,
       pipelinesEnabled: (env().features ?? ALL_FEATURES_ON).pipelines,
-      guide: env().planGuide,
-      enabledClis: env().enabledClis,
       lastEvent: lastProjectEventId,
       waitAfter: async (context, since, seconds) => {
         return waitPayload(context, null, since, waitSeconds(seconds, DEFAULT_WAIT_SEC), env())

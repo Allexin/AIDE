@@ -24,7 +24,7 @@ planning, leave that mode, then call `plan_create`.
 ## Writing a plan
 
 1. Read the project and agree the goal with the user.
-2. Make sure machines exist for the work (`pipeline_list`, `pipeline_guide`).
+2. Make sure machines exist for the work (`pipeline_list`, `aide_guide` with `topic: "pipeline"`).
 3. `plan_create` with the tasks: the plan is created ready to use
    (`state: "approved"`). Give it a `goal` and, for more than a few tasks, a
    `spec`: the document that says where the whole plan is going. The

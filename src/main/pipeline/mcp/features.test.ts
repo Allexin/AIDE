@@ -23,7 +23,16 @@ function server(featuresOf: (projectPath: string) => FeatureSet): McpServer {
       const feature = toolFeature(name)
       return feature && !featuresOf(context.projectPath)[feature] ? featureOffText(feature) : null
     }
-  }, (context) => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'L', plans, planGuide: () => 'plan guide', features: featuresOf(context.projectPath) })))
+  }, (context) => buildPipelineTools(() => ({
+    aideVersion: 't',
+    launcherPath: 'L',
+    plans,
+    authoringGuide: () => 'pipeline guide',
+    planGuide: () => 'plan guide',
+    toolbarGuide: () => 'toolbar guide',
+    viewerGuide: () => 'viewer guide',
+    features: featuresOf(context.projectPath)
+  })))
 }
 
 const context = (projectPath = 'p'): RequestContext => ({ projectPath, connectionId: 'c', tabId: null })
@@ -49,15 +58,22 @@ describe('feature switches in the MCP server', () => {
     expect(allOn.map((t) => [t.name, t.description])).toEqual(plain.map((t) => [t.name, t.description]))
     const { tools, instructions } = await session(server(() => ALL_FEATURES_ON))
     for (const prefix of ['pipeline_', 'plan_', 'agent_']) expect(tools.some((t) => t.startsWith(prefix))).toBe(true)
+    for (const removed of ['pipeline_guide', 'plan_guide', 'toolbar_guide', 'pipeline_runs']) {
+      expect(tools).not.toContain(removed)
+    }
+    expect(tools).toContain('pipeline_schema')
+    expect(tools).toContain('pipeline_validate')
+    expect(tools).toContain('aide_guide')
     expect(instructions).toContain('pipeline_hello')
-    expect(instructions).toContain('plan_guide')
+    expect(instructions).toContain('aide_guide')
     expect(instructions).toContain('agent_list')
 
-    // Compact leading index must fit within Codex CLI's ~250-char deferred namespace preview
+    // Compact leading index sentence must stay <= 240 chars (Codex CLI truncates around ~250 chars)
     // while keeping every enabled domain visible before truncation.
-    const preview = instructions.slice(0, 240)
-    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'agent_list', 'agent_spawn']) {
-      expect(preview).toContain(token)
+    const firstSentence = instructions.slice(0, instructions.indexOf('. ') + 1)
+    expect(firstSentence.length).toBeLessThanOrEqual(240)
+    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'agent_list', 'agent_spawn', 'aide_guide']) {
+      expect(firstSentence).toContain(token)
     }
   })
 
@@ -65,10 +81,18 @@ describe('feature switches in the MCP server', () => {
     const mcp = server(() => off('pipelines'))
     const { tools, instructions } = await session(mcp)
     expect(tools.filter((t) => t.startsWith('pipeline_'))).toEqual([])
-    expect(tools).toContain('toolbar_guide')
+    expect(tools).toContain('aide_guide')
     expect(instructions).not.toContain('pipeline_')
     expect(instructions).not.toContain(AIDE_WORK_INSTRUCTION)
-    expect(instructions).toContain('plan_guide')
+    expect(instructions).toContain('aide_guide(topic: "plan")')
+
+    const listed = await mcp.handle({ jsonrpc: '2.0', id: 10, method: 'tools/list' }, context()) as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties?: { topic?: { enum?: string[] } } } }> } }
+    const guideTool = listed.result.tools.find((t) => t.name === 'aide_guide')!
+    expect(guideTool.inputSchema.properties?.topic?.enum).toEqual(['aide', 'plan', 'toolbar', 'viewer'])
+    expect(guideTool.description).not.toContain('pipeline')
+    expect(await call(mcp, 'aide_guide', 'p', { topic: 'pipeline' })).toEqual({ text: 'Pipelines are turned off in Settings.', isError: true })
+    expect((await call(mcp, 'aide_guide', 'p', { topic: 'plan' })).text).toBe('plan guide')
+    expect((await call(mcp, 'aide_guide', 'p')).text).not.toContain('`pipeline`')
 
     expect(tools).toContain('plan_run')
     const run = await call(mcp, 'plan_run')
@@ -91,8 +115,13 @@ describe('feature switches in the MCP server', () => {
     expect(instructions).not.toContain(AIDE_WORK_INSTRUCTION)
     expect(instructions).toContain(AIDE_WORK_INSTRUCTION_WITHOUT_PLANS)
     expect(instructions).toContain('pipeline_hello')
-    const listed = await mcp.handle({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, context()) as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties?: Record<string, unknown> } }> } }
+    const listed = await mcp.handle({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, context()) as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties?: Record<string, { enum?: string[] }> } }> } }
     expect(listed.result.tools.find((t) => t.name === 'pipeline_hello')!.description).not.toMatch(/\bplans?\b/i)
+    const guideTool = listed.result.tools.find((t) => t.name === 'aide_guide')!
+    expect(guideTool.inputSchema.properties?.topic?.enum).toEqual(['aide', 'pipeline', 'toolbar', 'viewer'])
+    expect(guideTool.description).not.toMatch(/\bplans?\b/i)
+    expect(await call(mcp, 'aide_guide', 'p', { topic: 'plan' })).toEqual({ text: 'Plans are turned off in Settings.', isError: true })
+    expect((await call(mcp, 'aide_guide', 'p')).text).not.toContain('`plan`')
     const startTool = listed.result.tools.find((t) => t.name === 'pipeline_start')!
     expect(startTool.inputSchema.properties?.planTask).toBeUndefined()
     expect(startTool.description).not.toContain('planTask')
@@ -135,17 +164,23 @@ describe('feature switches in the MCP server', () => {
     const mcp = server((projectPath) => projectPath === 'a' ? { pipelines: false, plans: false, agents: false, webView: false } : ALL_FEATURES_ON)
     const a = await session(mcp, 'a')
     const b = await session(mcp, 'b')
-    expect(a.tools).toEqual(['toolbar_guide', 'aide_guide', 'view_show', 'filetree_highlight', 'app_list', 'app_attach', 'app_call', 'app_detach'])
+    expect(a.tools).toEqual(['aide_guide', 'view_show', 'filetree_highlight', 'app_list', 'app_attach', 'app_call', 'app_detach'])
     expect(b.tools.length).toBeGreaterThan(20)
     expect(b.instructions).toContain('pipeline_hello')
   })
 
-  it('aide_guide points agents to the public GitHub repository with the running version', async () => {
+  it('aide_guide points agents to the public GitHub repository with the running version and lists only enabled local topics', async () => {
     const mcp = server(() => ({ pipelines: false, plans: false, agents: false, webView: false }))
     const res = await call(mcp, 'aide_guide')
     expect(res.isError).toBeUndefined()
     expect(res.text).toContain('https://github.com/Allexin/AIDE')
     expect(res.text).toContain('AIDE vt')
+    expect(res.text).toContain('`toolbar`')
+    expect(res.text).toContain('`viewer`')
+    expect(res.text).not.toContain('`pipeline`')
+    expect(res.text).not.toContain('`plan`')
+    expect((await call(mcp, 'aide_guide', 'p', { topic: 'toolbar' })).text).toBe('toolbar guide')
+    expect((await call(mcp, 'aide_guide', 'p', { topic: 'viewer' })).text).toBe('viewer guide')
   })
 
   it('a change of the switches reaches the next session', async () => {
@@ -169,12 +204,13 @@ describe('feature switches in the MCP server', () => {
     expect(allOut.hookSpecificOutput.hookEventName).toBe('SessionStart')
     expect(allOut.hookSpecificOutput.additionalContext).toContain(serverInstructions(AIDE_WORK_INSTRUCTION, ALL_FEATURES_ON))
     expect(allOut.hookSpecificOutput.additionalContext).toContain('`pipeline_hello`')
-    expect(allOut.hookSpecificOutput.additionalContext).toContain('`plan_guide`')
+    expect(allOut.hookSpecificOutput.additionalContext).toContain('`aide_guide`')
     expect(allOut.hookSpecificOutput.additionalContext).toContain('`agent_list`')
 
     const noPlansOut = JSON.parse((await call(mcp, CODEX_SESSION_CONTEXT_TOOL, 'no-plans')).text) as { hookSpecificOutput: { additionalContext: string } }
     expect(noPlansOut.hookSpecificOutput.additionalContext).not.toMatch(/\bplans?\b/i)
     expect(noPlansOut.hookSpecificOutput.additionalContext).not.toContain('plan_guide')
+    expect(noPlansOut.hookSpecificOutput.additionalContext).toContain('`aide_guide`')
     expect(noPlansOut.hookSpecificOutput.additionalContext).toContain('`pipeline_hello`')
 
     const minimalOut = JSON.parse((await call(mcp, CODEX_SESSION_CONTEXT_TOOL, 'minimal')).text) as { hookSpecificOutput: { additionalContext: string } }
@@ -182,6 +218,7 @@ describe('feature switches in the MCP server', () => {
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('plan_')
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('agent_')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('mcp__aide')
+    expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`aide_guide`')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`view_show`')
   })
 })

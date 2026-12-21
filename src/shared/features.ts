@@ -104,7 +104,7 @@ export function featureOffText(name: FeatureName): string {
 /** Why plan_run (and "Run plan") is unavailable while pipelines are off. */
 export const PLAN_RUN_OFF_TEXT = 'The plan autopilot is unavailable: plans run through pipelines, which are turned off in Settings. The other plan tools work.'
 
-/** MCP tools that belong to a switch, by name prefix; other tools (toolbar_guide) have none. */
+/** MCP tools that belong to a switch, by name prefix; other tools (aide_guide) have none. */
 export function toolFeature(toolName: string): FeatureName | null {
   if (toolName.startsWith('pipeline_') || toolName.startsWith('memory_')) return 'pipelines'
   if (toolName.startsWith('plan_')) return 'plans'

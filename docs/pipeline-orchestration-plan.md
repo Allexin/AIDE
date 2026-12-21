@@ -168,7 +168,7 @@ A machine file contains:
 ### 2.2 Authoring workflow
 
 1. User asks the agent: "prepare pipelines for this project".
-2. The agent calls MCP `pipeline_guide` (authoring rules, primitives, examples)
+2. The agent calls MCP `aide_guide(topic: "pipeline")` (authoring rules, primitives, examples)
    and `pipeline_schema` (JSON Schema of a machine file), reads the project
    (CLAUDE.md, docs, build/test commands, asset layout) and interviews the user
    about task types and acceptance standards.
@@ -241,7 +241,7 @@ could not run — retry / stop).
 
 ### 2.5 Example
 
-`resources/docs/pipeline-authoring.md` (the `pipeline_guide` tool) holds the
+`resources/docs/pipeline-authoring.md` (served by `aide_guide(topic: "pipeline")`) holds the
 validated examples: a code feature (one loop + commit) and content-then-integration
 (two phases in an outer loop with a `repeat` back to the content). Both are
 checked by `manager.test.ts`.
@@ -412,7 +412,7 @@ the agent itself — §1A):
 | `pipeline_answer(runId, escalationId, answer)` | Resolves an escalation |
 | `pipeline_stop(runId, mode)` | `pause` / `stop` |
 | `pipeline_wait(runId, since, timeoutSec)` | Blocks until the next significant event or timeout (universal fallback) |
-| `pipeline_guide`, `pipeline_schema`, `pipeline_validate`, `pipeline_smoke` | Authoring (§2.2) |
+| `aide_guide(topic: "pipeline")`, `pipeline_schema`, `pipeline_validate`, `pipeline_smoke` | Authoring (§2.2) |
 
 **Event delivery — tiered**, because agents differ in what they support:
 
@@ -672,7 +672,7 @@ without spending tokens. **Decided** (§8).
 | **1. Engine** ✅ | Machine schema + validator, run store (`runs/<runId>/state.json` + append-only `events.jsonl`), executor for all primitives (including both `commit` review variants), templating, budgets, stop modes, recovery on project open | All engine paths covered by tests with the fake CLI |
 | **2. Run view** ✅ (awaits manual UI testing; a terminal-panel tab with the step tree, see §4.1, §5.8) | Step tree, live/past transcripts, escalation panel, controls, final report | A run of a hand-written machine is fully observable and controllable from the UI alone |
 | **3. Orchestrator** ✅ (live acceptance: Claude Code and Codex each orchestrated a run to a real commit over MCP, woken via `pipeline_wait` — `src/main/pipeline/orchestrator.live.test.ts`; the background-monitor tier is not yet exercised live) | Pipeline MCP tools, tiered event delivery, `pipeline_start` subscription hint | Two different CLIs each complete a task end-to-end as orchestrator and are woken by events |
-| **4. Authoring** ✅ (`pipeline_guide`, `_schema`, `_validate`, `_smoke`; no overlay preview mode yet) | `pipeline_guide`, `pipeline_schema`, `pipeline_validate`, `pipeline_smoke`, preview mode in overlay, starter role templates | An agent produces a valid code machine and a content machine for a real project from a user interview |
+| **4. Authoring** ✅ (`aide_guide(topic: "pipeline")`, `pipeline_schema`, `_validate`, `_smoke`; no overlay preview mode yet) | `aide_guide(topic: "pipeline")`, `pipeline_schema`, `pipeline_validate`, `pipeline_smoke`, preview mode in overlay, starter role templates | An agent produces a valid code machine and a content machine for a real project from a user interview |
 | **5. Breadth** | Headless adapters for OpenCode / Devin / others where supported; cross-vendor reviewer defaults; parallel runs (only if ever needed — they would require isolating working trees) | — |
 
 ---
@@ -757,7 +757,7 @@ overlay is shown.
    machines or roles behave differently raise `ENGINE_VERSION`
    (`engine/compat.ts`) with a list of changes and actions. `pipeline_start`
    refuses an older machine with that list (`acceptOutdated: true` overrides),
-   `pipeline_list` marks it, `pipeline_validate` warns, `pipeline_guide` ends
+   `pipeline_list` marks it, `pipeline_validate` warns, `aide_guide(topic: "pipeline")` ends
    with the history. A machine without the field counts as older than
    engine 1. Refusing rather than warning: a warning arrives with a run that
    is already going wrong.

@@ -613,7 +613,7 @@ describe('tools', () => {
   it('creates approved plans with default/explicit activate, edits, reports, and removes plan_approve', async () => {
     const fx = fixture()
     expect(JSON.parse((await call(fx, 'plan_list')).text)).toEqual({ plans: [] })
-    expect((await call(fx, 'plan_guide')).text).toBe('guide')
+    expect((await call(fx, 'aide_guide', { topic: 'plan' })).text).toBe('guide')
     const created = await call(fx, 'plan_create', { id: 'p', title: 'P', tasks: [{ id: 'a', title: 'A', machine: 'feature' }] })
     expect(created.isError).toBeUndefined()
     expect(JSON.parse(created.text)).toEqual({ id: 'p', state: 'approved', revision: 1, tasks: 1, active: true })

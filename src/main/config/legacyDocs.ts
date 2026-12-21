@@ -4,7 +4,7 @@ import { logEvent } from '../diagnostics'
 
 /**
  * AIDE used to copy its docs into every project's `.aide/docs/`. They are now
- * served by AIDE's MCP server (toolbar_guide, pipeline_hello), and the copies would only go stale.
+ * served by AIDE's MCP server (aide_guide, pipeline_hello), and the copies would only go stale.
  * A file is removed only when both its name and its creation date match a copy
  * AIDE made: copying stopped before 2027, so a same-named file created later is
  * someone else's and stays.

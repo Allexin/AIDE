@@ -24,7 +24,7 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
   {
     version: 1,
     changes: ['Machines are a tree of "steps" (loop, group, if, repeat, commit); the graph format ("nodes"/"edges") is gone.'],
-    actions: ['Rewrite graph machines as a step tree (pipeline_guide).']
+    actions: ['Rewrite graph machines as a step tree (aide_guide(topic: "pipeline")).']
   },
   {
     version: 2,
@@ -45,7 +45,7 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
       'Check commands expand {{params.x}} / {{outputs.step.field}}.'
     ],
     actions: [
-      'Implementer roles: add "Finish the whole task in this visit; a loop repeats only to fix what later steps find" and "plan the increments and implement all of them" if you relied on the context for it (see the starter roles in pipeline_guide §8).',
+      'Implementer roles: add "Finish the whole task in this visit; a loop repeats only to fix what later steps find" and "plan the increments and implement all of them" if you relied on the context for it (see the starter roles in aide_guide(topic: "pipeline") §8).',
       'All roles: say that problems with the pipeline itself go into "pipelineIssues"; stop writing "PIPELINE ISSUE" into non_blocking or excluded.',
       'Check every "if" condition that uses run.iteration.',
       'A check command that contains "{{" literally must be rewritten.'

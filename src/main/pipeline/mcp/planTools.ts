@@ -2,7 +2,7 @@ import type { ToolContext, ToolDefinition, ToolResult } from './protocol'
 import { PlanRevisionConflictError, type PlanService } from '../plan/planService'
 import type { PlanOp } from '../plan/planFile'
 import type { MemoryService } from '../memory/memoryService'
-import { enabledClisSection, type EnabledCliInfo, type WaitPayload } from './tools'
+import type { WaitPayload } from './tools'
 
 /**
  * Plan MCP tools: the Strategist's interface to plans (docs/plan-mode-spec.md).
@@ -15,9 +15,6 @@ export interface PlanToolEnvironment {
   memory?: MemoryService
   /** Whether the pipelines feature is enabled for the project (default: true). */
   pipelinesEnabled?: boolean
-  guide?: () => string
-  /** Headless CLIs currently enabled in AIDE Settings. */
-  enabledClis?: () => EnabledCliInfo[]
   /** Block until the project's next event after `since`; returns the flat wait payload. */
   waitAfter(context: ToolContext, since: number, seconds: unknown): Promise<WaitPayload>
   /** The id of the project's last event, to wait from. */
@@ -45,7 +42,7 @@ const TASK_SCHEMA = OBJECT({
 }, ['id', 'title'])
 
 const ORCHESTRATOR_SCHEMA = OBJECT({
-  cli: { type: 'string', description: 'Enabled AIDE CLI id (see plan_guide for the enabled list).' },
+  cli: { type: 'string', description: 'Enabled AIDE CLI id (see aide_guide(topic: "plan") for the enabled list).' },
   model: { type: 'string' },
   effort: { type: 'string' },
   prompt: { type: 'string', description: 'What the Orchestrator checks after each step and when it wakes you.' },
@@ -102,18 +99,6 @@ export function buildPlanTools(env: () => PlanToolEnvironment): ToolDefinition[]
     try { return await body(args, context) } catch (err) { return fail(err) }
   }
   return [
-    {
-      name: 'plan_guide',
-      description: 'How plans work in AIDE: the format, how to write tasks and the Orchestrator\'s prompt, the autopilot. Read it before writing a plan. When the user asks for a plan, or a piece of work needs several steps tracked over sessions, make it an AIDE plan, whatever way of planning your own client has.',
-      inputSchema: OBJECT({}),
-      handler: () => {
-        const guide = env().guide?.()
-        if (!guide) return fail('The plan guide is not available.')
-        const clis = env().enabledClis?.()
-        const header = clis ? `${enabledClisSection(clis)}\n\n` : ''
-        return ok(`${header}${guide}`)
-      }
-    },
     {
       name: 'plan_list',
       description: 'The plans of this project: id, title, state, progress, which one is active.',

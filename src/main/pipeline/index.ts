@@ -196,6 +196,10 @@ function toolbarGuide(): string {
   return readFileSync(join(__dirname, '../../resources/docs/toolbar.md'), 'utf8')
 }
 
+function viewerGuide(): string {
+  return readFileSync(join(__dirname, '../../resources/docs/viewer-guide.md'), 'utf8')
+}
+
 /** The work instruction in effect: the user's override from Settings, or AIDE's. */
 function workInstruction(): string {
   return getAppConfig().agents.workInstructionOverride ?? AIDE_WORK_INSTRUCTION
@@ -251,6 +255,7 @@ export async function startPipelineServer(): Promise<void> {
           memory: memoryService,
           planGuide,
           toolbarGuide,
+          viewerGuide,
           workInstruction,
           cacheTtl: tabCacheTtl,
           features,

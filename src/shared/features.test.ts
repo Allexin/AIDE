@@ -69,7 +69,7 @@ describe('feature switches: helpers', () => {
       ['agent_list', 'agents'],
       ['agent_send', 'agents'],
       ['web_view', 'webView'],
-      ['toolbar_guide', null]
+      ['aide_guide', null]
     ]
     for (const [tool, feature] of expected) expect(toolFeature(tool)).toBe(feature)
   })

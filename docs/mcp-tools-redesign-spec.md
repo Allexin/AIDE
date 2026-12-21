@@ -1,6 +1,6 @@
 # AIDE MCP Tools Redesign Specification
 
-Status: in-progress (Slices 1–3 implemented; Slice 4 planned as rolling-horizon milestone).
+Status: in-progress (Slices 1–3 and §6.1 implemented; §6.2 remaining).
 Companion docs: `docs/plan-mode-spec.md`, `docs/pipeline-orchestration-plan.md`, `docs/aide-mcp-launch.md`.
 
 ## 1. Goals
@@ -186,9 +186,56 @@ Redesign AIDE's MCP tool surface for **LLM agents** as the primary consumer:
 
 ---
 
-## 6. Future Rolling-Horizon Slices (Milestones — Expanded from Ground Truth)
+## 6. Slice 4 — Consolidate Guides & Runs, Rename `subagent_*` & Final Docs (Active)
 
-- **Slice 4 (`slice-4-consolidate-and-rename`, milestone):**
-  - Consolidate prose guides (`aide`, `pipeline`, `plan`, `toolbar`, `viewer`) into `aide_guide(topic)` with feature-filtered topic enum and deferred-discovery keywords (keeping `pipeline_schema` and `pipeline_validate` separate); trim `view_show` and `pipeline_hello` descriptions.
-  - Merge `pipeline_runs` into `pipeline_status(runId?, recentLimit?)` (up to 20, works during active runs).
-  - Rename `agent_spawn`/`agent_status`/`agent_wait`/`agent_message`/`agent_resume`/`agent_stop` → `subagent_*` (no legacy aliases), updating `toolFeature()` in `src/shared/features.ts`, `SettingsApp.tsx`, `serverInstructions()` (keep compact index <= 240 chars), `codexDiscoveryCue()`, completion notifications, docs, and tests; mark this spec `implemented`.
+### 6.1 Task 1 (`mcp-guides-and-status-merge`): Consolidate Prose Guides into `aide_guide(topic)`, Trim Descriptions & Merge `pipeline_runs`
+
+1. **Consolidate prose guides into `aide_guide(topic)` (`src/main/pipeline/mcp/tools.ts`, `src/main/pipeline/mcp/planTools.ts`, `src/main/pipeline/mcp/viewTools.ts`, `src/main/pipeline/index.ts`, `resources/docs/viewer-guide.md`):**
+   - Remove standalone MCP tools `pipeline_guide`, `plan_guide`, and `toolbar_guide` completely (no hidden legacy aliases).
+   - Keep `pipeline_schema` and `pipeline_validate` as separate tools.
+   - Upgrade `aide_guide` to accept optional `topic?: string` (default `'aide'`):
+     - Topics:
+       - `'aide'` (always enabled): AIDE overview, GitHub source/docs links, and index of local `aide_guide` topics.
+       - `'pipeline'` (gated by `features.pipelines`): `enabledClisSection` + `authoringGuide()` + `engineVersionsText()`.
+       - `'plan'` (gated by `features.plans`): `enabledClisSection` + `planGuide()`.
+       - `'toolbar'` (always enabled): `toolbarGuide()`.
+       - `'viewer'` (always enabled): detailed `view_show` reference moved from `view_show`'s tool description (range bounds, image mark coordinates/schema, HTML sandbox, offline bundled assets, dot-folder watcher exclusion, `parent.postMessage({ aide: "send", text }, "*")`), stored in `resources/docs/viewer-guide.md` and loaded via `ToolEnvironment.viewerGuide`.
+     - Dynamically filter `inputSchema.properties.topic.enum` based on `features` (omit `'pipeline'` when `features.pipelines === false`, omit `'plan'` when `features.plans === false`).
+     - In the handler, reject disabled topics with `fail(featureOffText(feature))` and unknown/non-string topics with a clear `isError: true` message listing valid topics.
+     - Keep `aide_guide`'s description concise yet rich with discovery keywords for deferred-tool clients like Codex (`AIDE docs, plans, pipeline authoring, toolbar buttons, and viewer HTML/image marks`), referencing only enabled topics.
+   - **Trim verbose descriptions:**
+     - `view_show` (`viewTools.ts`): trim to 3–4 concise sentences covering diff-since-last-show, `range`/`marks`, key HTML sandbox note, and pointing to `aide_guide(topic: "viewer")` for full range/marks/HTML details.
+     - `pipeline_hello` (`tools.ts`): remove the duplicated `workInstruction` text from `pipeline_hello`'s tool description (it already lives in `serverInstructions()` and `codexSessionContextText()`), keeping the description crisp while leaving the returned hello body intact.
+   - **Update internal guide references:** update `serverInstructions()` (keep compact first-sentence index `<= 240` chars, verified by unit test), `ORCHESTRATOR_RULES`, `codexDiscoveryCue()` (replace `plan_guide` with `aide_guide`), `planTools.ts` (`ORCHESTRATOR_SCHEMA`), `engine/compat.ts`, `engine/machineSchema.ts`, `engine/validate.ts`, `resources/docs/plan-guide.md`, `resources/docs/pipeline-authoring.md`, `docs/aide-mcp-launch.md`, and `docs/plan-mode-spec.md`.
+
+2. **Merge `pipeline_runs` into `pipeline_status` (`src/main/pipeline/mcp/tools.ts`):**
+   - Remove `pipeline_runs` completely (no hidden legacy alias).
+   - Add optional `recentLimit?: number` (integer `0..20`, strictly validated; return `isError: true` on invalid value) to `pipeline_status`:
+     - When no active run and `runId` omitted: default `recentLimit` to `5` (`{ active: false, recentRuns: m.runs(projectPath).slice(0, limit) }`, preserving up to 20 runs via `recentLimit: 20`).
+     - When querying an active run or a specific `runId`: omit `recentRuns` unless `recentLimit` is explicitly passed with value `> 0`, in which case include `recentRuns: m.runs(projectPath).slice(0, recentLimit)`.
+   - Update affected tests (`tools.test.ts`, `planTools.test.ts`, `features.test.ts`, `manager.test.ts`, etc.) and add unit tests for `aide_guide(topic)` feature gating, `serverInstructions()` compact index length `<= 240`, and `pipeline_status(recentLimit)`.
+
+### 6.2 Task 2 (`mcp-rename-subagents-and-final-docs`): Rename Headless Subagents to `subagent_*`, Update Feature Gating, UI & Final Docs
+
+1. **Rename headless subagent MCP tools (`src/main/pipeline/mcp/subagentTools.ts`):**
+   - Rename directly (no hidden legacy aliases):
+     - `agent_spawn` → `subagent_spawn`
+     - `agent_status` → `subagent_status`
+     - `agent_wait` → `subagent_wait`
+     - `agent_message` → `subagent_message`
+     - `agent_resume` → `subagent_resume`
+     - `agent_stop` → `subagent_stop`
+   - Keep interactive tab messaging tools as `agent_list` and `agent_send`.
+   - Update all internal tool and schema descriptions in `subagentTools.ts` to reference `subagent_*`.
+
+2. **Fix feature gating (`src/shared/features.ts`):**
+   - Update `toolFeature(toolName)` so both `toolName.startsWith('agent_')` and `toolName.startsWith('subagent_')` return `'agents'`.
+   - Add regression tests in `src/main/pipeline/mcp/features.test.ts` confirming that disabling `agents` hides all 6 `subagent_*` tools from `tools/list` and returns `featureOffText('agents')` when called.
+
+3. **Sweep all remaining code, UI, docs, and test references:**
+   - **Important:** Do NOT rename Codex CLI's internal NDJSON stream item type `'agent_message'` in `src/main/pipeline/headless/codexHeadless.ts` or `src/main/pipeline/headless/adapters.test.ts`.
+   - Update `src/main/agents/subagents.ts` completion notice (`Call subagent_status(id) to read the full result.`) and error hints (`subagent_wait`, `subagent_message`, `subagent_resume`).
+   - Update `src/main/pipeline/mcp/tools.ts` (`serverInstructions()` compact index `<= 240` chars, domain details, and `codexDiscoveryCue()`).
+   - Update `src/renderer/src/windows/SettingsApp.tsx` if it references the old subagent tool names.
+   - Update `docs/aide-mcp-launch.md`, `docs/plan-mode-spec.md`, `resources/docs/plan-guide.md`, and mark `docs/mcp-tools-redesign-spec.md` `Status: implemented`.
+   - Update all tests (`src/main/agents/subagents.test.ts`, `src/main/pipeline/mcp/tools.test.ts`, `src/main/pipeline/mcp/features.test.ts`, `src/main/pipeline/server/mcp.live.test.ts`, etc.).

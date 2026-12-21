@@ -61,7 +61,7 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
 
   if (!machine || typeof machine !== 'object') return { errors: ['Machine definition must be an object.'], warnings }
   if ('nodes' in machine || 'edges' in machine) {
-    return { errors: ['This is the old graph format ("nodes"/"edges"). Machines are now a tree of "steps" — see pipeline_guide.'], warnings }
+    return { errors: ['This is the old graph format ("nodes"/"edges"). Machines are now a tree of "steps" — see aide_guide(topic: "pipeline").'], warnings }
   }
   for (const field of ['id', 'name', 'description'] as const) {
     if (typeof machine[field] !== 'string' || !machine[field].trim()) err(`"${field}" is required.`)
