@@ -3,6 +3,20 @@ import { join } from 'path'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
 import type { FeatureLayer } from '../../shared/features'
 import type { GalleryMode } from '../../shared/mediaTypes'
+import type { SkillsConfig } from '../../shared/skillsTypes'
+export type { SkillsConfig }
+
+export const DEFAULT_SKILLS_STALE_DAYS = 90
+export const MAX_SKILLS_STALE_DAYS = 3650
+
+export function sanitizeSkillsConfig(input: Partial<SkillsConfig> | null | undefined): SkillsConfig {
+  const raw = input?.staleDays
+  const staleDays =
+    typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+      ? Math.min(MAX_SKILLS_STALE_DAYS, Math.floor(raw))
+      : DEFAULT_SKILLS_STALE_DAYS
+  return { staleDays }
+}
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 
@@ -98,6 +112,7 @@ export interface AppConfig {
   privacy: PrivacyConfig
   agents: AgentsConfig
   updates: UpdatesConfig
+  skills: SkillsConfig
   remote: RemoteConfig
   /** The global layer of the feature switches (src/shared/features.ts); a missing key leaves the built-in default. */
   features: FeatureLayer
@@ -141,6 +156,9 @@ const DEFAULTS: AppConfig = {
   },
   updates: {
     notifyFrequency: 'daily'
+  },
+  skills: {
+    staleDays: DEFAULT_SKILLS_STALE_DAYS
   },
   remote: {
     enabled: false,
@@ -203,6 +221,7 @@ export function initAppConfig(): void {
         privacy: { ...DEFAULTS.privacy, ...(parsed.privacy ?? {}) },
         agents: { ...DEFAULTS.agents, ...(parsed.agents ?? {}) },
         updates: { ...DEFAULTS.updates, ...(parsed.updates ?? {}) },
+        skills: sanitizeSkillsConfig(parsed.skills),
         remote: { ...DEFAULTS.remote, ...(parsed.remote ?? {}) },
         features: parsed.features && typeof parsed.features === 'object' ? parsed.features : {},
         toolConfigs: { ...DEFAULTS.toolConfigs, ...(parsed.toolConfigs ?? {}) },
@@ -225,7 +244,10 @@ export function getAppConfig(): AppConfig {
 }
 
 export function updateAppConfig(partial: Partial<AppConfig>): void {
-  config = { ...config, ...partial }
+  const next = partial.skills !== undefined
+    ? { ...partial, skills: sanitizeSkillsConfig(partial.skills) }
+    : partial
+  config = { ...config, ...next }
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
 }
 

@@ -197,6 +197,11 @@ export const claudeCodeTool: CliTool = {
 
   installUrl: 'https://claude.ai/download',
 
+  skillDirs: {
+    project: ['.claude/skills'],
+    global: (home) => [join(home, '.claude', 'skills')]
+  },
+
   async isInstalled(): Promise<boolean> {
     return findExecutable('claude')
   },

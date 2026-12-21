@@ -168,6 +168,14 @@ export const devinTool: CliTool = {
 
   installUrl: 'https://docs.devin.ai/cli',
 
+  skillDirs: {
+    project: ['.devin/skills'],
+    global: (home) => [
+      join(process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'devin', 'skills'),
+      join(home, '.devin', 'skills')
+    ]
+  },
+
   headless: devinHeadless,
 
   async isInstalled(): Promise<boolean> {

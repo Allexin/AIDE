@@ -259,6 +259,11 @@ export const codexTool: CliTool = {
 
   installUrl: 'https://github.com/openai/codex',
 
+  skillDirs: {
+    project: ['.codex/skills'],
+    global: (home) => [join(process.env.CODEX_HOME?.trim() || join(home, '.codex'), 'skills')]
+  },
+
   // ── Install check ───────────────────────────────────────────────────────────
 
   async isInstalled(): Promise<boolean> {

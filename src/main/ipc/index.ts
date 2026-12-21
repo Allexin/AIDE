@@ -8,8 +8,9 @@ import { getMediaKind, isBinaryMediaKind, type GalleryMode } from '../../shared/
 import { getAssociatedApps, openFileWithApp } from '../shell/associatedApps'
 import { openTerminalTarget } from '../shell/openTerminalTarget'
 import { removeRecentProject, getAppState, loadOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
-import { getAppConfig, getToolConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
-import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, UpdatesConfig } from '../config/appConfig'
+import { getAppConfig, getToolConfig, sanitizeSkillsConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
+import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, SkillsConfig, UpdatesConfig } from '../config/appConfig'
+import { createSkillService } from '../skills/skillService'
 import { AIDE_WORK_INSTRUCTION } from '../pipeline/mcp/tools'
 import { getUpdateStatus, skipVersion, dismissNotification, getInstallTarget, RELEASES_URL } from '../updater/updater'
 import { applyInstall, cancelInstall, canSelfUpdate, getInstallState, initSelfUpdate, startInstall, type InstallAnswer } from '../updater/selfUpdate'
@@ -113,6 +114,17 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   const projectOf = (sender: Electron.WebContents): string | undefined => {
     const senderWin = BrowserWindow.fromWebContents(sender)
     return senderWin ? [...openProjects].find(([, win]) => win === senderWin)?.[0] : undefined
+  }
+  const skillService = createSkillService({
+    getActivatedTools,
+    getStaleDays: () => getAppConfig().skills.staleDays,
+    revealInFolder: (filePath) => shell.showItemInFolder(filePath)
+  })
+  /** Notify all editor windows that discovered skills or staleness settings changed. */
+  function broadcastSkillsChanged(): void {
+    for (const win of openProjects.values()) {
+      if (!win.isDestroyed()) win.webContents.send('skills:changed')
+    }
   }
   // Wire up CLI logger so any cliLog() call broadcasts to all renderer windows
   initCliLogger(() => openProjects.values())
@@ -687,7 +699,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       const problem = tool.installProblem ? await tool.installProblem() : (await tool.isInstalled() ? null : 'Not found in PATH')
       if (problem) return { ok: false, error: problem }
       const current = getActivatedTools()
-      if (!current.includes(toolId)) setActivatedTools([...current, toolId])
+      if (!current.includes(toolId)) {
+        setActivatedTools([...current, toolId])
+        broadcastSkillsChanged()
+      }
       rebuildMenu()
       return { ok: true }
     } catch (e) {
@@ -697,8 +712,11 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
 
   // ── CLI tools: deactivate ─────────────────────────────────────────────────────
   ipcMain.handle('cli-tools:deactivate', (_e, toolId: string) => {
-    setActivatedTools(getActivatedTools().filter((id) => id !== toolId))
+    const current = getActivatedTools()
+    const next = current.filter((id) => id !== toolId)
+    setActivatedTools(next)
     rebuildMenu()
+    if (next.length !== current.length) broadcastSkillsChanged()
   })
 
   // ── CLI tools: set global default ─────────────────────────────────────────────
@@ -1581,6 +1599,41 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.handle('settings:get-updates', () => getAppConfig().updates)
   ipcMain.handle('settings:save-updates', (_, config: UpdatesConfig) => {
     updateAppConfig({ updates: config })
+  })
+
+  // ── Skills: async scan, review & settings ─────────────────────────────────────
+  ipcMain.handle('skills:scan', async (event) => {
+    const projectPath = projectOf(event.sender)
+    if (!projectPath) {
+      return {
+        skills: [],
+        staleCount: 0,
+        staleDays: getAppConfig().skills.staleDays,
+        scannedAt: Date.now()
+      }
+    }
+    return skillService.scanProjectSkills(projectPath)
+  })
+
+  ipcMain.handle('skills:mark-reviewed', async (event, realPath: string) => {
+    const projectPath = projectOf(event.sender)
+    if (!projectPath) return { ok: false, error: 'No active project.' }
+    const result = await skillService.markSkillReviewed(projectPath, realPath)
+    if (result.ok) broadcastSkillsChanged()
+    return result
+  })
+
+  ipcMain.handle('skills:reveal', async (event, realPath: string) => {
+    const projectPath = projectOf(event.sender)
+    if (!projectPath) return { ok: false, error: 'No active project.' }
+    return skillService.revealSkill(projectPath, realPath)
+  })
+
+  ipcMain.handle('settings:get-skills', () => getAppConfig().skills)
+
+  ipcMain.handle('settings:save-skills', (_event, skills: SkillsConfig) => {
+    updateAppConfig({ skills: sanitizeSkillsConfig(skills) })
+    broadcastSkillsChanged()
   })
 
   // ── Settings: remote config ───────────────────────────────────────────────────

@@ -9,7 +9,7 @@
  */
 
 import { existsSync } from 'fs'
-import { basename } from 'path'
+import { basename, join } from 'path'
 import { AIDE_MCP_KEY, AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import type { HookBinding } from '../../hooks/hookServer'
@@ -245,6 +245,14 @@ export const antigravityTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
   installUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
+
+  skillDirs: {
+    project: ['.agent/skills', '.gemini/skills'],
+    global: (home) => [
+      join(home, '.gemini', 'config', 'skills'),
+      join(home, '.gemini', 'skills')
+    ]
+  },
 
   headless: antigravityHeadless,
 

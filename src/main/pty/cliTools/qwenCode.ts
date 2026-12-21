@@ -212,6 +212,11 @@ export const qwenCodeTool: CliTool = {
 
   installUrl: 'https://www.npmjs.com/package/@qwen-code/qwen-code',
 
+  skillDirs: {
+    project: ['.qwen/skills'],
+    global: (home) => [join(home, '.qwen', 'skills')]
+  },
+
   async isInstalled(): Promise<boolean> {
     return findExecutable('qwen')
   },

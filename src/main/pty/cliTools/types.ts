@@ -46,12 +46,22 @@ export interface LaunchAdditions {
   env?: Record<string, string>
 }
 
+export interface CliSkillDirs {
+  /** Relative paths inside a project root, e.g. ['.claude/skills']. */
+  project?: string[]
+  /** Function returning absolute global skill directories for the given home directory. */
+  global?: (home: string) => string[]
+}
+
 export interface CliTool {
   readonly id: string
   readonly name: string
 
   /** URL shown in CLI Tools Manager when the tool is not installed. */
   readonly installUrl?: string
+
+  /** Skill root directories searched for this CLI (project-relative and global). */
+  readonly skillDirs?: CliSkillDirs
 
   /** Returns true if the CLI binary is present on the system. */
   isInstalled(): Promise<boolean>

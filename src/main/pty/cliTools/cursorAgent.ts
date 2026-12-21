@@ -750,6 +750,11 @@ export const cursorAgentTool: CliTool = {
   name: TOOL_NAME,
   installUrl: 'https://cursor.com/docs/cli/installation',
 
+  skillDirs: {
+    project: ['.cursor/skills'],
+    global: (home) => [join(home, '.cursor', 'skills')]
+  },
+
   headless: cursorHeadless,
 
   async isInstalled(): Promise<boolean> {

@@ -148,6 +148,11 @@ export const openCodeTool: CliTool = {
   name: TOOL_NAME,
   installUrl: 'https://opencode.ai',
 
+  skillDirs: {
+    project: ['.opencode/skills'],
+    global: (home) => [join(process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'opencode', 'skills')]
+  },
+
   headless: openCodeHeadless,
 
   // ── Install check ─────────────────────────────────────────────────────────
