@@ -11,12 +11,13 @@ import { clip, type PipelineEventType } from '../events'
 import { inputRef, type AgentInputRecord } from '../../../shared/pipelineMachine'
 import { walkSteps } from '../../../shared/pipelineMachine'
 import { skippedCommitReason } from '../../../shared/pipelineCommits'
+import { freezeLessonsSnapshot, type LessonsSnapshot } from '../../../shared/pipelineMemory'
 import type { Actor, AgentStep, Amendment, CheckStep, EscalationTo, OrchestratorHandling, CommitStep, Escalation, EscalationAnswer, LoopFeedback, MachineDefinition, NodeVisit, Outcome, PlanTaskLink, RunState } from './types'
 import { evaluateCondition, renderCommand, stringifyValue, templateRefs, type Scope } from './expressions'
 import { resolveSchema, validateAgainstSchema, BUILTIN_SCHEMAS } from './schema'
-import { DEFAULT_TIMEOUT_MIN, actorName, buildPipelineContext, buildSystemAppend, buildTaskPrompt, describeCondition, feedbackSections, invalidOutputPrompt, outputContract, stepSummary, stepSwitchPrompt } from './context'
+import { DEFAULT_TIMEOUT_MIN, actorName, buildLessonsSection, buildPipelineContext, buildSystemAppend, buildTaskPrompt, describeCondition, feedbackSections, invalidOutputPrompt, outputContract, stepSummary, stepSwitchPrompt } from './context'
 import { MachineTree, blockLimit, type DescendContext, type TreeBlock, type TreeLeaf, type TreeNode } from './tree'
-import { currentStartCommits, type RunStore, type StoredMachine } from './runStore'
+import { currentStartCommits, lockLessonsSnapshot, type RunStore, type StoredMachine } from './runStore'
 import { compactReport } from './reportView'
 import { checkFailureLines, limitResetTime } from './failures'
 import { validateParams } from './library'
@@ -177,9 +178,10 @@ export class PipelineRun {
     state.amendments ??= []
     state.commitRepos ??= resolveCommitRepos(stored.machine.steps, params, this.gitSetup()).repos
     currentStartCommits(state)
+    lockLessonsSnapshot(state)
   }
 
-  static create(stored: StoredMachine, params: Record<string, unknown>, runId: string, projectPath: string, store: RunStore, deps: EngineDeps, plan: { planTask?: PlanTaskLink; auto?: boolean; instructions?: string[]; git?: GitSetup; commitRepos?: Record<string, string> } = {}): PipelineRun {
+  static create(stored: StoredMachine, params: Record<string, unknown>, runId: string, projectPath: string, store: RunStore, deps: EngineDeps, plan: { planTask?: PlanTaskLink; auto?: boolean; instructions?: string[]; git?: GitSetup; commitRepos?: Record<string, string>; lessonsSnapshot?: LessonsSnapshot } = {}): PipelineRun {
     const now = new Date().toISOString()
     const state: RunState = {
       runId,
@@ -203,6 +205,7 @@ export class PipelineRun {
       sessions: {},
       git: plan.git ?? rootSetup(projectPath),
       ...(plan.commitRepos ? { commitRepos: plan.commitRepos } : {}),
+      ...(plan.lessonsSnapshot ? { lessonsSnapshot: freezeLessonsSnapshot(plan.lessonsSnapshot) } : {}),
       startCommit: null,
       startCommits: {},
       result: null,
@@ -817,7 +820,8 @@ export class PipelineRun {
     const context = buildPipelineContext(this.machine, id, this.state, this.params)
     const roleText = this.deps.readRole(this.machineDir, node.role)
     const contract = outputContract(schemaName, schema)
-    const systemAppend = buildSystemAppend(roleText, context, contract)
+    const lessonsSection = buildLessonsSection(this.machine, node, this.state)
+    const extraSections = lessonsSection ? [lessonsSection] : []
     const runDir = this.store.nodeRunDir(this.runId, id, visit.visit)
     let prompt = buildTaskPrompt(node, scope, feedbackSections(this.machine, id, this.state), (name, text) => this.store.writeInputFile(this.runId, id, visit.visit, name, text))
 
@@ -831,14 +835,6 @@ export class PipelineRun {
       resumeSessionId = this.state.sessions[id] ?? this.state.sessions[target]
       if (!resumeSessionId) return { kind: 'escalate', message: `Step "${id}" continues the session of "${target}", which has none yet.` }
     }
-    if (resumeSessionId) {
-      // The resumed conversation still carries the previous step's instructions, and
-      // they outweigh a fresh system append (seen live: commit prep refused to stage
-      // because the implement step had said "do not stage"). Restate the step in the
-      // user message, which the agent reads last.
-      const previous = [...this.state.history].reverse().find((h) => h.sessionId === resumeSessionId && h.finishedAt)
-      if (previous && previous.node !== id) prompt = stepSwitchPrompt(previous.node, id, stepSummary(node), roleText, context, contract) + '\n\n' + prompt
-    }
     // An earlier attempt at this same visit (stopped, amended, usage limit, or an
     // engine failure answered with retry) continues in its own session. The session
     // already holds the task, so only the continuation is sent: resending the task
@@ -846,6 +842,7 @@ export class PipelineRun {
     // The visit itself is the earlier attempt when its CLI was unavailable and it is being retried.
     const earlier = visit.error && visit.sessionId ? visit
       : [...this.state.history].reverse().find((h) => h !== visit && h.node === id && h.visit === visit.visit && (h.outcome === 'interrupted' || h.error))
+    let lessonsInPrompt = false
     if (earlier?.sessionId) {
       resumeSessionId = earlier.sessionId
       const why = earlier.outcome === 'interrupted' ? 'was interrupted' : `ended with an error (${clip(earlier.error ?? '', 300)})`
@@ -855,7 +852,20 @@ export class PipelineRun {
         ...(added.length ? [`New instructions from ${actorName(this.state.amendments!.at(-1)!.by)}; they take precedence over the task where they conflict:`, ...added] : []),
         'Finish the step and give the final answer in the required format.'
       ].join('\n')
+    } else if (resumeSessionId) {
+      // The resumed conversation still carries the previous step's instructions, and
+      // they outweigh a fresh system append (seen live: commit prep refused to stage
+      // because the implement step had said "do not stage"). Restate the step in the
+      // user message, which the agent reads last.
+      const previous = [...this.state.history].reverse().find((h) => h.sessionId === resumeSessionId && h.finishedAt)
+      if (previous && previous.node !== id) {
+        prompt = stepSwitchPrompt(previous.node, id, stepSummary(node), roleText, context, contract, extraSections) + '\n\n' + prompt
+        lessonsInPrompt = extraSections.length > 0
+      }
     }
+    // Include lessons once per request: when stepSwitchPrompt already carries them in `prompt`,
+    // omit them from `systemAppend` so adapters that concatenate both (e.g. Codex) do not duplicate them.
+    const systemAppend = buildSystemAppend(roleText, context, contract, lessonsInPrompt ? [] : extraSections)
 
     const timeoutMs = (node.timeoutMin ?? this.machine.defaults?.timeoutMin ?? DEFAULT_TIMEOUT_MIN) * 60_000
     const attempt = (attemptPrompt: string, sessionId: string | undefined, kind: AgentInputRecord['kind']): HeadlessRun => this.startAgent(id, visit.visit, kind, {

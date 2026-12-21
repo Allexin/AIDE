@@ -70,6 +70,8 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
   if (machine.engineVersion !== undefined && (!Number.isInteger(machine.engineVersion) || machine.engineVersion < 1)) err('"engineVersion" must be a positive integer.')
   else if ((machine.engineVersion ?? 0) > ENGINE_VERSION) err(`"engineVersion" ${machine.engineVersion} is newer than this AIDE (engine ${ENGINE_VERSION}); update AIDE.`)
   else if (outdatedMachine(machine)) warnings.push(`Written for engine ${machine.engineVersion ?? '(not declared)'}; this AIDE runs engine ${ENGINE_VERSION}. pipeline_start lists what changed; review the machine and its roles, then set "engineVersion": ${ENGINE_VERSION}.`)
+  if (machine.lessons !== undefined && typeof machine.lessons !== 'boolean') err('"lessons" must be a boolean.')
+  if (machine.defaults?.lessons !== undefined && typeof machine.defaults.lessons !== 'boolean') err('"defaults.lessons" must be a boolean.')
 
   for (const [name, param] of Object.entries(machine.params ?? {})) {
     if (!PARAM_TYPES.has(param?.type)) err(`Param "${name}": unknown type "${param?.type}".`)
@@ -212,6 +214,7 @@ function validateAgent(step: AgentStep, tree: MachineTree, node: TreeNode, machi
   if (!cli) err(`${label}: no "cli" and the machine has no default.`)
   else checkHeadlessCli(cli, label, env, err)
   if (step.permissions && step.permissions !== 'read-only' && step.permissions !== 'write') err(`${label}: "permissions" must be "read-only" or "write".`)
+  if (step.lessons !== undefined && typeof step.lessons !== 'boolean') err(`${label}: "lessons" must be a boolean.`)
   checkEffort(step.effort ?? machine.defaults?.effort, cli, label, err)
   if (!step.output) err(`${label}: "output" schema is required.`)
   else {

@@ -1,18 +1,22 @@
 import { EventEmitter } from 'events'
+import { dirname, join } from 'path'
 import type { HistoryEntry } from '../pty/cliTools/types'
+import { logEvent } from '../diagnostics'
 import { PipelineRun, compactEscalation, type EngineDeps, type RunReport } from './engine/runner'
 import { RunStore, newRunId } from './engine/runStore'
 import { loadLibrary, readRole, roleExists, validateParams, type LibraryEntry } from './engine/library'
 import { validateMachine, type ValidationResult } from './engine/validate'
 import { outdatedMessage } from './engine/compat'
 import type { Actor, Escalation, EscalationAnswer, OrchestratorHandling, MachineDefinition, PlanTaskLink, RunState } from './engine/types'
-import { walkSteps, type AgentInputRecord } from '../../shared/pipelineMachine'
+import { machineUsesLessons, walkSteps, type AgentInputRecord } from '../../shared/pipelineMachine'
+import type { LessonsSnapshot } from '../../shared/pipelineMemory'
 import type { RunVisitInfo } from '../../shared/plan'
 import type { HeadlessRun } from './headless/types'
 import type { AgentRequest } from './engine/runner'
 import { pipelineEvents, type PipelineEventType } from './events'
 import type { ShadowStore } from './shadow'
 import { GitConfigError, commitSkipReason, describeGitSetup, resolveCommitRepos, rootSetup, type GitSetup } from './gitConfig'
+import { MemoryStore } from './memory/memoryStore'
 
 /**
  * Owns pipeline runs per project: the machine library, the single active run,
@@ -28,6 +32,8 @@ import { GitConfigError, commitSkipReason, describeGitSetup, resolveCommitRepos,
 
 export interface ManagerEnvironment {
   runsRoot(projectPath: string): string
+  /** Per-user local memory directory (`.aide/users/<user>/memory`). Defaults to a sibling `memory` folder next to `runsRoot`. */
+  memoryDir?(projectPath: string): string
   libraryDirs(projectPath: string): Array<{ dir: string; source: 'shared' | 'personal' }>
   headlessClis(): string[]
   /** Subset of `headlessClis` currently enabled in AIDE Settings. */
@@ -89,6 +95,8 @@ export interface PlanHooks {
 
 export class PipelineManager extends EventEmitter {
   private readonly active = new Map<string, PipelineRun>()
+  /** Tracks a run in the startup window between registration and `run.run()` so intervening `pause`/`stop`/`resume` stay single-flight. */
+  private readonly starting = new Map<string, { run: PipelineRun; paused: boolean; resumed: boolean }>()
   private planHooks: PlanHooks | null = null
 
   constructor(private readonly env: ManagerEnvironment) {
@@ -115,6 +123,11 @@ export class PipelineManager extends EventEmitter {
 
   private store(projectPath: string): RunStore {
     return new RunStore(this.env.runsRoot(projectPath))
+  }
+
+  private memoryStore(projectPath: string): MemoryStore {
+    const userDir = this.env.memoryDir ? this.env.memoryDir(projectPath) : join(dirname(this.env.runsRoot(projectPath)), 'memory')
+    return new MemoryStore(projectPath, userDir)
   }
 
   private library(projectPath: string): LibraryEntry[] {
@@ -251,7 +264,22 @@ export class PipelineManager extends EventEmitter {
     }
     if (git.mode === 'none') warnings.push('The project is not a git repository AIDE uses (no-git mode): run.diff comes from a private snapshot, and commit steps are skipped.')
 
-    // Checked again: the git call above yields, and the autopilot may have started a step meanwhile.
+    // Evaluate lessons before the final synchronous start check so no async yield occurs between
+    // `shouldStart()` and `this.active.set(...)`. Local usage is recorded once the run is created.
+    let lessonsSnapshot: LessonsSnapshot | undefined
+    const usesLessons = machineUsesLessons(entry.machine)
+    const memory = usesLessons ? this.memoryStore(projectPath) : null
+    if (memory) {
+      try {
+        lessonsSnapshot = (await memory.evaluateLessonsForRun(entry.machine.id, git)).snapshot
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        logEvent('pipeline.lessons_load_failed', { machineId, message }, 'warn')
+        warnings.push(`Could not load project lessons (${message}); continuing without lessons for this run.`)
+      }
+    }
+
+    // Checked again: the async calls above yield, and the autopilot may have started a step meanwhile.
     const raced = this.active.get(projectPath)
     if (raced && !raced.isFinal()) throw new Error(`Run ${raced.runId} is still ${raced.state.status}. Wait for it to finish, or abandon it first.`)
     if (!options.auto) this.planHooks?.onOutsideStart(projectPath)
@@ -261,11 +289,28 @@ export class PipelineManager extends EventEmitter {
     // Run ids have a resolution of a second; two runs of a machine in one second must not share a directory.
     let runId = newRunId(machineId)
     for (let n = 2; store.exists(runId); n++) runId = `${newRunId(machineId)}-${n}`
-    const run = PipelineRun.create({ machine: entry.machine, machineDir: entry.machineDir }, params, runId, projectPath, store, this.engineDeps(projectPath, store), { planTask: options.planTask, auto: options.auto, instructions: options.instructions, git, commitRepos: commitRepos.repos })
+    const run = PipelineRun.create({ machine: entry.machine, machineDir: entry.machineDir }, params, runId, projectPath, store, this.engineDeps(projectPath, store), { planTask: options.planTask, auto: options.auto, instructions: options.instructions, git, commitRepos: commitRepos.repos, lessonsSnapshot })
+    const startGate = { run, paused: false, resumed: false }
     this.active.set(projectPath, run)
-    options.onCreated?.(run.runId)
-    this.emit('state', projectPath, this.toSnapshot(projectPath, run))
-    void run.run()
+    this.starting.set(projectPath, startGate)
+    try {
+      options.onCreated?.(run.runId)
+      this.emit('state', projectPath, this.toSnapshot(projectPath, run))
+      if (memory && lessonsSnapshot?.lessons.length) {
+        try {
+          await memory.recordUsage(lessonsSnapshot.lessons.map((l) => l.id), run.runId, lessonsSnapshot.capturedAt)
+        } catch (err) {
+          logEvent('pipeline.lessons_usage_failed', { runId: run.runId, machineId, message: err instanceof Error ? err.message : String(err) }, 'warn')
+        }
+      }
+      // Single-flight startup transition: respect intervening stop/pause/abandon/forget, and honor deferred resume once.
+      if (this.active.get(projectPath) === run && !run.isFinal() && !startGate.paused) {
+        if (run.state.status === 'paused') void run.run()
+        else if (run.state.status === 'stopped' && startGate.resumed) void run.resume()
+      }
+    } finally {
+      if (this.starting.get(projectPath) === startGate) this.starting.delete(projectPath)
+    }
     return { runId: run.runId, warnings }
   }
 
@@ -338,6 +383,7 @@ export class PipelineManager extends EventEmitter {
       // Closing the project: interrupt so state is saved consistently; it resumes as paused next time.
       void run.stop()
     }
+    this.starting.delete(projectPath)
     this.active.delete(projectPath)
   }
 
@@ -347,15 +393,35 @@ export class PipelineManager extends EventEmitter {
     return run
   }
 
-  pause(projectPath: string, runId?: string): void { this.require(projectPath, runId).pause() }
+  pause(projectPath: string, runId?: string): void {
+    const run = this.require(projectPath, runId)
+    const gate = this.starting.get(projectPath)
+    if (gate && gate.run === run) {
+      gate.paused = true
+      gate.resumed = false
+    }
+    run.pause()
+  }
 
-  async stop(projectPath: string, runId?: string): Promise<void> { await this.require(projectPath, runId).stop() }
+  async stop(projectPath: string, runId?: string): Promise<void> {
+    const run = this.require(projectPath, runId)
+    const gate = this.starting.get(projectPath)
+    if (gate && gate.run === run) gate.resumed = false
+    await run.stop()
+  }
 
   resume(projectPath: string, runId?: string): void {
     const run = this.require(projectPath, runId)
     if (run.state.status === 'waiting') throw new Error('The run is waiting for an escalation answer; use pipeline_answer.')
     if (run.isFinal()) throw new Error('The run has already ended.')
     pipelineEvents.resolve(projectPath, (e) => e.runId === run.runId && (e.type === 'run_paused' || e.type === 'run_stopped'))
+    const gate = this.starting.get(projectPath)
+    if (gate && gate.run === run) {
+      // Defer resume through the active startup gate so exactly one caller starts `run.run()`.
+      gate.paused = false
+      gate.resumed = true
+      return
+    }
     void run.resume()
   }
 

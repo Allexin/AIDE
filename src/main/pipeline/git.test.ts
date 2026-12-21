@@ -5,6 +5,7 @@ import { tmpdir } from 'os'
 import { AIDE_RECORD_DIRS, NO_GIT_DIFF, aideRecordDirWithin, checkCommitCoverage, commitIndex, git, headSha, isAideRecordPath, parseNumstatPaths, parsePorcelain, stagedDiff, stagedRecordPaths, stagedRecordPathsInRepo, status, workingDiff, type FileChange } from './git'
 import { resolveGitSetup, rootSetup, type GitSetup } from './gitConfig'
 import { PLANS_DIR, isPlanPath } from './plan/planStore'
+import { MEMORY_DIR } from '../../shared/pipelineMemory'
 import { splitDiff } from './engine/inputs'
 
 describe('parsePorcelain', () => {
@@ -317,7 +318,15 @@ describe('AIDE record path helpers and staged record commit guard (§1.2)', () =
 
   it('matches AIDE_RECORD_DIRS paths consistently across separators and prefixes', () => {
     expect(AIDE_RECORD_DIRS).toContain(PLANS_DIR)
+    expect(AIDE_RECORD_DIRS).toContain(MEMORY_DIR)
     expect(isAideRecordPath('aide/plans/p.json')).toBe(true)
+    expect(isAideRecordPath('aide/memory/lessons.json')).toBe(true)
+    expect(isAideRecordPath('aide\\memory\\lessons.json')).toBe(true)
+    expect(isAideRecordPath('./aide/memory/lessons.json')).toBe(true)
+    expect(isAideRecordPath('aide/memory')).toBe(true)
+    expect(isAideRecordPath('aide/memory/')).toBe(true)
+    expect(isAideRecordPath('aide/memory-old/lessons.json')).toBe(false)
+    expect(isAideRecordPath('frontend/aide/memory/lessons.json')).toBe(false)
     expect(isAideRecordPath('aide\\plans\\sub\\p.json')).toBe(true)
     expect(isAideRecordPath('./aide/plans/p.json')).toBe(true)
     expect(isAideRecordPath('aide/plans')).toBe(true)
@@ -332,6 +341,10 @@ describe('AIDE record path helpers and staged record commit guard (§1.2)', () =
     expect(aideRecordDirWithin('aide/plans', 'aide/plans/sub/')).toBe('.')
     expect(aideRecordDirWithin('aide/plans', 'frontend/')).toBeNull()
     expect(aideRecordDirWithin('aide/plans', 'aide-extra/')).toBeNull()
+    expect(aideRecordDirWithin('aide/memory', '')).toBe('aide/memory')
+    expect(aideRecordDirWithin('aide/memory', 'aide/')).toBe('memory')
+    expect(aideRecordDirWithin('aide/memory', 'aide/memory/')).toBe('.')
+    expect(aideRecordDirWithin('aide/memory', 'frontend/')).toBeNull()
   })
 
   it('detects staged plan files in a root repo and refuses commitIndex without modifying the index', async () => {
@@ -579,5 +592,62 @@ describe('AIDE record path helpers and staged record commit guard (§1.2)', () =
     const made = await commitIndex(sub, 'Commit under diff.relative=true')
     expect(made.sha).not.toBe(headBefore)
     expect(made.files).toEqual(['packages/app/src/a.ts'])
+  })
+
+  it('excludes aide/memory/ from diffs/status/coverage and guards against staging across root, multi-repo, and diff.relative=true', async () => {
+    // Root repo
+    const repo = join(base, 'memory-root')
+    await initRepo(repo, { 'a.txt': 'one\n', [`${MEMORY_DIR}/lessons.json`]: '{"version":1,"lessons":[]}\n' })
+    const setup = rootSetup(repo)
+    writeFileSync(join(repo, 'a.txt'), 'two\n')
+    writeFileSync(join(repo, MEMORY_DIR, 'lessons.json'), '{"version":1,"lessons":[{"id":"x"}]}\n')
+    await git(repo, ['add', '-A'])
+
+    expect((await status(setup)).map((c) => c.path)).toEqual(['a.txt'])
+    expect(await workingDiff(setup)).not.toContain('aide/memory')
+    expect(await stagedDiff(setup)).not.toContain('aide/memory')
+    expect(await stagedRecordPaths(setup)).toEqual(['aide/memory/lessons.json'])
+    const headBefore = await headSha(repo)
+    await expect(commitIndex(repo, 'Should reject staged memory')).rejects.toThrow('aide/memory/lessons.json')
+    expect(await headSha(repo)).toBe(headBefore)
+    // Index remains untouched until explicitly unstaged.
+    expect((await git(repo, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()).toEqual([
+      'a.txt',
+      'aide/memory/lessons.json'
+    ])
+    await git(repo, ['reset', 'HEAD', '--', 'aide/memory/lessons.json'])
+    expect(await stagedRecordPaths(setup)).toEqual([])
+    expect((await commitIndex(repo, 'Commit a.txt only')).files).toEqual(['a.txt'])
+
+    // Multi-repo (`aide/` + `frontend/`)
+    const multi = join(base, 'memory-multi')
+    await initRepo(join(multi, 'aide'), { 'config.json': '{}\n', 'memory/lessons.json': '{"version":1,"lessons":[]}\n' })
+    await initRepo(join(multi, 'frontend'), { 'src/a.ts': 'a\n', 'aide/memory/local.json': '{}\n' })
+    const multiSetup = await resolveGitSetup(multi, { repos: { meta: 'aide', web: 'frontend' } })
+    writeFileSync(join(multi, 'aide/config.json'), '{"v":2}\n')
+    writeFileSync(join(multi, 'aide/memory/lessons.json'), '{"version":1,"lessons":[{"id":"m"}]}\n')
+    writeFileSync(join(multi, 'frontend/aide/memory/local.json'), '{"v":2}\n')
+    await git(join(multi, 'aide'), ['add', '-A'])
+    await git(join(multi, 'frontend'), ['add', '-A'])
+    expect((await status(multiSetup, 'meta')).map((c) => c.path)).toEqual(['aide/config.json'])
+    expect(await stagedRecordPaths(multiSetup, 'meta')).toEqual(['aide/memory/lessons.json'])
+    expect(await stagedRecordPaths(multiSetup, 'web')).toEqual([])
+    await expect(commitIndex(join(multi, 'aide'), 'Should reject meta memory', { prefix: 'aide/' })).rejects.toThrow('aide/memory/lessons.json')
+
+    // Subdirectory worktree with diff.relative=true and worktree-root aide/memory/lessons.json
+    const worktree = join(base, 'memory-diff-relative')
+    await initRepo(worktree, {
+      [`${MEMORY_DIR}/lessons.json`]: '{"version":1,"lessons":[]}\n',
+      'packages/app/src/a.ts': 'export const a = 1\n'
+    })
+    await git(worktree, ['config', 'diff.relative', 'true'])
+    const sub = join(worktree, 'packages', 'app')
+    const subSetup = await resolveGitSetup(sub, undefined)
+    writeFileSync(join(worktree, MEMORY_DIR, 'lessons.json'), '{"version":1,"lessons":[{"id":"root"}]}\n')
+    writeFileSync(join(sub, 'src', 'a.ts'), 'export const a = 2\n')
+    await git(worktree, ['add', '-A'])
+    expect(await status(subSetup)).toEqual([{ path: 'packages/app/src/a.ts', kind: 'modified', staged: true, unstaged: false }])
+    expect(await stagedRecordPaths(subSetup)).toEqual(['../../aide/memory/lessons.json'])
+    await expect(commitIndex(sub, 'Should reject worktree-root memory')).rejects.toThrow('../../aide/memory/lessons.json')
   })
 })

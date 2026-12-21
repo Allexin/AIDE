@@ -52,6 +52,7 @@ function buildAgentDef(enabledClis?: string[]) {
       },
       output: { type: 'string', description: 'Output schema: a name from "schemas" or a built-in (implementerReport, reviewVerdict, commitPrep, commitReview).' },
       timeoutMin: { type: 'number' },
+      lessons: { type: 'boolean', description: 'Opt in (or out) of project lessons from aide/memory/lessons.json for this step. Overrides defaults.lessons and machine-level lessons; default false.' },
       repeatIf: { ...CONDITION, description: `Inside a loop: when true, the loop starts its next iteration with this step's output as feedback. ${CONDITION.description}` },
       repeatLoop: { type: 'string', description: 'Id of the enclosing loop that repeatIf repeats; default the innermost.' },
       escalateIf: { ...CONDITION, description: `When true, the run waits for a decision from escalateTo. ${CONDITION.description}` },
@@ -86,13 +87,15 @@ export function machineFileSchema(enabledClis?: string[]) {
         }
       },
       engineVersion: { type: 'integer', description: 'The AIDE pipeline engine version this machine and its role files were written or last reviewed for (pipeline_guide names the current one). Starting a machine for an older engine is refused until it is reviewed and this is raised.' },
+      lessons: { type: 'boolean', description: 'Opt this machine into project lessons from aide/memory/lessons.json. Default false.' },
       defaults: {
         type: 'object',
         properties: {
           cli: cliField(enabledClis, 'CLI tool id for agent steps without their own.'),
           model: { type: 'string' },
           effort: { type: 'string', description: 'Reasoning effort for agent steps without their own.' },
-          timeoutMin: { type: 'number' }
+          timeoutMin: { type: 'number' },
+          lessons: { type: 'boolean', description: 'Default project lessons opt-in for agent steps without their own lessons flag. Default false.' }
         }
       },
       schemas: { type: 'object', description: 'Named JSON Schemas for agent outputs. Codex steps need strict schemas (additionalProperties false, all properties required).' },

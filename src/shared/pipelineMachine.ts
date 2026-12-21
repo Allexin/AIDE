@@ -64,6 +64,8 @@ export interface AgentStep extends StepBase {
   /** Name of a schema in `schemas` or a built-in (implementerReport, reviewVerdict, commitPrep, commitReview). */
   output?: string
   timeoutMin?: number
+  /** Opt in (or out) of project lessons (`aide/memory/lessons.json`) for this step. Overrides `defaults.lessons` and `machine.lessons`; default `false`. */
+  lessons?: boolean
   /** Ends this iteration of the enclosing loop and starts the next one when true. */
   repeatIf?: string
   /** Which enclosing loop `repeatIf` repeats; defaults to the innermost one. */
@@ -189,8 +191,10 @@ export interface MachineDefinition {
    * reviewed, because engine changes can alter how it behaves.
    */
   engineVersion?: number
+  /** Opt this machine into project lessons (`aide/memory/lessons.json`). Default `false`. */
+  lessons?: boolean
   params?: Record<string, ParamDefinition>
-  defaults?: { cli?: string; model?: string; effort?: string; timeoutMin?: number }
+  defaults?: { cli?: string; model?: string; effort?: string; timeoutMin?: number; lessons?: boolean }
   /** Named output schemas referenced by agent steps. */
   schemas?: Record<string, JsonSchema>
   steps: Step[]
@@ -233,4 +237,27 @@ export function machineClis(machine: Pick<MachineDefinition, 'steps' | 'defaults
 export function blockTitle(step: Step): string {
   if ((step.type === 'loop' || step.type === 'group') && step.name) return step.name
   return step.id
+}
+
+/**
+ * Whether an agent step opts into project lessons injection.
+ * Precedence: `step.lessons` > `machine.defaults?.lessons` > `machine.lessons` > `false`.
+ */
+export function stepLessonsEnabled(
+  machine: Pick<MachineDefinition, 'lessons' | 'defaults'>,
+  step: Pick<AgentStep, 'lessons'>
+): boolean {
+  if (step.lessons !== undefined) return step.lessons
+  if (machine.defaults?.lessons !== undefined) return machine.defaults.lessons
+  if (machine.lessons !== undefined) return machine.lessons
+  return false
+}
+
+/** Whether any agent step (including commit prep steps) in the machine opts into project lessons. */
+export function machineUsesLessons(machine: Pick<MachineDefinition, 'lessons' | 'defaults' | 'steps'>): boolean {
+  let enabled = false
+  walkSteps(machine.steps, (step) => {
+    if (step.type === 'agent' && stepLessonsEnabled(machine, step)) enabled = true
+  })
+  return enabled
 }

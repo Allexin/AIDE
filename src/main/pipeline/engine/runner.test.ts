@@ -9,6 +9,7 @@ import { RunStore } from './runStore'
 import { isSignificant } from '../events'
 import { validateMachine } from './validate'
 import type { MachineDefinition, RunState, Step } from './types'
+import type { LessonsSnapshot } from '../../../shared/pipelineMemory'
 import type { HeadlessResult } from '../headless/types'
 import type { CommitIndexOptions, FileChange } from '../git'
 import { commitIndex as realCommitIndex, git as runGit, headSha as realHeadSha, parsePorcelain, stagedDiff as realStagedDiff, stagedRecordPaths as realStagedRecordPaths, status as realStatus, workingDiff as realWorkingDiff } from '../git'
@@ -64,7 +65,7 @@ interface Script {
   pool?: boolean
 }
 
-function harness(script: Script, machine: MachineDefinition = MACHINE, params: Record<string, unknown> = { taskSpec: 'Add feature X' }) {
+function harness(script: Script, machine: MachineDefinition = MACHINE, params: Record<string, unknown> = { taskSpec: 'Add feature X' }, lessonsSnapshot?: LessonsSnapshot) {
   const requests: AgentRequest[] = []
   const events: Array<{ type: string; data: Record<string, unknown> }> = []
   const commits: string[] = []
@@ -115,7 +116,7 @@ function harness(script: Script, machine: MachineDefinition = MACHINE, params: R
     onCheckOutput: (runId, node, visit, text) => { checkOutput.push(`${node}#${visit} ${text} (log: ${store.readCheckLog(runId, node, visit)})`) }
   }
   const store = new RunStore(join(root, `runs-${Math.random().toString(36).slice(2)}`))
-  const run = PipelineRun.create({ machine, machineDir: root }, params, 'run-1', root, store, deps)
+  const run = PipelineRun.create({ machine, machineDir: root }, params, 'run-1', root, store, deps, { lessonsSnapshot })
   const labels = (): string[] => requests.map((r) => r.label.replace('claude-code:', ''))
   return { run, requests, events, commits, commands, checkOutput, store, labels, state: (): RunState => run.state }
 }
@@ -1429,5 +1430,108 @@ describe('runs from before engine 6', () => {
     expect(state.amendments![0].by).toBe('strategist')
     // A current run is left alone: there "orchestrator" is the plan's.
     expect(currentActors({ ...state, escalations: [{ to: 'agent', answer: { by: 'orchestrator' } }] } as unknown as RunState).escalations[0].answer?.by).toBe('orchestrator')
+  })
+})
+
+describe('project lessons injection & aide/memory commit guard (§2.1, §2.2)', () => {
+  const SNAPSHOT: LessonsSnapshot = {
+    capturedAt: '2026-12-21T12:00:00.000Z',
+    totalMatched: 2,
+    truncated: false,
+    lessons: [
+      { id: 'preload-dual', title: 'Preload API dual update', rule: 'Update both interface and literal in preload.', steps: ['implement'] },
+      { id: 'no-console', title: 'No console logging', rule: 'Never use console.log; use logManager or logEvent.' }
+    ]
+  }
+
+  it('produces byte-identical prompts for existing machines without lessons opt-in', async () => {
+    const baseline = harness({ agent: happy })
+    await baseline.run.run()
+
+    const withUnusedSnapshot = harness({ agent: happy }, MACHINE, { taskSpec: 'Add feature X' }, SNAPSHOT)
+    await withUnusedSnapshot.run.run()
+
+    expect(withUnusedSnapshot.requests.map((r) => ({ label: r.label, systemAppend: r.systemAppend, prompt: r.prompt }))).toEqual(
+      baseline.requests.map((r) => ({ label: r.label, systemAppend: r.systemAppend, prompt: r.prompt }))
+    )
+  })
+
+  it('injects matching lessons once per request (including continuation step switches) and freezes snapshot in memory', async () => {
+    const optIn = structuredClone(MACHINE)
+    optIn.defaults = { ...optIn.defaults, lessons: true }
+    // Disable lessons specifically on `review` while keeping `implement` and `commitPrep` opted in.
+    const integration = optIn.steps[1] as Extract<Step, { type: 'group' }>
+    const build = integration.steps[0] as Extract<Step, { type: 'loop' }>
+    ;(build.steps[2] as Extract<Step, { type: 'agent' }>).lessons = false
+
+    const h = harness({ agent: happy }, optIn, { taskSpec: 'Add feature X' }, SNAPSHOT)
+    // Snapshot and nested fields cannot be mutated or replaced in memory.
+    const liveState = h.state()
+    expect(() => { (liveState as { lessonsSnapshot?: LessonsSnapshot }).lessonsSnapshot = undefined }).toThrow(TypeError)
+    expect(() => { (liveState.lessonsSnapshot!.lessons as unknown[]).push(SNAPSHOT.lessons[0]) }).toThrow(TypeError)
+    expect(() => { (liveState.lessonsSnapshot!.lessons[0] as { rule: string }).rule = 'tampered' }).toThrow(TypeError)
+    expect(() => { (liveState.lessonsSnapshot!.lessons[0].steps as string[]).push('review') }).toThrow(TypeError)
+
+    await h.run.run()
+
+    expect(h.state().result).toBe('success')
+    const implementReq = h.requests.find((r) => r.label.endsWith(':implement'))!
+    const reviewReq = h.requests.find((r) => r.label.endsWith(':review'))!
+    const commitPrepReq = h.requests.find((r) => r.label.endsWith(':commitPrep'))!
+
+    // `implement` gets both the step-scoped and unscoped lessons, strictly AFTER `## Output`, once in composed prompt.
+    const implSys = implementReq.systemAppend ?? ''
+    expect(implSys).toContain('## Project lessons')
+    expect(implSys.indexOf('## Project lessons')).toBeGreaterThan(implSys.indexOf('## Output'))
+    expect(implSys).toContain('- **Preload API dual update** (preload-dual): Update both interface and literal in preload.')
+    expect(implSys).toContain('- **No console logging** (no-console): Never use console.log; use logManager or logEvent.')
+    expect(implementReq.prompt).not.toContain('## Project lessons')
+
+    // `review` explicitly opted out (`lessons: false`).
+    expect(reviewReq.systemAppend ?? '').not.toContain('## Project lessons')
+    expect(reviewReq.prompt).not.toContain('## Project lessons')
+
+    // `commitPrep` continues `implement`'s session: lessons appear ONLY in `stepSwitchPrompt` (`prompt`),
+    // NOT in `systemAppend`, so adapters that concatenate both (e.g. Codex) receive the section exactly once.
+    expect(commitPrepReq.systemAppend ?? '').not.toContain('## Project lessons')
+    expect(commitPrepReq.systemAppend ?? '').not.toContain('No console logging')
+    expect(commitPrepReq.prompt).toContain('## Project lessons')
+    expect(commitPrepReq.prompt.indexOf('## Project lessons')).toBeGreaterThan(commitPrepReq.prompt.indexOf('## Output'))
+    expect(commitPrepReq.prompt.indexOf('## Project lessons')).toBeLessThan(commitPrepReq.prompt.indexOf('## This step'))
+    expect(commitPrepReq.prompt).toContain('No console logging')
+    expect(commitPrepReq.prompt).not.toContain('Preload API dual update')
+    const codexComposed = `${commitPrepReq.systemAppend}\n\n---\n\n${commitPrepReq.prompt}`
+    expect(codexComposed.match(/## Project lessons/g)).toHaveLength(1)
+    expect(codexComposed.match(/No console logging/g)).toHaveLength(1)
+
+    // Loading the saved run state from RunStore also enforces deep immutability.
+    const reloaded = h.store.load('run-1')!
+    expect(Object.isFrozen(reloaded.state.lessonsSnapshot)).toBe(true)
+    expect(() => { (reloaded.state as { lessonsSnapshot?: LessonsSnapshot }).lessonsSnapshot = undefined }).toThrow(TypeError)
+    expect(() => { (reloaded.state.lessonsSnapshot!.lessons[0] as { rule: string }).rule = 'tampered' }).toThrow(TypeError)
+  })
+
+  it('rejects staged aide/memory/lessons.json in commit review with unstage instructions before commitIndex', async () => {
+    let stagedRecords = ['aide/memory/lessons.json']
+    let prepCount = 0
+    const h = harness({
+      agent: (req) => {
+        if (req.label.endsWith(':commitPrep')) {
+          prepCount += 1
+          if (prepCount === 2) stagedRecords = []
+          return prep
+        }
+        return happy(req)
+      },
+      stagedRecordPaths: () => stagedRecords
+    })
+    await h.run.run()
+
+    expect(h.state().result).toBe('success')
+    expect(prepCount).toBe(2)
+    expect(h.commits).toHaveLength(1)
+    const prepVisits = h.requests.filter((r) => r.label.endsWith(':commitPrep'))
+    expect(prepVisits[1].prompt).toContain('aide/memory/lessons.json')
+    expect(prepVisits[1].prompt).toContain('git reset HEAD -- aide/memory/lessons.json')
   })
 })

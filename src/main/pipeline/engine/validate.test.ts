@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { validateMachine } from './validate'
+import { machineFileSchema } from './machineSchema'
 import { evaluateCondition, parseCondition, renderTemplate } from './expressions'
 import { strictSchemaProblems, validateAgainstSchema, BUILTIN_SCHEMAS } from './schema'
+import { machineUsesLessons, stepLessonsEnabled } from '../../../shared/pipelineMachine'
 import type { MachineDefinition, Step } from './types'
 import { ENGINE_VERSION } from './compat'
 
@@ -173,6 +175,43 @@ describe('validateMachine', () => {
     const text = errorsOf(machine([agent('a'), { type: 'commit', id: 'c', review: 'algorithmic', prep: agent('prep') as Extract<Step, { type: 'agent' }> }]))
     expect(text).toMatch(/prep step "prep" must output "commitMessage" and "excluded"/)
     expect(errorsOf(machine([{ type: 'commit', id: 'c', review: 'algorithmic', prep: { type: 'check' } } as unknown as Step]))).toMatch(/"prep" must be an agent step/)
+  })
+
+  it('validates optional lessons booleans on machine, defaults, and agent steps without bumping ENGINE_VERSION', () => {
+    expect(ENGINE_VERSION).toBe(6)
+    const schema = machineFileSchema()
+    expect(schema.properties.lessons).toMatchObject({ type: 'boolean' })
+    expect(schema.properties.defaults.properties.lessons).toMatchObject({ type: 'boolean' })
+    expect(schema.$defs.agent.properties.lessons).toMatchObject({ type: 'boolean' })
+
+    // Default is false when omitted.
+    const plain = machine([agent('a'), agent('b')])
+    expect(validateMachine(plain, env)).toEqual({ errors: [], warnings: [] })
+    expect(machineUsesLessons(plain)).toBe(false)
+
+    // Valid opt-in combinations on machine, defaults, and steps (including commit.prep).
+    const commit = { type: 'commit', id: 'c', review: 'algorithmic', prep: agent('prep', { output: 'commitPrep', lessons: false }) } as Step
+    const optedIn = machine([agent('a', { lessons: true }), agent('b', { lessons: false }), commit], { lessons: true, defaults: { cli: 'claude-code', lessons: true } })
+    expect(validateMachine(optedIn, env)).toEqual({ errors: [], warnings: [] })
+    expect(machineUsesLessons(optedIn)).toBe(true)
+
+    // Precedence: step > defaults > machine > false.
+    expect(stepLessonsEnabled({ lessons: true, defaults: { lessons: false } }, {})).toBe(false)
+    expect(stepLessonsEnabled({ lessons: true, defaults: { lessons: false } }, { lessons: true })).toBe(true)
+    expect(stepLessonsEnabled({ lessons: true }, {})).toBe(true)
+    expect(stepLessonsEnabled({ lessons: true }, { lessons: false })).toBe(false)
+    expect(stepLessonsEnabled({}, { lessons: true })).toBe(true)
+    expect(stepLessonsEnabled({}, {})).toBe(false)
+
+    // Non-boolean lessons flags fail validation cleanly.
+    const bad = machine([agent('a', { lessons: 'yes' })], {
+      lessons: 1 as unknown as boolean,
+      defaults: { cli: 'claude-code', lessons: 'true' as unknown as boolean }
+    })
+    const errs = errorsOf(bad)
+    expect(errs).toContain('"lessons" must be a boolean.')
+    expect(errs).toContain('"defaults.lessons" must be a boolean.')
+    expect(errs).toContain('Step "a": "lessons" must be a boolean.')
   })
 })
 

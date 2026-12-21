@@ -8,6 +8,7 @@ export type {
   MachineDefinition, ParamDefinition, ParamType, RepeatStep, Step, StepType
 } from '../../../shared/pipelineMachine'
 import type { GitSetup } from '../gitConfig'
+import type { LessonsSnapshot } from '../../../shared/pipelineMemory'
 
 // ── Run state ─────────────────────────────────────────────────────────────────
 
@@ -173,6 +174,8 @@ export interface RunState {
    * Runs stored before it existed load with `{ root: startCommit }` (`{ <first repo>: startCommit }` with a stored setup).
    */
   startCommits: Record<string, string | null>
+  /** Frozen valid project lessons captured at run start for opt-in machines (docs/pipeline-lessons-and-hardening-spec.md §2.2). */
+  readonly lessonsSnapshot?: LessonsSnapshot
   result: 'success' | 'failure' | null
   startedAt: string
   updatedAt: string

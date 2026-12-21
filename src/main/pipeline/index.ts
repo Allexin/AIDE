@@ -62,6 +62,7 @@ function isCliEnabled(cli: string): boolean {
 
 export const pipelineManager = new PipelineManager({
   runsRoot: (projectPath) => getProjectUserPath(projectPath, 'runs'),
+  memoryDir: (projectPath) => getProjectUserPath(projectPath, 'memory'),
   libraryDirs: (projectPath) => [
     { dir: sharedPipelinesDir(projectPath), source: 'shared' },
     { dir: getProjectUserPath(projectPath, 'pipelines'), source: 'personal' }

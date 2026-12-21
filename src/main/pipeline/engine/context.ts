@@ -1,4 +1,5 @@
-import type { AgentStep, MachineDefinition, Step } from '../../../shared/pipelineMachine'
+import { stepLessonsEnabled, type AgentStep, type MachineDefinition, type Step } from '../../../shared/pipelineMachine'
+import { formatLessonLine } from '../../../shared/pipelineMemory'
 import type { LoopFeedback, RunState } from './types'
 import { commitSkipReason } from '../gitConfig'
 import { evaluateCondition, parseCondition, renderTemplate, resolveRef, type Scope } from './expressions'
@@ -254,6 +255,24 @@ export function outputContract(schemaName: string, schema: Record<string, unknow
   ].join('\n')
 }
 
+/**
+ * Build the `## Project lessons` section for an opt-in agent step from the run's
+ * frozen `lessonsSnapshot`. Returns `null` when lessons are disabled for this
+ * step or when no snapshot lessons match the step, preserving byte-identical prompts.
+ */
+export function buildLessonsSection(machine: MachineDefinition, step: AgentStep, state: RunState): string | null {
+  if (!stepLessonsEnabled(machine, step)) return null
+  const snapshot = state.lessonsSnapshot
+  if (!snapshot?.lessons.length) return null
+  const matching = snapshot.lessons.filter((lesson) => !lesson.steps?.length || lesson.steps.includes(step.id))
+  if (matching.length === 0) return null
+  return [
+    '## Project lessons',
+    'Project-specific gotchas approved for this repository (follow where relevant to this step):',
+    matching.map(formatLessonLine).join('\n')
+  ].join('\n\n')
+}
+
 export function buildSystemAppend(roleText: string, context: string, contract: string, extra: string[] = []): string {
   return [roleText.trim(), '## Pipeline context', context, '## Output', contract, ...extra].filter(Boolean).join('\n\n')
 }
@@ -292,7 +311,7 @@ export function buildTaskPrompt(step: AgentStep, scope: Scope, feedback: string[
  * already holds the previous step's instructions, so the new step is restated in
  * the user message and declared to take precedence.
  */
-export function stepSwitchPrompt(previousNode: string, node: string, summary: string, roleText: string, context: string, contract: string): string {
+export function stepSwitchPrompt(previousNode: string, node: string, summary: string, roleText: string, context: string, contract: string, extra: string[] = []): string {
   return [
     `# New step: ${node}`,
     `You are no longer doing the step "${previousNode}". You are now performing the step "${node}" of the pipeline: ${summary}. Where the instructions of "${previousNode}" conflict with this step, this step wins.`,
@@ -302,6 +321,7 @@ export function stepSwitchPrompt(previousNode: string, node: string, summary: st
     context,
     '## Output',
     contract,
+    ...extra.filter(Boolean),
     '## This step'
   ].join('\n\n')
 }

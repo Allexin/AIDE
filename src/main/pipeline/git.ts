@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, rmSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { PLANS_DIR } from './plan/planStore'
+import { MEMORY_DIR } from '../../shared/pipelineMemory'
 import type { GitSetup } from './gitConfig'
 
 /**
@@ -12,11 +13,11 @@ import type { GitSetup } from './gitConfig'
  */
 
 /**
- * Project-relative folders of AIDE's own records (plans now; extensible for
- * `aide/memory` in §2.1). Excluded from task diffs, status, shadow snapshots,
- * and commit coverage, and guarded against accidental staging before commits.
+ * Project-relative folders of AIDE's own records (`aide/plans`, `aide/memory`).
+ * Excluded from task diffs, status, shadow snapshots, and commit coverage, and
+ * guarded against accidental staging before commits.
  */
-export const AIDE_RECORD_DIRS: readonly string[] = [PLANS_DIR]
+export const AIDE_RECORD_DIRS: readonly string[] = [PLANS_DIR, MEMORY_DIR]
 
 function normalizeRelPath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')

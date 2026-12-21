@@ -207,13 +207,13 @@ AIDE composes the prompt; you only write the role file and the step fields.
     run directory).
   - An agent with a shell still sees every file through `git status`; filter
     the inputs and say in the role which files are generated.
-  - AIDE's own records in `aide/plans/` (plans) are never in `run.diff`,
-    `run.stagedDiff`, `run.changedFiles`, the shadow snapshot or the commit
-    coverage check: AIDE writes them while a run works and never stages them.
-    If a commit prep step stages any AIDE record path anyway (for example via
-    `git add -A`), commit review fails with instructions to unstage it and
-    AIDE refuses to commit it without modifying the index. Do not have agents
-    edit them.
+  - AIDE's own records in `aide/plans/` (plans) and `aide/memory/` (project
+    lessons) are never in `run.diff`, `run.stagedDiff`, `run.changedFiles`, the
+    shadow snapshot or the commit coverage check: AIDE writes them outside run
+    tasks and never stages them. If a commit prep step stages any AIDE record
+    path anyway (for example via `git add -A`), commit review fails with
+    instructions to unstage it and AIDE refuses to commit it without modifying
+    the index. Do not have agents edit them.
   - Which repositories the `run.*` file refs read is the project's choice
     (`"git"` in `aide/config.json`), not the machine's. By default it is the
     repository the project root is in. A project whose repositories live in
@@ -235,6 +235,18 @@ AIDE composes the prompt; you only write the role file and the step fields.
     case `run.changedFiles` comes from `git status` of the real repositories
     (with `"commits": false`; empty without git), so it may include files
     changed before the run.
+- **Project lessons** (opt-in, default off): set `"lessons": true` on the
+  machine, in `defaults`, or per agent step (precedence: step `lessons` >
+  `defaults.lessons` > machine `lessons` > `false`). When a run starts for an
+  opt-in machine, AIDE validates `aide/memory/lessons.json` once against each
+  lesson's `linkedFiles` (existence and `sha256`), writes validation and usage
+  state locally to `.aide/users/<user>/memory/` (never dirtying the git tree),
+  skips invalid or stale (`needs_review`) lessons, and freezes a bounded
+  immutable `lessonsSnapshot` (up to 12 lessons / 4,000 characters) in the run
+  state. Every opt-in agent step receives its matching lessons in a
+  `## Project lessons` section appended after the stable role, pipeline context,
+  and output contract prefix. Existing machines without `lessons` are completely
+  unaffected.
 - **Feedback** of the loops it is in, from the second iteration on (§2).
 - **Output contract**: the schema named by `output`. Built-ins:
   - `implementerReport`: `status` (`done` | `blocked` | `plan_wrong`), `summary`, `docsChanged`, `pipelineIssues[]`
@@ -304,8 +316,8 @@ stages the files that belong to the change, updates `.gitignore` if needed, and
 outputs `commitPrep`. AIDE then reviews the prepared commit:
 
 - `review: "algorithmic"` — something is staged, the message is present, no
-  AIDE record files (`aide/plans/`) are staged in the index, and every changed
-  or untracked file is staged or listed in `excluded`;
+  AIDE record files (`aide/plans/`, `aide/memory/`) are staged in the index, and
+  every changed or untracked file is staged or listed in `excluded`;
 - `review: "agent"` — the same checks, then a reviewer agent (`reviewer.role`,
   a cheap model is fine) inspects the staged diff, the message and the exclusions.
 

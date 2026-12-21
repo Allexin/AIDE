@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'path'
 import { tmpdir } from 'os'
 import { PipelineManager, type ManagerEnvironment } from './manager'
+import { MemoryStore, computeFileSha256 } from './memory/memoryStore'
 import { McpServer } from './mcp/protocol'
 import { buildPipelineTools } from './mcp/tools'
 import { validateMachine } from './engine/validate'
@@ -507,5 +508,325 @@ describe('the git setup of a run', () => {
     writeFileSync(join(dir, 'aide', 'config.json'), JSON.stringify({ git: false }))
     const abandoned = await call(server, dir, 'pipeline_stop', { mode: 'abandon', reason: 'test' })
     expect(abandoned.text).toContain('Uncommitted changes left in the working tree (2): frontend/a.ts (modified), backend/new.go (untracked)')
+  })
+})
+
+describe('project lessons snapshot lifecycle (§2.1, §2.2)', () => {
+  it('validates lessons at run start, persists local validation/usage, skips stale lessons, freezes snapshot across loop iterations & recovery', async () => {
+    const machine = guideExample()
+    machine.lessons = true
+    const dir = project('lessons-1', machine)
+    const userMemoryDir = join(dir, '.aide', 'users', 'alice', 'memory')
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 1\n', 'utf8')
+    const aSha = computeFileSha256(join(dir, 'src', 'a.ts'))
+
+    const store = new MemoryStore(dir, userMemoryDir)
+    await store.writeLessons({
+      version: 1,
+      lessons: [
+        {
+          id: 'valid-impl',
+          title: 'Valid implement rule',
+          rule: 'Always keep foo synced with bar.',
+          machines: ['code-feature'],
+          steps: ['implement'],
+          linkedFiles: [{ repo: 'root', path: 'src/a.ts', sha256: aSha }],
+          createdAt: '2026-12-21T12:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z',
+          approvedBy: 'strategist'
+        },
+        {
+          id: 'stale-sha',
+          title: 'Stale SHA rule',
+          rule: 'Should never be injected.',
+          machines: ['code-feature'],
+          linkedFiles: [{ repo: 'root', path: 'src/a.ts', sha256: '0'.repeat(64) }],
+          createdAt: '2026-12-21T12:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z',
+          approvedBy: 'strategist'
+        },
+        {
+          id: 'missing-file',
+          title: 'Missing file rule',
+          rule: 'Should never be injected either.',
+          machines: ['code-feature'],
+          linkedFiles: [{ repo: 'root', path: 'src/gone.ts', sha256: aSha }],
+          createdAt: '2026-12-21T12:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z',
+          approvedBy: 'strategist'
+        },
+        {
+          id: 'all-steps',
+          title: 'Global rule',
+          rule: 'Keep all UI text in English.',
+          createdAt: '2026-12-21T12:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z',
+          approvedBy: 'user'
+        }
+      ]
+    })
+    const committedLessonsBefore = readFileSync(store.lessonsPath(), 'utf8')
+
+    const seenSystemAppends: Array<{ label: string; systemAppend: string }> = []
+    let reviewCount = 0
+    const baseEnv = environment((label) => {
+      if (label.endsWith(':review')) {
+        reviewCount += 1
+        if (reviewCount === 1) {
+          // Mutate BOTH the linked file and aide/memory/lessons.json mid-run before iteration 2!
+          writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 2\n', 'utf8')
+          writeFileSync(store.lessonsPath(), JSON.stringify({ version: 1, lessons: [{ id: 'brand-new', title: 'Brand new', rule: 'Added mid-run', createdAt: '2026-12-21T12:00:00.000Z', updatedAt: '2026-12-21T12:00:00.000Z' }] }, null, 2), 'utf8')
+          return { structured: { verdict: 'reject', blocking: ['fix it'], non_blocking: [], summary: 'fix', pipelineIssues: [] } }
+        }
+      }
+      return happy(label)
+    })
+    const env: ManagerEnvironment = {
+      ...baseEnv,
+      memoryDir: () => userMemoryDir,
+      deps: (p) => {
+        const d = baseEnv.deps(p)
+        return {
+          ...d,
+          startAgent: (req) => {
+            seenSystemAppends.push({ label: req.label, systemAppend: req.systemAppend ?? '' })
+            return d.startAgent(req)
+          }
+        }
+      }
+    }
+
+    const manager = new PipelineManager(env)
+    const { runId, warnings } = await manager.start(dir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+    expect(warnings.join('\n')).not.toContain('lessons')
+    await until(() => manager.activeRun(dir)?.isFinal() === true)
+
+    // Local validation.json and usage.json were written at run start; committed lessons.json was untouched by AIDE.
+    expect(store.readValidation()).toMatchObject({
+      'valid-impl': { status: 'ok' },
+      'stale-sha': { status: 'needs_review' },
+      'missing-file': { status: 'needs_review' },
+      'all-steps': { status: 'ok' }
+    })
+    expect(store.readUsage()).toMatchObject({
+      'valid-impl': { hits: 1, lastUsedRun: runId },
+      'all-steps': { hits: 1, lastUsedRun: runId }
+    })
+    expect(store.readUsage()['stale-sha']).toBeUndefined()
+    expect(store.readUsage()['missing-file']).toBeUndefined()
+
+    // Frozen snapshot in RunState contains only the two valid matching lessons and rejects in-memory mutation.
+    const state = manager.runState(dir, runId)!
+    expect(state.lessonsSnapshot?.lessons.map((l) => l.id)).toEqual(['valid-impl', 'all-steps'])
+    expect(() => { (state as { lessonsSnapshot?: unknown }).lessonsSnapshot = undefined }).toThrow(TypeError)
+    expect(() => { (state.lessonsSnapshot!.lessons as unknown[]).push(state.lessonsSnapshot!.lessons[0]) }).toThrow(TypeError)
+    expect(() => { (state.lessonsSnapshot!.lessons[0] as { rule: string }).rule = 'mutated' }).toThrow(TypeError)
+    expect(() => { (state.lessonsSnapshot!.lessons[0].steps as string[]).push('review') }).toThrow(TypeError)
+
+    // Both iterations of `implement` saw the EXACT SAME frozen lessons (ignoring mid-run edits to lessons.json and src/a.ts).
+    const implCalls = seenSystemAppends.filter((s) => s.label.endsWith(':implement'))
+    expect(implCalls).toHaveLength(2)
+    for (const call of implCalls) {
+      expect(call.systemAppend).toContain('## Project lessons')
+      expect(call.systemAppend).toContain('Valid implement rule')
+      expect(call.systemAppend).toContain('Global rule')
+      expect(call.systemAppend).not.toContain('Stale SHA rule')
+      expect(call.systemAppend).not.toContain('Missing file rule')
+      expect(call.systemAppend).not.toContain('Brand new')
+    }
+    // `review` saw only the unscoped rule (not `steps: ['implement']`).
+    const reviewCalls = seenSystemAppends.filter((s) => s.label.endsWith(':review'))
+    expect(reviewCalls).toHaveLength(2)
+    for (const call of reviewCalls) {
+      expect(call.systemAppend).toContain('Global rule')
+      expect(call.systemAppend).not.toContain('Valid implement rule')
+      expect(call.systemAppend).not.toContain('Brand new')
+    }
+
+    // Recovery after AIDE restart preserves the frozen lessonsSnapshot from state.json.
+    const runStore = new RunStore(env.runsRoot(dir))
+    const loaded = runStore.load(runId)!
+    loaded.state.status = 'paused'
+    loaded.state.result = null
+    loaded.state.finishedAt = null
+    loaded.state.current = 'implement'
+    runStore.saveState(loaded.state)
+    const restarted = new PipelineManager(env)
+    const recovered = restarted.recover(dir)
+    expect(recovered?.state.lessonsSnapshot).toEqual(state.lessonsSnapshot)
+    expect(() => { (recovered!.state as { lessonsSnapshot?: unknown }).lessonsSnapshot = undefined }).toThrow(TypeError)
+    expect(() => { (recovered!.state.lessonsSnapshot!.lessons[0] as { rule: string }).rule = 'mutated-after-recover' }).toThrow(TypeError)
+    // Verify committedLessonsBefore was valid JSON before our simulated mid-run edit.
+    expect(JSON.parse(committedLessonsBefore).version).toBe(1)
+  })
+
+  it('does not read or write memory files for non-opt-in machines, and warns cleanly on corrupt lessons.json for opt-in machines', async () => {
+    // Non-opt-in machine ignores even a corrupt lessons.json and touches nothing in local memory.
+    const plainDir = project('lessons-plain', guideExample())
+    const plainMemDir = join(plainDir, '.aide', 'users', 'alice', 'memory')
+    mkdirSync(join(plainDir, 'aide', 'memory'), { recursive: true })
+    writeFileSync(join(plainDir, 'aide', 'memory', 'lessons.json'), '{corrupt', 'utf8')
+    const plainEnv: ManagerEnvironment = { ...environment(happy), memoryDir: () => plainMemDir }
+    const plainMgr = new PipelineManager(plainEnv)
+    const plainRes = await plainMgr.start(plainDir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+    expect(plainRes.warnings.join('\n')).not.toContain('lessons')
+    await until(() => plainMgr.activeRun(plainDir)?.isFinal() === true)
+    expect(plainMgr.runState(plainDir, plainRes.runId)?.lessonsSnapshot).toBeUndefined()
+    expect(existsSync(plainMemDir)).toBe(false)
+
+    // Opt-in machine with corrupt lessons.json warns and completes without crashing.
+    const optIn = guideExample()
+    optIn.defaults = { ...optIn.defaults, lessons: true }
+    const badDir = project('lessons-corrupt', optIn)
+    mkdirSync(join(badDir, 'aide', 'memory'), { recursive: true })
+    writeFileSync(join(badDir, 'aide', 'memory', 'lessons.json'), '{corrupt', 'utf8')
+    const badMgr = new PipelineManager({ ...environment(happy), memoryDir: () => join(badDir, '.aide', 'users', 'alice', 'memory') })
+    const badRes = await badMgr.start(badDir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+    expect(badRes.warnings.join('\n')).toContain('Could not load project lessons')
+    await until(() => badMgr.activeRun(badDir)?.isFinal() === true)
+    expect(badMgr.activeRun(badDir)?.state.result).toBe('success')
+  })
+
+  it('does not start executing steps if the run is stopped while recordUsage() is still pending', async () => {
+    const machine = guideExample()
+    machine.lessons = true
+    const dir = project('lessons-stop-race', machine)
+    const userMemoryDir = join(dir, '.aide', 'users', 'alice', 'memory')
+    const store = new MemoryStore(dir, userMemoryDir)
+    await store.writeLessons({
+      version: 1,
+      lessons: [
+        {
+          id: 'rule-1',
+          title: 'Rule 1',
+          rule: 'Always check stop state.',
+          createdAt: '2026-12-21T12:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z'
+        }
+      ]
+    })
+
+    let resolveUsageStarted!: () => void
+    const usageStarted = new Promise<void>((r) => { resolveUsageStarted = r })
+    let releaseUsage!: () => void
+    const usageGate = new Promise<void>((r) => { releaseUsage = r })
+
+    const origRecordUsage = MemoryStore.prototype.recordUsage
+    const spy = vi.spyOn(MemoryStore.prototype, 'recordUsage').mockImplementation(async function (this: MemoryStore, ...args) {
+      resolveUsageStarted()
+      await usageGate
+      return origRecordUsage.apply(this, args)
+    })
+
+    let agentCalls = 0
+    const baseEnv = environment((label) => { agentCalls += 1; return happy(label) })
+    const manager = new PipelineManager({ ...baseEnv, memoryDir: () => userMemoryDir })
+
+    try {
+      const startPromise = manager.start(dir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+      await usageStarted
+      // Stop the newly registered run while recordUsage() is still pending.
+      await manager.stop(dir)
+      expect(manager.activeRun(dir)?.state.status).toBe('stopped')
+
+      releaseUsage()
+      await startPromise
+      // Yield a microtask turn to verify nothing resumed the stopped run.
+      await Promise.resolve()
+      expect(manager.activeRun(dir)?.state.status).toBe('stopped')
+      expect(manager.activeRun(dir)?.state.history).toEqual([])
+      expect(agentCalls).toBe(0)
+      expect(store.readUsage()['rule-1']?.hits).toBe(1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('defers resume() through the startup gate while recordUsage() is pending so steps execute exactly once', async () => {
+    const machine = guideExample()
+    machine.lessons = true
+    const dir = project('lessons-resume-race', machine)
+    const userMemoryDir = join(dir, '.aide', 'users', 'alice', 'memory')
+    const store = new MemoryStore(dir, userMemoryDir)
+    await store.writeLessons({
+      version: 1,
+      lessons: [
+        {
+          id: 'rule-1',
+          title: 'Rule 1',
+          rule: 'Never execute steps twice on startup resume.',
+          createdAt: '2026-12-21T12:00:00.000Z',
+          updatedAt: '2026-12-21T12:00:00.000Z'
+        }
+      ]
+    })
+
+    let resolveUsageStarted!: () => void
+    const usageStarted = new Promise<void>((r) => { resolveUsageStarted = r })
+    let releaseUsage!: () => void
+    const usageGate = new Promise<void>((r) => { releaseUsage = r })
+
+    let resolveHeadShaStarted!: () => void
+    const headShaStarted = new Promise<void>((r) => { resolveHeadShaStarted = r })
+    let releaseHeadSha!: () => void
+    const headShaGate = new Promise<void>((r) => { releaseHeadSha = r })
+
+    const origRecordUsage = MemoryStore.prototype.recordUsage
+    const spy = vi.spyOn(MemoryStore.prototype, 'recordUsage').mockImplementation(async function (this: MemoryStore, ...args) {
+      resolveUsageStarted()
+      await usageGate
+      return origRecordUsage.apply(this, args)
+    })
+
+    let headShaCalls = 0
+    let implementCalls = 0
+    const baseEnv = environment((label) => {
+      if (label.endsWith(':implement')) implementCalls += 1
+      return happy(label)
+    })
+    const manager = new PipelineManager({
+      ...baseEnv,
+      memoryDir: () => userMemoryDir,
+      deps: (p) => {
+        const d = baseEnv.deps(p)
+        return {
+          ...d,
+          git: {
+            ...d.git,
+            headSha: async () => {
+              headShaCalls += 1
+              resolveHeadShaStarted()
+              await headShaGate
+              return 'base'
+            }
+          }
+        }
+      }
+    })
+
+    try {
+      const startPromise = manager.start(dir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+      await usageStarted
+
+      // Calling resume() while recordUsage() is pending must defer through the startup gate (not launch a second run.run()).
+      manager.resume(dir)
+      expect(headShaCalls).toBe(0)
+
+      releaseUsage()
+      await startPromise
+      await headShaStarted
+      expect(headShaCalls).toBe(1)
+
+      releaseHeadSha()
+      await until(() => manager.activeRun(dir)?.isFinal() === true)
+      expect(manager.activeRun(dir)?.state.result).toBe('success')
+      expect(headShaCalls).toBe(1)
+      expect(implementCalls).toBe(1)
+      expect(manager.activeRun(dir)?.state.history.filter((h) => h.node === 'implement')).toHaveLength(1)
+      expect(store.readUsage()['rule-1']?.hits).toBe(1)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

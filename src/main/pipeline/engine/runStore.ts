@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renam
 import { join } from 'path'
 import type { HistoryEntry } from '../../pty/cliTools/types'
 import type { AgentInputRecord } from '../../../shared/pipelineMachine'
+import { freezeLessonsSnapshot } from '../../../shared/pipelineMemory'
 import type { MachineDefinition, RunState } from './types'
 
 /**
@@ -156,7 +157,7 @@ export class RunStore {
     const dir = this.dir(runId)
     try {
       return {
-        state: currentStartCommits(currentActors(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')) as RunState)),
+        state: lockLessonsSnapshot(currentStartCommits(currentActors(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')) as RunState))),
         stored: JSON.parse(readFileSync(join(dir, 'machine.json'), 'utf8')) as StoredMachine,
         params: JSON.parse(readFileSync(join(dir, 'params.json'), 'utf8')) as Record<string, unknown>
       }
@@ -206,5 +207,20 @@ export function currentStartCommits(state: RunState): RunState {
   state.startCommits = !setup ? { root: state.startCommit }
     : setup.mode === 'git' && setup.repos.length ? { [setup.repos[0].id]: state.startCommit }
       : {}
+  return state
+}
+
+/** Deep-freeze `state.lessonsSnapshot` and lock the property against reassignment. */
+export function lockLessonsSnapshot(state: RunState): RunState {
+  if (!state.lessonsSnapshot) return state
+  const desc = Object.getOwnPropertyDescriptor(state, 'lessonsSnapshot')
+  if (desc && desc.configurable === false && desc.writable === false && Object.isFrozen(state.lessonsSnapshot)) return state
+  const frozen = freezeLessonsSnapshot(state.lessonsSnapshot)
+  Object.defineProperty(state, 'lessonsSnapshot', {
+    value: frozen,
+    writable: false,
+    enumerable: true,
+    configurable: false
+  })
   return state
 }
