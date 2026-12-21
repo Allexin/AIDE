@@ -210,7 +210,10 @@ AIDE composes the prompt; you only write the role file and the step fields.
   - AIDE's own records in `aide/plans/` (plans) are never in `run.diff`,
     `run.stagedDiff`, `run.changedFiles`, the shadow snapshot or the commit
     coverage check: AIDE writes them while a run works and never stages them.
-    Do not have agents edit them.
+    If a commit prep step stages any AIDE record path anyway (for example via
+    `git add -A`), commit review fails with instructions to unstage it and
+    AIDE refuses to commit it without modifying the index. Do not have agents
+    edit them.
   - Which repositories the `run.*` file refs read is the project's choice
     (`"git"` in `aide/config.json`), not the machine's. By default it is the
     repository the project root is in. A project whose repositories live in
@@ -300,8 +303,9 @@ block holds the `prep` agent (usually `session: "continue:<implementer>"`): it
 stages the files that belong to the change, updates `.gitignore` if needed, and
 outputs `commitPrep`. AIDE then reviews the prepared commit:
 
-- `review: "algorithmic"` — something is staged, the message is present, and
-  every changed or untracked file is staged or listed in `excluded`;
+- `review: "algorithmic"` — something is staged, the message is present, no
+  AIDE record files (`aide/plans/`) are staged in the index, and every changed
+  or untracked file is staged or listed in `excluded`;
 - `review: "agent"` — the same checks, then a reviewer agent (`reviewer.role`,
   a cheap model is fine) inspects the staged diff, the message and the exclusions.
 

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join, resolve } from 'path'
 import { tmpdir } from 'os'
-import { NO_GIT_DIFF, checkCommitCoverage, commitIndex, git, headSha, parseNumstatPaths, parsePorcelain, stagedDiff, status, workingDiff, type FileChange } from './git'
+import { AIDE_RECORD_DIRS, NO_GIT_DIFF, aideRecordDirWithin, checkCommitCoverage, commitIndex, git, headSha, isAideRecordPath, parseNumstatPaths, parsePorcelain, stagedDiff, stagedRecordPaths, stagedRecordPathsInRepo, status, workingDiff, type FileChange } from './git'
 import { resolveGitSetup, rootSetup, type GitSetup } from './gitConfig'
 import { PLANS_DIR, isPlanPath } from './plan/planStore'
 import { splitDiff } from './engine/inputs'
@@ -307,5 +307,277 @@ describe('reads over a run git setup', () => {
     expect(await workingDiff(none)).toBe(NO_GIT_DIFF)
     expect(await stagedDiff(none)).toBe('')
     expect(await status(none)).toEqual([])
+    expect(await stagedRecordPaths(none)).toEqual([])
+  })
+})
+
+describe('AIDE record path helpers and staged record commit guard (§1.2)', () => {
+  const base = mkdtempSync(join(tmpdir(), 'aide-record-guard-'))
+  afterAll(() => rmSync(base, { recursive: true, force: true }))
+
+  it('matches AIDE_RECORD_DIRS paths consistently across separators and prefixes', () => {
+    expect(AIDE_RECORD_DIRS).toContain(PLANS_DIR)
+    expect(isAideRecordPath('aide/plans/p.json')).toBe(true)
+    expect(isAideRecordPath('aide\\plans\\sub\\p.json')).toBe(true)
+    expect(isAideRecordPath('./aide/plans/p.json')).toBe(true)
+    expect(isAideRecordPath('aide/plans')).toBe(true)
+    expect(isAideRecordPath('aide/plans/')).toBe(true)
+    expect(isAideRecordPath('aide/plans-old/p.json')).toBe(false)
+    expect(isAideRecordPath('aide/config.json')).toBe(false)
+    expect(isAideRecordPath('frontend/aide/plans/p.json')).toBe(false)
+
+    expect(aideRecordDirWithin('aide/plans', '')).toBe('aide/plans')
+    expect(aideRecordDirWithin('aide/plans', 'aide/')).toBe('plans')
+    expect(aideRecordDirWithin('aide/plans', 'aide/plans/')).toBe('.')
+    expect(aideRecordDirWithin('aide/plans', 'aide/plans/sub/')).toBe('.')
+    expect(aideRecordDirWithin('aide/plans', 'frontend/')).toBeNull()
+    expect(aideRecordDirWithin('aide/plans', 'aide-extra/')).toBeNull()
+  })
+
+  it('detects staged plan files in a root repo and refuses commitIndex without modifying the index', async () => {
+    const repo = join(base, 'root-guard')
+    await initRepo(repo, { 'a.txt': 'one\n', [`${PLANS_DIR}/p.json`]: '{"v":1}\n' })
+    const setup = rootSetup(repo)
+    writeFileSync(join(repo, 'a.txt'), 'two\n')
+    writeFileSync(join(repo, PLANS_DIR, 'p.json'), '{"v":2}\n')
+    writeFileSync(join(repo, PLANS_DIR, 'new.json'), '{"new":true}\n')
+
+    // Unstaged record edits are not reported as staged records.
+    expect(await stagedRecordPaths(setup)).toEqual([])
+    expect(await stagedRecordPathsInRepo(repo)).toEqual([])
+
+    // Staging everything (`git add -A`) puts plan files in the real index while status/stagedDiff hide them.
+    await git(repo, ['add', '-A'])
+    expect((await status(setup)).map((c) => c.path)).toEqual(['a.txt'])
+    expect(await stagedDiff(setup)).not.toContain('aide/plans')
+    expect((await stagedRecordPaths(setup)).sort()).toEqual(['aide/plans/new.json', 'aide/plans/p.json'])
+    expect((await stagedRecordPaths(setup, 'root')).sort()).toEqual(['aide/plans/new.json', 'aide/plans/p.json'])
+
+    // Defensive guard in commitIndex rejects without committing and without unstaging anything.
+    const headBefore = await headSha(repo)
+    await expect(commitIndex(repo, 'Should not commit')).rejects.toThrow(/Refusing to commit staged AIDE record file\(s\).*aide\/plans\/p\.json/)
+    expect(await headSha(repo)).toBe(headBefore)
+    const stillStaged = (await git(repo, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()
+    expect(stillStaged).toEqual(['a.txt', 'aide/plans/new.json', 'aide/plans/p.json'])
+
+    // After unstaging the plan files, commitIndex succeeds with only a.txt.
+    await git(repo, ['reset', 'HEAD', '--', 'aide/plans/p.json', 'aide/plans/new.json'])
+    expect(await stagedRecordPaths(setup)).toEqual([])
+    const made = await commitIndex(repo, 'Commit a.txt only')
+    expect(made.files).toEqual(['a.txt'])
+    expect(made.sha).not.toBe(headBefore)
+  })
+
+  it('handles prefixed multi-repo setups (aide/, aide/plans/, frontend/) and nested repos consistently', async () => {
+    const project = join(base, 'prefixed')
+    await initRepo(join(project, 'aide'), { 'config.json': '{}\n', 'plans/p.json': '{"v":1}\n' })
+    await initRepo(join(project, 'frontend'), { 'src/a.ts': 'a\n', 'aide/plans/local.json': '{}\n' })
+    const setup = await resolveGitSetup(project, { repos: { meta: 'aide', web: 'frontend' } })
+
+    writeFileSync(join(project, 'aide/config.json'), '{"v":2}\n')
+    writeFileSync(join(project, 'aide/plans/p.json'), '{"v":2}\n')
+    writeFileSync(join(project, 'frontend/src/a.ts'), 'b\n')
+    writeFileSync(join(project, 'frontend/aide/plans/local.json'), '{"changed":true}\n')
+    await git(join(project, 'aide'), ['add', '-A'])
+    await git(join(project, 'frontend'), ['add', '-A'])
+
+    // In `aide` repo, `plans/p.json` maps to project-relative `aide/plans/p.json` and is excluded from status/diffs.
+    expect((await status(setup, 'meta')).map((c) => c.path)).toEqual(['aide/config.json'])
+    expect(await workingDiff(setup)).not.toContain('aide/plans/p.json')
+    expect(await stagedDiff(setup, 'meta')).not.toContain('aide/plans/p.json')
+    expect(await stagedRecordPaths(setup, 'meta')).toEqual(['aide/plans/p.json'])
+    expect(await stagedRecordPathsInRepo(join(project, 'aide'), 'aide/')).toEqual(['aide/plans/p.json'])
+
+    // `frontend/aide/plans/local.json` is NOT under project-root `aide/plans/`.
+    expect(await stagedRecordPaths(setup, 'web')).toEqual([])
+    expect(await stagedRecordPaths(setup)).toEqual(['aide/plans/p.json'])
+
+    // Defensive guard in commitIndex with prefix rejects without touching the index.
+    const metaHead = await headSha(join(project, 'aide'))
+    await expect(commitIndex(join(project, 'aide'), 'Commit meta', { prefix: 'aide/' })).rejects.toThrow('aide/plans/p.json')
+    expect(await headSha(join(project, 'aide'))).toBe(metaHead)
+    expect((await git(join(project, 'aide'), ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()).toEqual(['config.json', 'plans/p.json'])
+
+    // A repo rooted directly at `aide/plans` also reports project-relative staged records and excludes everything from diffs/status.
+    const plansProject = join(base, 'plans-repo')
+    await initRepo(join(plansProject, 'aide/plans'), { 'p.json': '{"v":1}\n' })
+    const plansSetup = await resolveGitSetup(plansProject, { repos: { plans: 'aide/plans' } })
+    writeFileSync(join(plansProject, 'aide/plans/p.json'), '{"v":2}\n')
+    await git(join(plansProject, 'aide/plans'), ['add', '-A'])
+    expect(await status(plansSetup, 'plans')).toEqual([])
+    expect(await workingDiff(plansSetup)).toBe('\n')
+    expect(await stagedDiff(plansSetup, 'plans')).toBe('')
+    expect(await stagedRecordPaths(plansSetup, 'plans')).toEqual(['aide/plans/p.json'])
+    await expect(commitIndex(join(plansProject, 'aide/plans'), 'Commit plans', { prefix: 'aide/plans/' })).rejects.toThrow('aide/plans/p.json')
+
+    // Nested repos: outer root repo + inner `frontend` repo, plan staged in outer repo only.
+    const nested = join(base, 'nested-guard')
+    await initRepo(nested, { 'root.txt': 'r\n', [`${PLANS_DIR}/p.json`]: '{"v":1}\n' })
+    await initRepo(join(nested, 'frontend'), { 'a.ts': 'a\n' })
+    const nestedSetup = await resolveGitSetup(nested, { repos: { main: '.', web: 'frontend' } })
+    writeFileSync(join(nested, PLANS_DIR, 'p.json'), '{"v":2}\n')
+    await git(nested, ['add', `${PLANS_DIR}/p.json`])
+    expect(await stagedRecordPaths(nestedSetup, 'main')).toEqual(['aide/plans/p.json'])
+    expect(await stagedRecordPaths(nestedSetup, 'web')).toEqual([])
+    expect(await stagedRecordPaths(nestedSetup)).toEqual(['aide/plans/p.json'])
+  })
+
+  it('catches staged renames out of aide/plans/ in both stagedRecordPaths and commitIndex without modifying the index', async () => {
+    const repo = join(base, 'rename-guard')
+    await initRepo(repo, { 'a.txt': 'one\n', [`${PLANS_DIR}/p.json`]: '{"id":"p","tasks":[{"id":"t1","title":"task"}]}\n' })
+    await git(repo, ['config', 'diff.renames', 'true'])
+    const setup = rootSetup(repo)
+    mkdirSync(join(repo, 'archive'), { recursive: true })
+    await git(repo, ['mv', `${PLANS_DIR}/p.json`, 'archive/p.json'])
+
+    // Confirm rename detection reports only the destination, not aide/plans/p.json.
+    expect((await git(repo, ['diff', '--cached', '--name-only'])).stdout.trim()).toBe('archive/p.json')
+
+    // Both guards must still catch the staged record deletion/rename.
+    expect(await stagedRecordPaths(setup)).toEqual(['aide/plans/p.json'])
+    expect(await stagedRecordPathsInRepo(repo)).toEqual(['aide/plans/p.json'])
+    const headBefore = await headSha(repo)
+    await expect(commitIndex(repo, 'Move plan out')).rejects.toThrow('aide/plans/p.json')
+    expect(await headSha(repo)).toBe(headBefore)
+    // Index must remain untouched (rename still staged).
+    expect((await git(repo, ['diff', '--cached', '--name-status'])).stdout.trim()).toMatch(/^R\d+\taide\/plans\/p\.json\tarchive\/p\.json$/)
+  })
+
+  it('catches staged record files and keeps commit coverage clean when a root-mode project is opened in a subdirectory of a larger Git worktree', async () => {
+    const worktree = join(base, 'monorepo')
+    await initRepo(worktree, {
+      'other.txt': 'root\n',
+      'packages/app/src/a.ts': 'export const a = 1\n',
+      [`packages/app/${PLANS_DIR}/p.json`]: '{"v":1,"title":"sub-project plan"}\n'
+    })
+    await git(worktree, ['config', 'diff.renames', 'true'])
+    const sub = join(worktree, 'packages', 'app')
+    const setup = await resolveGitSetup(sub, undefined)
+    expect(setup).toEqual(rootSetup(sub))
+
+    writeFileSync(join(sub, 'src', 'a.ts'), 'export const a = 2\n')
+    writeFileSync(join(sub, PLANS_DIR, 'p.json'), '{"v":2,"title":"sub-project plan"}\n')
+    await git(worktree, ['add', '-A'])
+    writeFileSync(join(sub, PLANS_DIR, 'new.json'), '{"new":true}\n')
+
+    // Git's raw index path is worktree-relative (`packages/app/aide/plans/p.json`),
+    // but both guards and status() normalize relative to the opened project (`aide/plans/p.json`).
+    expect((await status(setup)).map((c) => c.path)).toEqual(['packages/app/src/a.ts'])
+    expect(await stagedRecordPaths(setup)).toEqual(['aide/plans/p.json'])
+    expect(await stagedRecordPathsInRepo(sub)).toEqual(['aide/plans/p.json'])
+    const headBefore = await headSha(sub)
+    await expect(commitIndex(sub, 'Subdir commit')).rejects.toThrow('aide/plans/p.json')
+    expect(await headSha(sub)).toBe(headBefore)
+    expect((await git(worktree, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()).toEqual([
+      'packages/app/aide/plans/p.json',
+      'packages/app/src/a.ts'
+    ])
+
+    // Unstaging from the project subdirectory leaves plan edits out of status() so commit coverage passes.
+    await git(sub, ['reset', 'HEAD', '--', 'aide/plans/p.json'])
+    expect(await stagedRecordPaths(setup)).toEqual([])
+    const afterUnstage = await status(setup)
+    expect(afterUnstage).toEqual([{ path: 'packages/app/src/a.ts', kind: 'modified', staged: true, unstaged: false }])
+    expect(checkCommitCoverage(afterUnstage, 'Commit app change only', [])).toEqual({
+      ok: true,
+      issues: [],
+      staged: ['packages/app/src/a.ts']
+    })
+    const made = await commitIndex(sub, 'Commit app change only')
+    expect(made.sha).not.toBe(headBefore)
+    expect(made.files).toEqual(['packages/app/src/a.ts'])
+
+    // Also catch a staged rename moving packages/app/aide/plans/p.json out to the parent worktree root.
+    mkdirSync(join(worktree, 'archive'), { recursive: true })
+    await git(worktree, ['mv', `packages/app/${PLANS_DIR}/p.json`, 'archive/p.json'])
+    expect(await stagedRecordPaths(setup)).toEqual(['aide/plans/p.json'])
+    await expect(commitIndex(sub, 'Move plan out of subdir project')).rejects.toThrow('aide/plans/p.json')
+  })
+
+  it('catches a staged worktree-root aide/plans/p.json alongside a subproject source change without unstaging anything', async () => {
+    const worktree = join(base, 'monorepo-root-plan')
+    await initRepo(worktree, {
+      [`${PLANS_DIR}/p.json`]: '{"v":1,"scope":"worktree-root"}\n',
+      'packages/app/src/a.ts': 'export const a = 1\n'
+    })
+    const sub = join(worktree, 'packages', 'app')
+    const setup = await resolveGitSetup(sub, undefined)
+    expect(setup).toEqual(rootSetup(sub))
+
+    writeFileSync(join(worktree, PLANS_DIR, 'p.json'), '{"v":2,"scope":"worktree-root"}\n')
+    writeFileSync(join(sub, 'src', 'a.ts'), 'export const a = 2\n')
+    await git(worktree, ['add', '-A'])
+
+    // status() hides the worktree-root record, while stagedRecordPaths and commitIndex both catch it as project-relative `../../aide/plans/p.json`.
+    expect((await status(setup)).map((c) => c.path)).toEqual(['packages/app/src/a.ts'])
+    expect(await stagedRecordPaths(setup)).toEqual(['../../aide/plans/p.json'])
+    expect(await stagedRecordPathsInRepo(sub)).toEqual(['../../aide/plans/p.json'])
+    const headBefore = await headSha(sub)
+    await expect(commitIndex(sub, 'Subdir commit with root plan')).rejects.toThrow('../../aide/plans/p.json')
+    expect(await headSha(sub)).toBe(headBefore)
+    // Defensive guard must leave the index completely untouched.
+    expect((await git(worktree, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()).toEqual([
+      'aide/plans/p.json',
+      'packages/app/src/a.ts'
+    ])
+
+    // Unstaging via the project-relative path from the subdirectory clears the guard and passes commit coverage.
+    await git(sub, ['reset', 'HEAD', '--', '../../aide/plans/p.json'])
+    expect(await stagedRecordPaths(setup)).toEqual([])
+    const afterUnstage = await status(setup)
+    expect(afterUnstage).toEqual([{ path: 'packages/app/src/a.ts', kind: 'modified', staged: true, unstaged: false }])
+    expect(checkCommitCoverage(afterUnstage, 'Subdir change only', [])).toEqual({
+      ok: true,
+      issues: [],
+      staged: ['packages/app/src/a.ts']
+    })
+    const made = await commitIndex(sub, 'Subdir change only')
+    expect(made.sha).not.toBe(headBefore)
+    expect(made.files).toEqual(['packages/app/src/a.ts'])
+  })
+
+  it('still catches worktree-root records and preserves status/commit files when git diff.relative=true is configured', async () => {
+    const worktree = join(base, 'monorepo-diff-relative')
+    await initRepo(worktree, {
+      [`${PLANS_DIR}/p.json`]: '{"v":1,"scope":"worktree-root"}\n',
+      'packages/app/src/a.ts': 'export const a = 1\n'
+    })
+    await git(worktree, ['config', 'diff.relative', 'true'])
+    const sub = join(worktree, 'packages', 'app')
+    const setup = await resolveGitSetup(sub, undefined)
+    expect(setup).toEqual(rootSetup(sub))
+
+    writeFileSync(join(worktree, PLANS_DIR, 'p.json'), '{"v":2,"scope":"worktree-root"}\n')
+    writeFileSync(join(sub, 'src', 'a.ts'), 'export const a = 2\n')
+    await git(worktree, ['add', '-A'])
+
+    // Confirm plain `git diff --cached --name-only` from `sub` hides the worktree-root plan under diff.relative=true.
+    expect((await git(sub, ['diff', '--cached', '--name-only'])).stdout.trim()).toBe('src/a.ts')
+
+    // status() must keep packages/app/src/a.ts (numstat uses --no-relative) while hiding the worktree-root plan.
+    expect(await status(setup)).toEqual([{ path: 'packages/app/src/a.ts', kind: 'modified', staged: true, unstaged: false }])
+    // Both guards must still catch the staged worktree-root record without touching the index.
+    expect(await stagedRecordPaths(setup)).toEqual(['../../aide/plans/p.json'])
+    expect(await stagedRecordPathsInRepo(sub)).toEqual(['../../aide/plans/p.json'])
+    const headBefore = await headSha(sub)
+    await expect(commitIndex(sub, 'Subdir commit under diff.relative=true')).rejects.toThrow('../../aide/plans/p.json')
+    expect(await headSha(sub)).toBe(headBefore)
+    expect((await git(worktree, ['diff', '--cached', '--no-relative', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()).toEqual([
+      'aide/plans/p.json',
+      'packages/app/src/a.ts'
+    ])
+
+    // After unstaging the worktree-root plan, commit coverage passes and commitIndex reports worktree-relative files.
+    await git(sub, ['reset', 'HEAD', '--', '../../aide/plans/p.json'])
+    expect(await stagedRecordPaths(setup)).toEqual([])
+    const afterUnstage = await status(setup)
+    expect(checkCommitCoverage(afterUnstage, 'Commit under diff.relative=true', [])).toEqual({
+      ok: true,
+      issues: [],
+      staged: ['packages/app/src/a.ts']
+    })
+    const made = await commitIndex(sub, 'Commit under diff.relative=true')
+    expect(made.sha).not.toBe(headBefore)
+    expect(made.files).toEqual(['packages/app/src/a.ts'])
   })
 })

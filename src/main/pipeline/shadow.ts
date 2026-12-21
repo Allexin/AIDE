@@ -2,9 +2,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync,
 import { lstat, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { MAX_UNTRACKED_DIFF_BYTES, git, kindOf, prefixArgs, prefixRenameLines, type FileChange } from './git'
+import { AIDE_RECORD_DIRS, MAX_UNTRACKED_DIFF_BYTES, aideRecordDirWithin, git, kindOf, prefixArgs, prefixRenameLines, type FileChange } from './git'
 import type { GitSetup } from './gitConfig'
-import { PLANS_DIR } from './plan/planStore'
 
 /**
  * Shadow snapshots (docs/pipeline-git-modes-spec.md §5): a private git dir per
@@ -50,17 +49,15 @@ function anchored(path: string): string {
   return `/${path.replace(/[\\[\]*?!#]/g, '\\$&')}/`
 }
 
-/** Where a project-root folder of AIDE's records is inside a scope, or null when it is outside it. */
-function dirWithin(dir: string, prefix: string): string | null {
-  if (!prefix) return dir
-  return `${dir}/`.startsWith(prefix) ? dir.slice(prefix.length) : null
-}
-
 /** The scopes of a run: no git, the project; commits off, one per repo and the project's non-repo files if its root is not a repo. */
 export function shadowScopes(setup: GitSetup, projectPath: string): ShadowScope[] {
   const extra = setup.shadowExclude ?? []
-  // Plan files are AIDE's records, not a run's work.
-  const records = (prefix: string): string[] => [PLANS_DIR].flatMap((folder) => { const dir = dirWithin(folder, prefix); return dir ? [anchored(dir)] : [] })
+  // AIDE's own record files (e.g. plans) are not a run's work.
+  const records = (prefix: string): string[] => AIDE_RECORD_DIRS.flatMap((folder) => {
+    const dir = aideRecordDirWithin(folder, prefix)
+    if (!dir) return []
+    return [dir === '.' ? '/*' : anchored(dir)]
+  })
   const project = (id: string, inside: string[]): ShadowScope => ({ id, abs: projectPath, prefix: '', excludes: ['.aide/', ...records(''), ...DEFAULT_EXCLUDES, ...inside.map(anchored), ...extra] })
   if (setup.mode === 'none') return [project('project', [])]
 

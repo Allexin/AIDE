@@ -2,7 +2,7 @@ import { execFile } from 'child_process'
 import { copyFileSync, existsSync, rmSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
-import { PLANS_DIR, isPlanPath } from './plan/planStore'
+import { PLANS_DIR } from './plan/planStore'
 import type { GitSetup } from './gitConfig'
 
 /**
@@ -11,12 +11,56 @@ import type { GitSetup } from './gitConfig'
  * stalls a run.
  */
 
-/** Pathspec of a diff that leaves plan files out. */
-const NOT_RECORDS = ['--', '.', `:(exclude)${PLANS_DIR}`]
+/**
+ * Project-relative folders of AIDE's own records (plans now; extensible for
+ * `aide/memory` in §2.1). Excluded from task diffs, status, shadow snapshots,
+ * and commit coverage, and guarded against accidental staging before commits.
+ */
+export const AIDE_RECORD_DIRS: readonly string[] = [PLANS_DIR]
 
-/** Plan files: AIDE writes them while a run works, they are not part of its work and AIDE never stages them. */
-function isAideRecordPath(path: string): boolean {
-  return isPlanPath(path)
+function normalizeRelPath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')
+}
+
+function normalizeRepoPrefix(prefix: string): string {
+  const clean = prefix.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (!clean || clean === '.' || clean === '/') return ''
+  return clean.endsWith('/') ? clean : `${clean}/`
+}
+
+/** Whether a project-relative path belongs to AIDE's own record directories (e.g. `aide/plans/`). */
+export function isAideRecordPath(path: string): boolean {
+  const normalized = normalizeRelPath(path)
+  return AIDE_RECORD_DIRS.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`))
+}
+
+/**
+ * Where a project-root AIDE record folder sits relative to a repo/scope with
+ * `prefix` (`''` for root, `'aide/'` for a repo at `aide`, `'aide/plans/'` for
+ * a repo at `aide/plans`):
+ * - `'.'` when the entire repo/scope is inside `dir`,
+ * - a repo-relative folder path (e.g. `'aide/plans'` or `'plans'`) when `dir`
+ *   is strictly inside the repo/scope,
+ * - `null` when they do not overlap.
+ */
+export function aideRecordDirWithin(dir: string, prefix: string): string | null {
+  const normDir = normalizeRelPath(dir)
+  const normPrefix = normalizeRepoPrefix(prefix)
+  if (!normPrefix) return normDir
+  const dirPrefix = `${normDir}/`
+  if (normPrefix === dirPrefix || normPrefix.startsWith(dirPrefix)) return '.'
+  if (dirPrefix.startsWith(normPrefix)) return normDir.slice(normPrefix.length)
+  return null
+}
+
+function recordExcludesForPrefix(prefix: string): { allExcluded: boolean; dirs: string[] } {
+  const dirs: string[] = []
+  for (const dir of AIDE_RECORD_DIRS) {
+    const rel = aideRecordDirWithin(dir, prefix)
+    if (rel === '.') return { allExcluded: true, dirs: [] }
+    if (rel) dirs.push(rel)
+  }
+  return { allExcluded: false, dirs }
 }
 
 const GIT_TIMEOUT_MS = 15_000
@@ -128,9 +172,11 @@ export function prefixArgs(read: Pick<RepoRead, 'prefix'>): string[] {
   return read.prefix ? [`--src-prefix=a/${read.prefix}`, `--dst-prefix=b/${read.prefix}`] : []
 }
 
-/** Pathspec of a diff: plan and tracker files left out at the root (they live in the project root's aide/plans and aide/tasks), nested repos left out. */
-function diffPathspec(read: RepoRead): string[] {
-  return [...(read.prefix ? ['--', '.'] : NOT_RECORDS), ...read.nested.map((path) => `:(exclude)${path}`)]
+/** Pathspec of a diff: AIDE record folders overlapping this repo and nested repos left out; null when the whole repo is an AIDE record dir. */
+function diffPathspec(read: RepoRead): string[] | null {
+  const { allExcluded, dirs } = recordExcludesForPrefix(read.prefix)
+  if (allExcluded) return null
+  return ['--', '.', ...dirs.map((path) => `:(exclude)${path}`), ...read.nested.map((path) => `:(exclude)${path}`)]
 }
 
 /** Pathspec of a status/ls-files call: nested repos left out (none at the root of root mode: no pathspec, as before). */
@@ -154,14 +200,54 @@ export async function status(target: string | GitSetup, repoId?: string): Promis
   return changes
 }
 
+/**
+ * Relative prefix of `cwd` inside its Git worktree (e.g. `'packages/app/'` when
+ * a root-mode project is opened inside a larger repo, or `''` at top level).
+ */
+async function worktreeSubdirPrefix(cwd: string): Promise<string> {
+  const result = await git(cwd, ['rev-parse', '--show-prefix'])
+  return result.code === 0 ? normalizeRepoPrefix(result.stdout.trim()) : ''
+}
+
+/**
+ * If a raw Git index/status path refers to an AIDE record file (either at the
+ * project root or, for a root-mode subdirectory project, at the enclosing
+ * worktree root), returns its project-relative path; otherwise returns `null`.
+ */
+function matchAideRecordPath(path: string, repoPrefix: string, worktreePrefix: string): string | null {
+  const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (repoPrefix) {
+    const projectRel = repoPrefix + normalized
+    return isAideRecordPath(projectRel) ? projectRel : null
+  }
+  if (worktreePrefix) {
+    if (normalized.startsWith(worktreePrefix)) {
+      const projectRel = normalized.slice(worktreePrefix.length)
+      if (isAideRecordPath(projectRel)) return projectRel
+      // If `cwd` itself sits inside a worktree-root record ancestor (e.g. `aide/`), `projectRel` is the cwd-relative path.
+      if (isAideRecordPath(normalized)) return projectRel
+      return null
+    }
+    if (isAideRecordPath(normalized)) {
+      const depth = worktreePrefix.split('/').filter(Boolean).length
+      return '../'.repeat(depth) + normalized
+    }
+    return null
+  }
+  return isAideRecordPath(normalized) ? normalized : null
+}
+
 async function statusIn(read: RepoRead): Promise<FileChange[]> {
+  if (recordExcludesForPrefix(read.prefix).allExcluded) return []
   const { cwd, prefix } = read
+  // Multi-repo configs require each repo path to be a worktree top level; only root mode can sit in a subdirectory.
+  const worktreePrefix = prefix ? '' : await worktreeSubdirPrefix(cwd)
   const changes = parsePorcelain(await gitOk(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all', ...nestedPathspec(read)]))
+    .filter((c) => matchAideRecordPath(c.path, prefix, worktreePrefix) === null)
     .map((c) => prefix ? { ...c, path: prefix + c.path } : c)
-    .filter((c) => !isAideRecordPath(c.path))
   if (!changes.some((c) => c.kind === 'modified')) return changes
   const real = new Set<string>()
-  for (const args of [['diff', '--numstat', '-z', '--ignore-cr-at-eol'], ['diff', '--cached', '--numstat', '-z', '--ignore-cr-at-eol']]) {
+  for (const args of [['diff', '--no-relative', '--numstat', '-z', '--ignore-cr-at-eol'], ['diff', '--cached', '--no-relative', '--numstat', '-z', '--ignore-cr-at-eol']]) {
     const result = await git(cwd, args)
     if (result.code !== 0) return changes
     for (const path of parseNumstatPaths(result.stdout)) real.add(prefix + path)
@@ -203,6 +289,8 @@ export async function workingDiff(target: string | GitSetup): Promise<string> {
 }
 
 async function workingDiffIn(read: RepoRead): Promise<string> {
+  const pathspec = diffPathspec(read)
+  if (pathspec === null) return ''
   const { cwd, prefix } = read
   const hasHead = (await headSha(cwd)) !== null
   const untracked = (await gitOk(cwd, ['ls-files', '--others', '--exclude-standard', '-z', ...nestedPathspec(read)])).split('\0').filter((path) => path && !isAideRecordPath(prefix + path))
@@ -210,11 +298,11 @@ async function workingDiffIn(read: RepoRead): Promise<string> {
     // A file moved without `git mv` is a deleted tracked file plus an untracked one.
     const deleted = (await gitOk(cwd, ['ls-files', '--deleted', '-z'])).split('\0').filter(Boolean)
     if (deleted.length) {
-      const diff = await renameAwareDiff(read, untracked).catch(() => null)
+      const diff = await renameAwareDiff(read, untracked, pathspec).catch(() => null)
       if (diff !== null) return diff
     }
   }
-  const tracked = hasHead ? await gitOk(cwd, ['diff', 'HEAD', '--no-color', ...prefixArgs(read), ...diffPathspec(read)]) : await gitOk(cwd, ['diff', '--cached', '--no-color', ...prefixArgs(read), ...diffPathspec(read)])
+  const tracked = hasHead ? await gitOk(cwd, ['diff', 'HEAD', '--no-color', ...prefixArgs(read), ...pathspec]) : await gitOk(cwd, ['diff', '--cached', '--no-color', ...prefixArgs(read), ...pathspec])
   const sections = [tracked.trimEnd()]
   for (const path of untracked) sections.push(await untrackedDiff(read, path))
   return sections.filter(Boolean).join('\n') + '\n'
@@ -225,7 +313,7 @@ async function workingDiffIn(read: RepoRead): Promise<string> {
  * copy of the index and diffed against HEAD with `-M`. The real index is not
  * touched. Large untracked files are listed without content, as usual.
  */
-async function renameAwareDiff(read: RepoRead, untracked: string[]): Promise<string> {
+async function renameAwareDiff(read: RepoRead, untracked: string[], pathspec: string[]): Promise<string> {
   const { cwd } = read
   const big = untracked.filter((path) => { try { return statSync(join(cwd, path)).size > MAX_UNTRACKED_DIFF_BYTES } catch { return false } })
   const index = resolve(cwd, (await gitOk(cwd, ['rev-parse', '--git-path', 'index'])).trim())
@@ -234,7 +322,7 @@ async function renameAwareDiff(read: RepoRead, untracked: string[]): Promise<str
     if (existsSync(index)) copyFileSync(index, temp)
     const env = { ...process.env, GIT_INDEX_FILE: temp }
     await gitOk(cwd, ['add', '-A', '--', '.', ...big.map((path) => `:(exclude)${path}`), ...read.nested.map((path) => `:(exclude)${path}`)], undefined, env)
-    const diff = await gitOk(cwd, ['diff', '--cached', '-M', '--no-color', ...prefixArgs(read), 'HEAD', ...diffPathspec(read)], undefined, env)
+    const diff = await gitOk(cwd, ['diff', '--cached', '-M', '--no-color', ...prefixArgs(read), 'HEAD', ...pathspec], undefined, env)
     const sections = [diff.trimEnd(), ...big.map((path) => bigFileStub(read, path))]
     return sections.filter(Boolean).join('\n') + '\n'
   } finally {
@@ -266,8 +354,40 @@ export async function stagedDiff(target: string | GitSetup, repoId?: string): Pr
   return parts.join('')
 }
 
-function stagedDiffIn(read: RepoRead): Promise<string> {
-  return gitOk(read.cwd, ['diff', '--cached', '--no-color', ...prefixArgs(read), ...diffPathspec(read)])
+async function stagedDiffIn(read: RepoRead): Promise<string> {
+  const pathspec = diffPathspec(read)
+  if (pathspec === null) return ''
+  return gitOk(read.cwd, ['diff', '--cached', '--no-color', ...prefixArgs(read), ...pathspec])
+}
+
+/**
+ * Project-relative paths of AIDE record files staged in a single repo's real
+ * index (`git diff --cached --no-relative --no-renames --name-only -z`, without
+ * record exclusions). `--no-relative` prevents user/repo `diff.relative=true`
+ * from hiding staged worktree-root records; `--no-renames` catches staged
+ * renames out of record dirs; `matchAideRecordPath` matches both project-local
+ * and worktree-root records consistently with `statusIn`.
+ */
+export async function stagedRecordPathsInRepo(cwd: string, prefix = ''): Promise<string[]> {
+  const normalizedPrefix = normalizeRepoPrefix(prefix)
+  const worktreePrefix = normalizedPrefix ? '' : await worktreeSubdirPrefix(cwd)
+  const staged = (await gitOk(cwd, ['diff', '--cached', '--no-relative', '--no-renames', '--name-only', '-z'])).split('\0').filter(Boolean)
+  return staged.flatMap((path) => {
+    const matched = matchAideRecordPath(path, normalizedPrefix, worktreePrefix)
+    return matched ? [matched] : []
+  })
+}
+
+/**
+ * Project-relative paths of AIDE record files staged in the real git index of
+ * the setup's repositories (or only `repoId`), without excluding AIDE record
+ * dirs. Returns `[]` in no-git mode.
+ */
+export async function stagedRecordPaths(target: string | GitSetup, repoId?: string): Promise<string[]> {
+  if (typeof target === 'string') return stagedRecordPathsInRepo(target)
+  const paths: string[] = []
+  for (const read of repoReads(target, repoId)) paths.push(...await stagedRecordPathsInRepo(read.cwd, read.prefix))
+  return paths
 }
 
 /** Commits after `since` (exclusive) as "<short sha> <subject>", newest first; empty when `since` is unknown. */
@@ -318,8 +438,16 @@ export interface CommitResult {
 /** What `git commit` knows: `files` are relative to the repo, which the caller names. */
 export type IndexCommit = Omit<CommitResult, 'repo'>
 
+export interface CommitIndexOptions {
+  /** Project-relative prefix of this repository (`'aide/'` for a repo at `aide`, empty for root). */
+  prefix?: string
+}
+
 /**
  * Commit exactly the current index with the given message. Hooks run as usual.
+ *
+ * Refuses without modifying the index if any staged file is an AIDE record path
+ * (defensive guard for §1.2).
  *
  * Success is decided by HEAD, not by the exit code alone: an auto gc after the
  * commit once outlasted the git timeout, so the commit was made but reported as
@@ -328,8 +456,12 @@ export type IndexCommit = Omit<CommitResult, 'repo'>
  * the timeout leaves room for hooks, and a new HEAD on top of the old one counts
  * as a commit whatever happened after it.
  */
-export async function commitIndex(cwd: string, message: string): Promise<IndexCommit> {
-  const files = (await gitOk(cwd, ['diff', '--cached', '--name-only', '-z'])).split('\0').filter(Boolean)
+export async function commitIndex(cwd: string, message: string, options?: CommitIndexOptions): Promise<IndexCommit> {
+  const stagedRecords = await stagedRecordPathsInRepo(cwd, options?.prefix)
+  if (stagedRecords.length > 0) {
+    throw new Error(`Refusing to commit staged AIDE record file(s): ${stagedRecords.join(', ')}. Unstage them before committing.`)
+  }
+  const files = (await gitOk(cwd, ['diff', '--cached', '--no-relative', '--name-only', '-z'])).split('\0').filter(Boolean)
   const before = await headSha(cwd)
   const result = await git(cwd, ['-c', 'gc.auto=0', 'commit', '-F', '-'], message, undefined, COMMIT_TIMEOUT_MS)
   const after = await headSha(cwd)

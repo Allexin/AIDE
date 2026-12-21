@@ -4,7 +4,7 @@ import { join } from 'path'
 import { PipelineManager } from '../manager'
 import { claudeHeadless } from '../headless/claudeHeadless'
 import { runShellCommand } from '../processRunner'
-import { commitIndex, commitsSince, git, headSha, stagedDiff, status, workingDiff } from '../git'
+import { commitIndex, commitsSince, git, headSha, stagedDiff, stagedRecordPaths, status, workingDiff } from '../git'
 import { getSessionsDir } from '../../pty/cliTools/claudeCodeScanner'
 import { createTinyWorkspace, TINY_FEATURE, type TinyWorkspace } from '../testing/tinyFeature'
 import { pipelineEvents } from '../events'
@@ -32,7 +32,7 @@ describe.skipIf(!live)('plan autopilot end to end (live)', () => {
       deps: () => ({
         startAgent: ({ cli: _cli, ...options }) => claudeHeadless.run({ ...options, env: process.env, maxBudgetUsd: 1 }),
         runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }) => runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (l) => onOutput(l + '\n'), onStderr: onOutput }),
-        git: { workingDiff, stagedDiff, status, headSha, commitIndex }
+        git: { workingDiff, stagedDiff, status, stagedRecordPaths, headSha, commitIndex }
       })
     })
     const plans = new PlanService(manager, { userDir: () => join(ws.root, 'plans-user'), headSha, commitsSince })

@@ -123,6 +123,7 @@ function fixture(options: FixtureOptions = {}): Fixture {
         workingDiff: async () => '',
         stagedDiff: async () => '',
         status: async () => parsePorcelain('M  src/a.ts\0'),
+        stagedRecordPaths: async () => [],
         headSha: async () => `head${fx.committed.length}`,
         commitIndex: async (_cwd, message) => {
           if (fx.failRun.on === 'commit') throw new Error('hook failed')

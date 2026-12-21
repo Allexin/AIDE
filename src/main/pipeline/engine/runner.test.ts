@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { PipelineRun, UNAVAILABLE_RETRY_MS, type AgentRequest, type EngineDeps, type RunReport } from './runner'
@@ -10,8 +10,8 @@ import { isSignificant } from '../events'
 import { validateMachine } from './validate'
 import type { MachineDefinition, RunState, Step } from './types'
 import type { HeadlessResult } from '../headless/types'
-import type { FileChange } from '../git'
-import { parsePorcelain } from '../git'
+import type { CommitIndexOptions, FileChange } from '../git'
+import { commitIndex as realCommitIndex, git as runGit, headSha as realHeadSha, parsePorcelain, stagedDiff as realStagedDiff, stagedRecordPaths as realStagedRecordPaths, status as realStatus, workingDiff as realWorkingDiff } from '../git'
 
 const root = mkdtempSync(join(tmpdir(), 'aide-engine-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -59,6 +59,7 @@ interface Script {
   agent: (request: AgentRequest, call: number) => (Partial<HeadlessResult> & { structured?: unknown }) | 'hang'
   check?: (call: number) => { exitCode: number; output: string } | 'hang'
   status?: () => FileChange[]
+  stagedRecordPaths?: () => string[]
   /** The account pool handles this CLI's usage limits. */
   pool?: boolean
 }
@@ -103,6 +104,7 @@ function harness(script: Script, machine: MachineDefinition = MACHINE, params: R
       workingDiff: async () => 'diff --git a/x b/x\n+line',
       stagedDiff: async () => 'staged diff',
       status: async () => script.status?.() ?? parsePorcelain('M  src/a.ts\0'),
+      stagedRecordPaths: async () => script.stagedRecordPaths?.() ?? [],
       headSha: async () => 'base-sha',
       commitIndex: async (_cwd, message) => { commits.push(message); return { sha: `sha-${commits.length}`, files: ['src/a.ts'], message } }
     },
@@ -833,7 +835,7 @@ describe('the run git setup', () => {
     const { workingDiff, status, commitIndex } = deps.git
     deps.git.workingDiff = async (scope) => { scopes.push(scope); return workingDiff(scope) }
     deps.git.status = async (scope) => { scopes.push(scope); return status(scope) }
-    deps.git.commitIndex = async (cwd, message) => { cwds.push(cwd); return commitIndex(cwd, message) }
+    deps.git.commitIndex = async (cwd, message, options) => { cwds.push(cwd); return commitIndex(cwd, message, options) }
     await h.run.run()
     expect(h.state().result).toBe('success')
     expect(scopes.length).toBeGreaterThan(0)
@@ -904,7 +906,7 @@ describe('the repo of a commit step', () => {
     const { commitIndex } = deps.git
     deps.git.status = async (_scope, repoId) => { statusAsked.push(repoId); return repoId === 'web' ? WEB_STAGED : [...WEB_STAGED, ...API_LEFT] }
     deps.git.stagedDiff = async (_scope, repoId) => { stagedAsked.push(repoId); return 'staged diff of the repo' }
-    deps.git.commitIndex = async (cwd, message) => { cwds.push(cwd); return commitIndex(cwd, message) }
+    deps.git.commitIndex = async (cwd, message, options) => { cwds.push(cwd); return commitIndex(cwd, message, options) }
     return { ...h, statusAsked, stagedAsked, cwds }
   }
 
@@ -1045,6 +1047,262 @@ describe('the repo of a commit step', () => {
     expect(h.state().commitRepos).toEqual({ commit: 'web' })
     expect(h.run.reload({ machine: withCommit((commit) => { commit.repo = 'api' }), machineDir: root })).toEqual([])
     expect(h.state().commitRepos).toEqual({ commit: 'api' })
+  })
+
+  it('fails commit review before agent review or commitIndex when an AIDE record file is staged in root repo, with unstage instructions', async () => {
+    let stagedRecords = ['aide/plans/p.json']
+    let commitPrepVisits = 0
+    const reviewerCalls: AgentRequest[] = []
+    const machine = withCommit((commit) => { commit.review = 'agent'; commit.reviewer = { role: 'roles/reviewer.md' } })
+    const h = harness({
+      agent: (req) => {
+        if (req.label.endsWith(':commit:review')) { reviewerCalls.push(req); return { structured: { verdict: 'accept', issues: [] } } }
+        if (req.label.endsWith(':commitPrep')) {
+          commitPrepVisits += 1
+          // On attempt 2, commitPrep unstages the plan file after receiving the feedback.
+          if (commitPrepVisits === 2) stagedRecords = []
+          return prep
+        }
+        return happy(req)
+      },
+      stagedRecordPaths: () => stagedRecords
+    }, machine)
+    const planCommits: string[] = []
+    h.state().planTask = { plan: 'p', task: 't' }
+    engineDeps(h.run).planCommit = async (link) => { planCommits.push(`${link.plan}/${link.task}`); return () => {} }
+    await h.run.run()
+
+    expect(h.state().result).toBe('success')
+    expect(commitPrepVisits).toBe(2)
+    // Agent commit reviewer and planCommit did NOT run on attempt 1 while aide/plans/p.json was staged.
+    expect(reviewerCalls).toHaveLength(1)
+    expect(planCommits).toEqual(['p/t'])
+    expect(h.commits).toHaveLength(1)
+    const prepVisits = h.requests.filter((r) => r.label.endsWith(':commitPrep'))
+    expect(prepVisits[1].prompt).toContain('aide/plans/p.json')
+    expect(prepVisits[1].prompt).toContain('git reset HEAD -- aide/plans/p.json')
+  })
+
+  it('re-checks staged AIDE record files after agent commit review before committing', async () => {
+    let reviewerRan = false
+    let cleared = false
+    const machine = withCommit((commit) => { commit.review = 'agent'; commit.reviewer = { role: 'roles/reviewer.md' } })
+    const h = harness({
+      agent: (req) => {
+        if (req.label.endsWith(':commit:review')) {
+          reviewerRan = true
+          return { structured: { verdict: 'accept', issues: [] } }
+        }
+        if (req.label.endsWith(':commitPrep') && reviewerRan) cleared = true
+        return happy(req)
+      },
+      stagedRecordPaths: () => (reviewerRan && !cleared ? ['aide/plans/p.json'] : [])
+    }, machine)
+    await h.run.run()
+
+    expect(h.state().result).toBe('success')
+    expect(h.commits).toHaveLength(1)
+    const prepVisits = h.requests.filter((r) => r.label.endsWith(':commitPrep'))
+    expect(prepVisits).toHaveLength(2)
+    expect(prepVisits[1].prompt).toContain('git reset HEAD -- aide/plans/p.json')
+  })
+
+  it('reports prefixed git -C unstage instructions and passes prefix to commitIndex in a prefixed multi-repo', async () => {
+    let stagedRecords = ['aide/plans/p.json']
+    let prepCount = 0
+    const receivedOptions: Array<CommitIndexOptions | undefined> = []
+    const h = harness({
+      agent: (req) => {
+        if (req.label.endsWith(':commitPrep')) {
+          prepCount += 1
+          if (prepCount === 2) stagedRecords = []
+          return prep
+        }
+        return happy(req)
+      },
+      status: () => parsePorcelain('M  aide/config.json\0'),
+      stagedRecordPaths: () => stagedRecords
+    }, withCommit((commit) => { commit.repo = 'meta' }))
+    h.state().git = { mode: 'git', repos: [{ id: 'meta', path: 'aide', abs: '/p/aide' }, { id: 'web', path: 'frontend', abs: '/p/frontend' }], commits: true }
+    h.state().commitRepos = { commit: 'meta' }
+    const deps = engineDeps(h.run)
+    const { commitIndex } = deps.git
+    deps.git.commitIndex = async (cwd, message, options) => { receivedOptions.push(options); return commitIndex(cwd, message, options) }
+    await h.run.run()
+
+    expect(h.state().result).toBe('success')
+    expect(prepCount).toBe(2)
+    const prepVisits = h.requests.filter((r) => r.label.endsWith(':commitPrep'))
+    expect(prepVisits[1].prompt).toContain('git -C aide reset HEAD -- plans/p.json')
+    expect(receivedOptions).toEqual([{ prefix: 'aide/' }])
+  })
+
+  it('suggests git rm --cached when a record file is staged in a repository with no initial commit', async () => {
+    let stagedRecords = ['aide/plans/p.json']
+    let prepCount = 0
+    const h = harness({
+      agent: (req) => {
+        if (req.label.endsWith(':commitPrep')) {
+          prepCount += 1
+          if (prepCount === 2) stagedRecords = []
+          return prep
+        }
+        return happy(req)
+      },
+      stagedRecordPaths: () => stagedRecords
+    })
+    engineDeps(h.run).git.headSha = async () => null
+    await h.run.run()
+
+    expect(h.state().result).toBe('success')
+    const prepVisits = h.requests.filter((r) => r.label.endsWith(':commitPrep'))
+    expect(prepVisits[1].prompt).toContain('git rm --cached -- aide/plans/p.json')
+  })
+
+  it('with real git, rejects staged plan files without modifying the index until commitPrep unstages them', async () => {
+    const repo = mkdtempSync(join(root, 'real-guard-'))
+    try {
+      await runGit(repo, ['init', '-q'])
+      await runGit(repo, ['config', 'user.email', 'test@example.com'])
+      await runGit(repo, ['config', 'user.name', 'Test'])
+      await runGit(repo, ['config', 'commit.gpgsign', 'false'])
+      mkdirSync(join(repo, 'aide', 'plans'), { recursive: true })
+      writeFileSync(join(repo, 'src.txt'), 'one\n')
+      writeFileSync(join(repo, 'aide/plans/p.json'), '{"v":1}\n')
+      await runGit(repo, ['add', '-A'])
+      await runGit(repo, ['commit', '-q', '-m', 'init'])
+
+      writeFileSync(join(repo, 'src.txt'), 'two\n')
+      writeFileSync(join(repo, 'aide/plans/p.json'), '{"v":2}\n')
+      const headBefore = await realHeadSha(repo)
+
+      let prepAttempt = 0
+      let stagedDuringSecondAttempt: string[] = []
+      const deps: EngineDeps = {
+        startAgent: (request) => {
+          const sid = request.resumeSessionId ?? 's-1'
+          request.onSessionId?.(sid)
+          const runStep = async (): Promise<HeadlessResult> => {
+            if (request.label.endsWith(':commitPrep')) {
+              prepAttempt += 1
+              if (prepAttempt === 1) {
+                await runGit(repo, ['add', '-A'])
+              } else {
+                // Verify attempt 1's rejection did NOT auto-unstage aide/plans/p.json.
+                stagedDuringSecondAttempt = (await runGit(repo, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()
+                await runGit(repo, ['reset', 'HEAD', '--', 'aide/plans/p.json'])
+              }
+              return { ok: true, sessionId: sid, structured: prep.structured, finalText: null, costUsd: 0.01, warnings: [], error: null }
+            }
+            return { ok: true, sessionId: sid, structured: happy(request).structured, finalText: null, costUsd: 0.01, warnings: [], error: null }
+          }
+          return { result: runStep(), cancel: async () => {} }
+        },
+        runCheck: (options) => {
+          options.onOutput('ok')
+          return { pid: 1, done: Promise.resolve({ exitCode: 0, signal: null, timedOut: false, cancelled: false, spawnError: null, stdoutTail: 'ok', stderrTail: '' }), cancel: async () => {} }
+        },
+        git: {
+          workingDiff: realWorkingDiff,
+          stagedDiff: realStagedDiff,
+          status: realStatus,
+          stagedRecordPaths: realStagedRecordPaths,
+          headSha: realHeadSha,
+          commitIndex: realCommitIndex
+        },
+        readRole: (_dir, rolePath) => `ROLE ${rolePath}`,
+        emit: () => {}
+      }
+      const store = new RunStore(join(root, `real-guard-runs-${Math.random().toString(36).slice(2)}`))
+      const run = PipelineRun.create({ machine: MACHINE, machineDir: root }, { taskSpec: 'Update src.txt' }, 'run-real-guard', repo, store, deps)
+      await run.run()
+
+      expect(run.state.result).toBe('success')
+      expect(prepAttempt).toBe(2)
+      expect(stagedDuringSecondAttempt).toEqual(['aide/plans/p.json', 'src.txt'])
+      expect(await realHeadSha(repo)).not.toBe(headBefore)
+      const committedFiles = (await runGit(repo, ['show', '--pretty=format:', '--name-only', 'HEAD'])).stdout.split('\n').filter(Boolean)
+      expect(committedFiles).toEqual(['src.txt'])
+      // Working-tree edit to the plan file is preserved untouched.
+      expect(readFileSync(join(repo, 'aide/plans/p.json'), 'utf8')).toBe('{"v":2}\n')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('with real git in a subdirectory project, runCommit rejects a staged worktree-root plan without unstaging and accepts once unstaged', async () => {
+    const worktree = mkdtempSync(join(root, 'real-subdir-guard-'))
+    try {
+      await runGit(worktree, ['init', '-q'])
+      await runGit(worktree, ['config', 'user.email', 'test@example.com'])
+      await runGit(worktree, ['config', 'user.name', 'Test'])
+      await runGit(worktree, ['config', 'commit.gpgsign', 'false'])
+      await runGit(worktree, ['config', 'diff.relative', 'true'])
+      mkdirSync(join(worktree, 'aide', 'plans'), { recursive: true })
+      mkdirSync(join(worktree, 'packages', 'app', 'src'), { recursive: true })
+      writeFileSync(join(worktree, 'aide/plans/p.json'), '{"v":1}\n')
+      writeFileSync(join(worktree, 'packages/app/src/a.ts'), 'export const a = 1\n')
+      await runGit(worktree, ['add', '-A'])
+      await runGit(worktree, ['commit', '-q', '-m', 'init'])
+
+      const sub = join(worktree, 'packages', 'app')
+      writeFileSync(join(worktree, 'aide/plans/p.json'), '{"v":2}\n')
+      writeFileSync(join(sub, 'src', 'a.ts'), 'export const a = 2\n')
+      const headBefore = await realHeadSha(sub)
+
+      let prepAttempt = 0
+      let secondPrompt = ''
+      let stagedDuringSecondAttempt: string[] = []
+      const deps: EngineDeps = {
+        startAgent: (request) => {
+          const sid = request.resumeSessionId ?? 's-1'
+          request.onSessionId?.(sid)
+          const runStep = async (): Promise<HeadlessResult> => {
+            if (request.label.endsWith(':commitPrep')) {
+              prepAttempt += 1
+              if (prepAttempt === 1) {
+                await runGit(worktree, ['add', '-A'])
+              } else {
+                secondPrompt = request.prompt
+                stagedDuringSecondAttempt = (await runGit(worktree, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()
+                await runGit(sub, ['reset', 'HEAD', '--', '../../aide/plans/p.json'])
+              }
+              return { ok: true, sessionId: sid, structured: prep.structured, finalText: null, costUsd: 0.01, warnings: [], error: null }
+            }
+            return { ok: true, sessionId: sid, structured: happy(request).structured, finalText: null, costUsd: 0.01, warnings: [], error: null }
+          }
+          return { result: runStep(), cancel: async () => {} }
+        },
+        runCheck: (options) => {
+          options.onOutput('ok')
+          return { pid: 1, done: Promise.resolve({ exitCode: 0, signal: null, timedOut: false, cancelled: false, spawnError: null, stdoutTail: 'ok', stderrTail: '' }), cancel: async () => {} }
+        },
+        git: {
+          workingDiff: realWorkingDiff,
+          stagedDiff: realStagedDiff,
+          status: realStatus,
+          stagedRecordPaths: realStagedRecordPaths,
+          headSha: realHeadSha,
+          commitIndex: realCommitIndex
+        },
+        readRole: (_dir, rolePath) => `ROLE ${rolePath}`,
+        emit: () => {}
+      }
+      const store = new RunStore(join(root, `real-subdir-runs-${Math.random().toString(36).slice(2)}`))
+      const run = PipelineRun.create({ machine: MACHINE, machineDir: root }, { taskSpec: 'Update app' }, 'run-real-subdir', sub, store, deps)
+      await run.run()
+
+      expect(run.state.result).toBe('success')
+      expect(prepAttempt).toBe(2)
+      expect(secondPrompt).toContain('git reset HEAD -- ../../aide/plans/p.json')
+      expect(stagedDuringSecondAttempt).toEqual(['aide/plans/p.json', 'packages/app/src/a.ts'])
+      expect(await realHeadSha(sub)).not.toBe(headBefore)
+      const committedFiles = (await runGit(worktree, ['show', '--pretty=format:', '--name-only', 'HEAD'])).stdout.split('\n').filter(Boolean)
+      expect(committedFiles).toEqual(['packages/app/src/a.ts'])
+      expect(readFileSync(join(worktree, 'aide/plans/p.json'), 'utf8')).toBe('{"v":2}\n')
+    } finally {
+      rmSync(worktree, { recursive: true, force: true })
+    }
   })
 })
 

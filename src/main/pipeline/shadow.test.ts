@@ -71,6 +71,34 @@ describe('ShadowStore', () => {
     expect(paths(await store.diff(target, base))).toEqual(['aide/config.json', 'src/b.ts'])
   })
 
+  it('excludes AIDE record dirs consistently across prefixed repos (aide/, aide/plans/, frontend/)', async () => {
+    const { dir, store } = project({ 'aide/config.json': '{}\n', 'aide/plans/p.json': '{"v":1}\n', 'frontend/a.ts': 'a\n' })
+    await initRepo(join(dir, 'aide'))
+    await initRepo(join(dir, 'frontend'))
+    const setup: GitSetup = {
+      mode: 'git',
+      repos: [
+        { id: 'meta', path: 'aide', abs: join(dir, 'aide') },
+        { id: 'web', path: 'frontend', abs: join(dir, 'frontend') }
+      ],
+      commits: false
+    }
+    const scopes = shadowScopes(setup, dir)
+    expect(scopes.find((s) => s.id === 'meta')?.excludes).toContain('/plans/')
+    expect(scopes.find((s) => s.id === 'web')?.excludes).not.toContain('/plans/')
+    expect(scopes.find((s) => s.id === 'web')?.excludes).not.toContain('/aide/plans/')
+
+    const target: ShadowTarget = { runId: 'run-records', projectPath: dir, setup }
+    const base = await store.snapshot(target, 'baseline')
+    writeFileSync(join(dir, 'aide/config.json'), '{"v":2}\n')
+    writeFileSync(join(dir, 'aide/plans/p.json'), '{"v":2}\n')
+    writeFileSync(join(dir, 'frontend/a.ts'), 'b\n')
+    expect(paths(await store.diff(target, base))).toEqual(['aide/config.json', 'frontend/a.ts'])
+
+    const plansOnlySetup: GitSetup = { mode: 'git', repos: [{ id: 'plans', path: 'aide/plans', abs: join(dir, 'aide/plans') }], commits: false }
+    expect(shadowScopes(plansOnlySetup, dir).find((s) => s.id === 'plans')?.excludes).toContain('/*')
+  })
+
   it('shows a big file as a stub, compared by size with the checkpoint', async () => {
     const { dir, store } = project({ 'a.txt': 'a\n', 'big.bin': 'x'.repeat(300 * 1024) })
     const target = noGit(dir)

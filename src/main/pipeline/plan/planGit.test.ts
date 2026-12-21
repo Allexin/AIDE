@@ -2,10 +2,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { commitIndex, commitsSince, git, headSha, stagedDiff, status, workingDiff } from '../git'
+import { commitIndex, commitsSince, git, headSha, stagedDiff, stagedRecordPaths, status, workingDiff } from '../git'
 import { withPlanTrailer } from '../engine/runner'
 
-/** Plan files on a real repository: not part of a run's work, and they go in with the task's commit when the project stages them. */
+/** Plan files on a real repository: excluded from run diffs/status and blocked from pipeline commits when staged. */
 describe('plan files in git', () => {
   let repo = ''
   const write = (path: string, text: string): void => writeFileSync(join(repo, path), text, 'utf8')
@@ -43,12 +43,20 @@ describe('plan files in git', () => {
     write('src.txt', 'two\n')
   })
 
-  it('a plan file the project stages goes into the commit but not into what a commit reviewer reads', async () => {
+  it('blocks committing a staged plan file without modifying the index, then commits once unstaged', async () => {
     await git(repo, ['add', 'src.txt', 'aide/plans/p.json'])
     expect(await stagedDiff(repo)).not.toContain('aide/plans')
+    expect(await stagedRecordPaths(repo)).toEqual(['aide/plans/p.json'])
     const before = (await headSha(repo))!
+    await expect(commitIndex(repo, withPlanTrailer('Do it\n\nBody.', { plan: 'p', task: 'one' }))).rejects.toThrow('aide/plans/p.json')
+    expect(await headSha(repo)).toBe(before)
+    // Defensive guard must never auto-unstage anything.
+    expect((await git(repo, ['diff', '--cached', '--name-only', '-z'])).stdout.split('\0').filter(Boolean).sort()).toEqual(['aide/plans/p.json', 'src.txt'])
+
+    await git(repo, ['reset', 'HEAD', '--', 'aide/plans/p.json'])
+    expect(await stagedRecordPaths(repo)).toEqual([])
     const commit = await commitIndex(repo, withPlanTrailer('Do it\n\nBody.', { plan: 'p', task: 'one' }))
-    expect(commit.files.sort()).toEqual(['aide/plans/p.json', 'src.txt'])
+    expect(commit.files).toEqual(['src.txt'])
     const log = await git(repo, ['log', '-1', '--format=%(trailers:key=Plan-Task,valueonly)'])
     expect(log.stdout.trim()).toBe('p/one')
     expect(await commitsSince(repo, before)).toEqual([expect.stringMatching(/ Do it$/)])

@@ -7,7 +7,7 @@ import { PipelineManager } from './manager'
 import { claudeHeadless } from './headless/claudeHeadless'
 import { resolveExecutable } from './headless/common'
 import { runProcess, runShellCommand } from './processRunner'
-import { commitIndex, git, headSha, stagedDiff, status, workingDiff } from './git'
+import { commitIndex, git, headSha, stagedDiff, stagedRecordPaths, status, workingDiff } from './git'
 import { pipelineEvents } from './events'
 import { getSessionsDir } from '../pty/cliTools/claudeCodeScanner'
 import { TINY_TASK, createTinyWorkspace, type TinyWorkspace } from './testing/tinyFeature'
@@ -44,7 +44,7 @@ describe.skipIf(!live)('orchestrator over MCP (live)', () => {
       deps: () => ({
         startAgent: ({ cli: _cli, ...options }) => claudeHeadless.run({ ...options, env: process.env, maxBudgetUsd: 1 }),
         runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }) => runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (l) => onOutput(l + '\n'), onStderr: onOutput }),
-        git: { workingDiff, stagedDiff, status, headSha, commitIndex }
+        git: { workingDiff, stagedDiff, status, stagedRecordPaths, headSha, commitIndex }
       })
     })
     server = new PipelineServer()

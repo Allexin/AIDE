@@ -7,7 +7,7 @@ import { readRole } from './library'
 import { validateMachine } from './validate'
 import { claudeHeadless } from '../headless/claudeHeadless'
 import { runShellCommand } from '../processRunner'
-import { commitIndex, git, headSha, stagedDiff, status, workingDiff } from '../git'
+import { commitIndex, git, headSha, stagedDiff, stagedRecordPaths, status, workingDiff } from '../git'
 import { getSessionsDir } from '../../pty/cliTools/claudeCodeScanner'
 import { TINY_FEATURE, TINY_TASK, createTinyWorkspace, type TinyWorkspace } from '../testing/tinyFeature'
 
@@ -31,7 +31,7 @@ describe.skipIf(!live)('pipeline end to end (live)', () => {
     const deps: EngineDeps = {
       startAgent: ({ cli: _cli, ...options }) => claudeHeadless.run({ ...options, env: process.env, maxBudgetUsd: 1 }),
       runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }) => runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (l) => onOutput(l + '\n'), onStderr: onOutput }),
-      git: { workingDiff, stagedDiff, status, headSha, commitIndex },
+      git: { workingDiff, stagedDiff, status, stagedRecordPaths, headSha, commitIndex },
       readRole,
       emit: (_runId, type, data) => { events.push(`${type}${data.node ? `:${String(data.node)}` : ''}`) }
     }

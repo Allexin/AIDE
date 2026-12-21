@@ -9,7 +9,7 @@ import { validateMachine } from './engine/validate'
 import { RunStore } from './engine/runStore'
 import type { MachineDefinition } from './engine/types'
 import type { HeadlessResult } from './headless/types'
-import { NO_GIT_DIFF, commitIndex, git, headSha, parsePorcelain, stagedDiff, status, workingDiff } from './git'
+import { NO_GIT_DIFF, commitIndex, git, headSha, parsePorcelain, stagedDiff, stagedRecordPaths, status, workingDiff } from './git'
 import { resolveGitSetup } from './gitConfig'
 import { ShadowStore } from './shadow'
 import { orchestrators } from './orchestrators'
@@ -56,6 +56,7 @@ function environment(agent: (label: string) => Partial<HeadlessResult>): Manager
         workingDiff: async () => '+change',
         stagedDiff: async () => '+change',
         status: async () => parsePorcelain('M  src/a.ts\0'),
+        stagedRecordPaths: async () => [],
         headSha: async () => 'base',
         commitIndex: async (_cwd, message) => ({ sha: 'abc123', files: ['src/a.ts'], message })
       }
@@ -300,7 +301,7 @@ describe('the git setup of a run', () => {
         return {
           ...base,
           startAgent: (request) => { work?.(request.label, request.cwd); prompts.set(request.label, request.prompt); return base.startAgent(request) },
-          git: { workingDiff, stagedDiff, status, headSha, commitIndex },
+          git: { workingDiff, stagedDiff, status, stagedRecordPaths, headSha, commitIndex },
           shadow: new ShadowStore(join(p, '.aide', 'users', 'u', 'shadow'))
         }
       },

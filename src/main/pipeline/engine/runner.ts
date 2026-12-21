@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto'
 import type { HistoryEntry } from '../../pty/cliTools/types'
 import type { HeadlessRun, HeadlessRunOptions } from '../headless/types'
 import type { ProcessHandle } from '../processRunner'
-import type { CommitResult, FileChange, IndexCommit } from '../git'
+import type { CommitIndexOptions, CommitResult, FileChange, IndexCommit } from '../git'
 import { checkCommitCoverage } from '../git'
 import { commitSkipReason, resolveCommitRepos, rootSetup, type GitSetup } from '../gitConfig'
 import { unavailableDiff, type ShadowStore, type ShadowTarget } from '../shadow'
@@ -47,8 +47,9 @@ export interface EngineDeps {
     workingDiff(scope: GitSetup): Promise<string>
     stagedDiff(scope: GitSetup, repoId?: string): Promise<string>
     status(scope: GitSetup, repoId?: string): Promise<FileChange[]>
+    stagedRecordPaths(scope: GitSetup, repoId?: string): Promise<string[]>
     headSha(cwd: string): Promise<string | null>
-    commitIndex(cwd: string, message: string): Promise<IndexCommit>
+    commitIndex(cwd: string, message: string, options?: CommitIndexOptions): Promise<IndexCommit>
     /** Problems with the run's repos (gone, no longer a work-tree top level); checked when a run resumes. */
     checkRepos?(scope: GitSetup, projectPath: string): Promise<string[]>
   }
@@ -960,9 +961,12 @@ export class PipelineRun {
     const { repos } = setup as Extract<GitSetup, { mode: 'git' }>
     const repo = repos.find((r) => r.id === this.state.commitRepos?.[id])
     if (!repo) return { kind: 'escalate', message: `Commit step "${id}" has no repository: the project has several (${repos.map((r) => r.id).join(', ')}) and the step names none. Add "repo" to the step and reload the machine, or stop the run.` }
-    // Coverage and the staged diff are this repo's, paths project-relative; changes in other repos are not this step's business.
+    // Coverage, staged AIDE record checks, and the staged diff are this repo's, paths project-relative; changes in other repos are not this step's business.
+    const stagedRecords = await this.deps.git.stagedRecordPaths(setup, repo.id)
+    const hasHead = stagedRecords.length > 0 ? (await this.deps.git.headSha(repo.abs).catch(() => null)) !== null : true
     const coverage = checkCommitCoverage(await this.deps.git.status(setup, repo.id), message, excluded.map((e) => e.path))
-    if (!coverage.ok) return { kind: 'done', outcome: 'fail', output: { issues: coverage.issues } }
+    const issues = [...stagedRecordIssues(stagedRecords, repo.path, hasHead), ...coverage.issues]
+    if (issues.length) return { kind: 'done', outcome: 'fail', output: { issues } }
 
     if (node.review === 'agent' && node.reviewer) {
       const reviewer = node.reviewer
@@ -1002,14 +1006,24 @@ export class PipelineRun {
       if (errors.length) return { kind: 'escalate', message: `Commit review output invalid: ${errors.join('; ')}` }
       const verdict = result.structured as { verdict: string; issues: string[] }
       if (verdict.verdict !== 'accept') return { kind: 'done', outcome: 'fail', output: { issues: verdict.issues }, costUsd: result.costUsd }
+
+      // Re-check immediately before committing in case an AIDE record file was staged while the reviewer ran.
+      const lateRecords = await this.deps.git.stagedRecordPaths(setup, repo.id)
+      if (lateRecords.length) {
+        const lateHasHead = (await this.deps.git.headSha(repo.abs).catch(() => null)) !== null
+        return { kind: 'done', outcome: 'fail', output: { issues: stagedRecordIssues(lateRecords, repo.path, lateHasHead) }, costUsd: result.costUsd }
+      }
     }
 
     // The last commit of a run on a plan task marks the task done (in the working tree) and carries the Plan-Task trailer.
     const link = this.state.planTask
     const undo = link && this.isLastCommit(id) ? await this.deps.planCommit?.(link, this.nonBlockingFindings()) : undefined
+    const commitMessage = link ? withPlanTrailer(message, link) : message
     let made: IndexCommit
     try {
-      made = await this.deps.git.commitIndex(repo.abs, link ? withPlanTrailer(message, link) : message)
+      made = repo.path === '.'
+        ? await this.deps.git.commitIndex(repo.abs, commitMessage)
+        : await this.deps.git.commitIndex(repo.abs, commitMessage, { prefix: `${repo.path}/` })
     } catch (err) {
       undo?.()
       throw err
@@ -1300,6 +1314,23 @@ export class PipelineRun {
 /** Where a machine sends a decision; "orchestrator" is the pre-engine-6 name of "agent". */
 function target(to: EscalationTo | undefined): Escalation['to'] {
   return to === 'user' ? 'user' : 'agent'
+}
+
+function quoteGitArg(value: string): string {
+  return /\s/.test(value) ? `"${value}"` : value
+}
+
+function unstageRecordCommand(projectRelPath: string, repoPath: string, hasHead: boolean): string {
+  const unstage = hasHead ? 'reset HEAD --' : 'rm --cached --'
+  if (!repoPath || repoPath === '.') return `git ${unstage} ${quoteGitArg(projectRelPath)}`
+  const prefix = `${repoPath}/`
+  const repoRel = projectRelPath.startsWith(prefix) ? projectRelPath.slice(prefix.length) : projectRelPath
+  return `git -C ${quoteGitArg(repoPath)} ${unstage} ${quoteGitArg(repoRel)}`
+}
+
+/** Actionable commit-review issues for AIDE record files staged in the target repository. */
+function stagedRecordIssues(paths: string[], repoPath: string, hasHead = true): string[] {
+  return paths.map((path) => `${path} is an AIDE record file and must not be committed; unstage it with \`${unstageRecordCommand(path, repoPath, hasHead)}\`.`)
 }
 
 /** The commit message with the plan task as a trailer, in the message's trailer block when it ends with one. */
