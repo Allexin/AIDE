@@ -1,6 +1,6 @@
 # AIDE MCP Tools Redesign Specification
 
-Status: in-progress (Slice 1 expanded; Slices 2–4 planned as rolling-horizon milestones).
+Status: in-progress (Slice 1 implemented; Slices 2–4 planned as rolling-horizon milestones).
 Companion docs: `docs/plan-mode-spec.md`, `docs/pipeline-orchestration-plan.md`, `docs/aide-mcp-launch.md`.
 
 ## 1. Goals

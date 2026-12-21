@@ -54,12 +54,16 @@ server before it opens any project.
 
 With **Agent messaging** enabled, an AIDE CLI tab can delegate a task to an
 installed headless CLI without opening another tab or running a pipeline.
-`agent_spawn` with no arguments lists eligible CLI ids; with `cli` and `task`
-it starts a subagent. Give it a self-contained task, file references,
-and the expected answer. AIDE does not forward the parent conversation or
-install its MCP server in the child.
+Calling `agent_spawn` without `cli` and `task` (including when a client
+auto-fills optional arguments such as `permissions`) returns capabilities for
+headless CLIs that are both enabled in Settings and installed:
+`{ clis: [{ id, name, supportsMessage, supportsResume }] }`. Passing `cli` and
+`task` starts a subagent. Give it a self-contained task, file references, and
+the expected answer. AIDE does not forward the parent conversation or install
+its MCP server in the child.
 
-The default `permissions: "read-only"` is for inspection and review. Use
+`permissions` has no schema `default` (so discovery calls work across clients)
+and defaults in code to `"read-only"`, which is for inspection and review. Use
 `permissions: "write"` for implementation, builds, or other work that needs
 to change files or run commands beyond the read-only profile. This uses the
 same permissions as [headless pipeline runs](headless-cli-matrix.md): some CLIs
@@ -67,16 +71,26 @@ disable their sandbox in write mode. The working directory is the project root,
 not a filesystem boundary; write agents share the project's working tree with
 the parent and each other.
 
+Each turn runs in a per-attempt directory under
+`.aide/users/<user>/subagents/<agentId>/<attemptId>/`. Before waking waiters or
+publishing completion, AIDE persists the full untruncated `finalText` (including
+partial output from `stopped` runs) to `<runDir>/result.txt` and exposes
+`resultPath`. If disk persistence fails, AIDE preserves the full result in
+memory and exposes a non-fatal `resultPersistError` instead of failing the turn.
+Per-agent run directories are cleaned up best-effort when an idle subagent is
+evicted past the per-tab retention limit (32) and when its owning tab closes.
+
 | Tool | What it does |
 |---|---|
-| `agent_status` | Gets state and final result by id, or lists the calling tab's subagents without results. |
-| `agent_wait` | Waits for any of the given ids to finish and returns the ready results. A timeout, cancelled MCP call, or user input does not stop the work. |
-| `agent_message` | Sends input to an active turn only if the adapter implements `HeadlessRun.sendMessage`. Current headless adapters report `canMessage: false`; AIDE never interrupts or restarts a turn to deliver a message. |
-| `agent_stop` | Requests cancellation. Wait for the terminal state before resuming. |
-| `agent_resume` | Starts a follow-up turn in the same CLI session with the original permissions once the subagent is inactive and reports `canResume: true`. |
+| `agent_status` | Gets state, `attemptId`, `elapsedSec`, live `latestActivity` (while running, with shell arguments redacted to the executable and safe subcommand), and paged result by `id` (`offset` >= 0, `maxChars` 1..50,000, default 8,000), returning `truncated`, `totalChars`, `offset`, `nextOffset`, and `resultPath` (or `resultPersistError`). Invalid pagination args return `isError: true`. Omit `id` to list the calling tab's subagents without results. |
+| `agent_wait` | Waits for any of the given ids to finish and returns the ready results within a 24,000-character global serialized response budget (omitting overflow results with `resultOmitted: true`, `totalChars`, `resultPath`, and `omittedResultIds`, and compacting oversized metadata if needed). Unknown or evicted ids are returned in `missing` instead of aborting the wait (erroring only if all requested ids are missing). When `ready` is empty (timeout or `user_input`), includes `stillRunning` (`{ id, cli, model?, state, elapsedSec, latestActivity? }`). A timeout, cancelled MCP call, or user input does not stop the work. |
+| `agent_message` | Sends input to an active turn only if the adapter implements `HeadlessRun.sendMessage`. Returns `{ status: "unavailable", reason }` with `isError: true` when unsupported or the subagent is inactive. Current headless adapters report `canMessage: false`; AIDE never interrupts or restarts a turn to deliver a message. |
+| `agent_stop` | Requests cancellation and preserves any partial `finalText` to `<runDir>/result.txt`. Wait for the terminal state before resuming. |
+| `agent_resume` | Starts a follow-up turn (with a new `attemptId`) in the same CLI session and original permissions once the subagent is inactive and reports `canResume: true`. |
 
 Subagent ids and results belong to the calling tab; closing it cancels running
-subagents. Results are not sent unsolicited or restored after an AIDE restart.
+subagents and removes their per-agent run directories. Results are not restored
+after an AIDE restart.
 
 ## Docs for agents
 

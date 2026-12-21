@@ -97,4 +97,8 @@ export interface HeadlessCapability {
   run(options: HeadlessRunOptions): HeadlessRun
   /** The adapter can take the final answer through `HeadlessRunOptions.resultTool`. */
   readonly resultTool?: boolean
+  /** The adapter supports delivering a message to an active turn via `HeadlessRun.sendMessage`. */
+  readonly supportsMessage?: boolean
+  /** The adapter supports resuming a prior session via `HeadlessRunOptions.resumeSessionId`. */
+  readonly supportsResume?: boolean
 }

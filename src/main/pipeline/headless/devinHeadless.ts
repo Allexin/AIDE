@@ -111,6 +111,7 @@ export function readDevinExport(text: string, sinceMs: number): DevinExport {
 }
 
 export const devinHeadless: HeadlessCapability = {
+  supportsResume: true,
   run(options: HeadlessRunOptions): HeadlessRun {
     const resolved = options.executable ? null : resolveExecutable('devin', options.env)
     const executable = options.executable ?? (resolved ? { command: resolved } : null)

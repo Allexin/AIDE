@@ -184,6 +184,7 @@ function baseModel(model: string): string {
 
 export const openCodeHeadless: HeadlessCapability = {
   resultTool: true,
+  supportsResume: true,
 
   run(options: HeadlessRunOptions): HeadlessRun {
     const resolved = options.executable ? null : resolveOpenCodeExecutable(options.env)

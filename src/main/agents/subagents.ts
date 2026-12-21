@@ -1,15 +1,59 @@
 import { randomUUID } from 'crypto'
-import { mkdirSync } from 'fs'
+import { mkdirSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { clip } from '../pipeline/events'
 import { failedRun } from '../pipeline/headless/common'
 import type { HeadlessResult, HeadlessRun, HeadlessRunOptions, PermissionProfile } from '../pipeline/headless'
+import { pageText, validatePagination } from '../pipeline/mcp/spill'
 import type { HistoryBlock, HistoryEntry } from '../pty/cliTools/types'
 import type { SubagentState, SubagentUiItem, TabSubagentsState } from '../../shared/subagentTypes'
 
 export interface SubagentOwner {
   projectPath: string
   tabId: string
+}
+
+export interface SubagentPagingOptions {
+  offset?: number
+  maxChars?: number
+}
+
+export interface SubagentSnapshot {
+  id: string
+  cli: string
+  model?: string
+  permissions: PermissionProfile
+  state: SubagentState
+  attemptId?: string
+  elapsedSec: number
+  latestActivity?: string
+  canMessage: boolean
+  canResume: boolean
+  result?: string
+  truncated?: boolean
+  totalChars?: number
+  offset?: number
+  nextOffset?: number | null
+  resultPath?: string
+  resultPersistError?: string
+  resultOmitted?: boolean
+  error?: { code: string; message: string }
+}
+
+export interface SubagentLiveness {
+  id: string
+  cli: string
+  model?: string
+  state: SubagentState
+  elapsedSec: number
+  latestActivity?: string
+}
+
+export interface SubagentWaitDetailedResult {
+  ready: SubagentSnapshot[]
+  otherFinished: SubagentSnapshot[]
+  missing: string[]
+  stillRunning: SubagentLiveness[]
 }
 
 interface Subagent {
@@ -22,7 +66,11 @@ interface Subagent {
   state: SubagentState
   sessionId?: string
   run?: HeadlessRun
-  result?: string
+  runDir?: string
+  attemptId?: string
+  resultPath?: string
+  resultPersistError?: string
+  fullResult?: string
   error?: { code: string; message: string }
   latestThinking?: string
   latestActivity?: string
@@ -46,25 +94,71 @@ export interface SubagentNotificationHooks {
 }
 
 const MAX_RUNNING_PER_TAB = 8
-const MAX_RETAINED_PER_TAB = 32
+export const MAX_RETAINED_PER_TAB = 32
 const MAX_THINKING_CHARS = 240
+export const DEFAULT_SUBAGENT_RESULT_MAX_CHARS = 8000
+export const MAX_SUBAGENT_RESULT_MAX_CHARS = 50_000
+const MAX_SHELL_ACTIVITY_CHARS = 40
+
+const SUBCOMMAND_CLIS = new Set([
+  'git', 'npm', 'pnpm', 'yarn', 'cargo', 'go', 'dotnet',
+  'docker', 'kubectl', 'gh', 'az', 'aws', 'gcloud', 'uv', 'pip', 'poetry',
+  'helm', 'terraform', 'winget', 'choco', 'brew', 'apt', 'apt-get',
+  'systemctl'
+])
+const SCRIPT_RUNNER_CLIS = new Set(['npm', 'pnpm', 'yarn'])
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/
+const SUBCOMMAND_TOKEN_RE = /^[a-z][a-z0-9-]{0,20}$/
+const SCRIPT_NAME_RE = /^[a-z][a-z0-9:-]{0,20}$/
+
+interface ShellToken {
+  text: string
+  quoted: boolean
+}
 
 function active(agent: Subagent): boolean {
   return agent.run !== undefined
 }
 
-function snapshot(agent: Subagent, includeResult = true) {
-  return {
+function elapsedSec(agent: Subagent): number {
+  return Math.max(0, Math.round(((agent.finishedAt ?? Date.now()) - agent.startedAt) / 1000))
+}
+
+function snapshot(agent: Subagent, includeResult = true, paging?: SubagentPagingOptions): SubagentSnapshot {
+  const base: SubagentSnapshot = {
     id: agent.id,
     cli: agent.cli,
     model: agent.model,
     permissions: agent.permissions,
     state: agent.state,
+    ...(agent.attemptId ? { attemptId: agent.attemptId } : {}),
+    elapsedSec: elapsedSec(agent),
+    ...(active(agent) && agent.latestActivity ? { latestActivity: agent.latestActivity } : {}),
     canMessage: agent.state === 'running' && Boolean(agent.run?.sendMessage),
     canResume: !active(agent) && Boolean(agent.sessionId),
-    ...(includeResult ? { result: agent.result } : {}),
     error: agent.error
   }
+
+  if (includeResult && agent.fullResult !== undefined) {
+    const paged = pageText(agent.fullResult, {
+      offset: paging?.offset ?? 0,
+      maxChars: paging?.maxChars ?? DEFAULT_SUBAGENT_RESULT_MAX_CHARS,
+      minMaxChars: 1,
+      maxMaxChars: MAX_SUBAGENT_RESULT_MAX_CHARS
+    })
+    return {
+      ...base,
+      result: paged.text,
+      truncated: paged.truncated,
+      totalChars: paged.totalChars,
+      offset: paged.offset,
+      nextOffset: paged.nextOffset,
+      ...(agent.resultPath ? { resultPath: agent.resultPath } : {}),
+      ...(agent.resultPersistError ? { resultPersistError: agent.resultPersistError } : {})
+    }
+  }
+
+  return includeResult ? { ...base, result: undefined } : base
 }
 
 function uiItem(agent: Subagent): SubagentUiItem {
@@ -92,7 +186,183 @@ export function extractThinkingSnippet(raw: string): string | undefined {
   return clip(last.replace(/\s+/g, ' '), MAX_THINKING_CHARS)
 }
 
-function describeToolBlock(block: Extract<HistoryBlock, { type: 'tool_use' }>): string {
+/**
+ * Split a shell command line into unquoted statements and tokens without leaking quoted arguments.
+ * Handles POSIX (`\"`) and PowerShell (`` `" ``, `""`, `''`) quote escapes, and returns `null`
+ * (fail-closed to `'shell'`) on ambiguous constructs such as unclosed quotes, here-strings,
+ * unquoted backticks, unquoted escaped whitespace/metacharacters, grouping/array syntax,
+ * or `$(...)` subexpressions.
+ */
+function splitShellStatements(raw: string): ShellToken[][] | null {
+  const statements: ShellToken[][] = []
+  let currentStatement: ShellToken[] = []
+  let current = ''
+  let inSingle = false
+  let inDouble = false
+  let tokenQuoted = false
+  let hasToken = false
+
+  const pushToken = (): void => {
+    if (!hasToken) return
+    currentStatement.push({ text: current, quoted: tokenQuoted })
+    current = ''
+    tokenQuoted = false
+    hasToken = false
+  }
+
+  const pushStatement = (): void => {
+    pushToken()
+    if (currentStatement.length > 0) {
+      statements.push(currentStatement)
+      currentStatement = []
+    }
+  }
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (inSingle) {
+      if (ch === '\'' && raw[i + 1] === '\'') {
+        current += raw[++i]
+      } else if (ch === '\'') {
+        inSingle = false
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (inDouble) {
+      if (ch === '`' && i + 1 < raw.length) {
+        current += raw[++i]
+      } else if (ch === '$' && raw[i + 1] === '(') {
+        return null
+      } else if (ch === '\\' && raw[i + 1] === '"') {
+        current += raw[++i]
+      } else if (ch === '"' && raw[i + 1] === '"') {
+        current += raw[++i]
+      } else if (ch === '"') {
+        inDouble = false
+      } else {
+        current += ch
+      }
+      continue
+    }
+
+    if (ch === '`' || ch === '(' || ch === ')' || ch === '{' || ch === '}') return null
+    if (ch === '\\' && (i + 1 >= raw.length || /[\s;|&<>'"(){}\\\n\r]/.test(raw[i + 1]))) return null
+    if (ch === '^' && (i + 1 >= raw.length || /[\s;|&<>'"(){}^\n\r]/.test(raw[i + 1]))) return null
+    if (ch === '$' && raw[i + 1] === '(') return null
+    if (ch === '@' && (raw[i + 1] === '"' || raw[i + 1] === '\'')) return null
+
+    if (ch === '\'') {
+      inSingle = true
+      tokenQuoted = true
+      hasToken = true
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      tokenQuoted = true
+      hasToken = true
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      pushStatement()
+      continue
+    }
+    if (ch === '|') {
+      if (raw[i + 1] === '|') i++
+      pushStatement()
+      continue
+    }
+    if (ch === '&' && raw[i + 1] === '&') {
+      i++
+      pushStatement()
+      continue
+    }
+    if (ch === '>' || ch === '<') {
+      // Stop collecting tokens after redirections within this statement.
+      pushStatement()
+      // Skip until next statement separator.
+      while (i + 1 < raw.length && raw[i + 1] !== ';' && raw[i + 1] !== '\n' && raw[i + 1] !== '\r' && raw[i + 1] !== '|') {
+        if (raw[i + 1] === '&' && raw[i + 2] === '&') break
+        i++
+      }
+      continue
+    }
+    if (/\s/.test(ch)) {
+      pushToken()
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (inSingle || inDouble) return null
+  pushStatement()
+  return statements
+}
+
+/**
+ * Redact shell command arguments so only the executable (and a safe subcommand
+ * for known subcommand CLIs, capped at 40 chars) is exposed in liveness activity.
+ */
+export function redactShellCommand(raw: string): string {
+  const statements = splitShellStatements(raw)
+  if (!statements) return 'shell'
+  for (const tokens of statements) {
+    let idx = 0
+    // Skip PowerShell call operator (&) or dot-sourcing (.)
+    while (idx < tokens.length && !tokens[idx].quoted && (tokens[idx].text === '&' || tokens[idx].text === '.')) {
+      idx++
+    }
+    if (idx >= tokens.length) continue
+
+    // Skip PowerShell variable assignments / expressions like `$env:TOKEN='a/b'` regardless of quoting
+    if (tokens[idx].text.startsWith('$')) continue
+
+    // Skip leading Unix env assignments (`KEY=VALUE ...` or `KEY="quoted/value" ...`) regardless of quoting
+    while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx].text)) {
+      idx++
+    }
+    if (idx >= tokens.length) continue
+
+    // Skip `env` wrapper when followed by assignments and/or another command
+    if (!tokens[idx].quoted && tokens[idx].text.toLowerCase() === 'env' && idx + 1 < tokens.length) {
+      let nextIdx = idx + 1
+      while (nextIdx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[nextIdx].text)) {
+        nextIdx++
+      }
+      if (nextIdx < tokens.length) idx = nextIdx
+    }
+
+    const rawExec = tokens[idx].text.trim()
+    if (!rawExec || rawExec.startsWith('$') || rawExec.includes('=') || rawExec.includes('://') || rawExec.includes('@')) continue
+    const segments = rawExec.split(/[\\/]/).filter(Boolean)
+    const basename = (segments[segments.length - 1] ?? rawExec).replace(/\.(exe|cmd|bat|com)$/i, '')
+    if (!basename || /[=@$\s]/.test(basename)) continue
+
+    const parts = [basename]
+    const lower = basename.toLowerCase()
+    if (SUBCOMMAND_CLIS.has(lower)) {
+      const sub = tokens[idx + 1]
+      if (sub && !sub.quoted && SUBCOMMAND_TOKEN_RE.test(sub.text)) {
+        parts.push(sub.text)
+        if (SCRIPT_RUNNER_CLIS.has(lower) && sub.text === 'run') {
+          const script = tokens[idx + 2]
+          if (script && !script.quoted && SCRIPT_NAME_RE.test(script.text)) {
+            parts.push(script.text)
+          }
+        }
+      }
+    }
+    const summary = parts.join(' ')
+    return summary.length <= MAX_SHELL_ACTIVITY_CHARS
+      ? summary
+      : `${summary.slice(0, MAX_SHELL_ACTIVITY_CHARS - 1)}…`
+  }
+  return 'shell'
+}
+
+export function describeToolBlock(block: Extract<HistoryBlock, { type: 'tool_use' }>): string {
   const view = block.view
   if (view) {
     switch (view.kind) {
@@ -100,7 +370,7 @@ function describeToolBlock(block: Extract<HistoryBlock, { type: 'tool_use' }>): 
       case 'edit': return `Edit ${view.path}`
       case 'write': return `Write ${view.path}`
       case 'patch': return `Patch ${view.paths[0] ?? 'files'}`
-      case 'shell': return `Run: ${clip(view.command.replace(/\s+/g, ' ').trim(), 120)}`
+      case 'shell': return `Run: ${redactShellCommand(view.command)}`
       case 'search': return `Search: ${clip(view.pattern, 80)}`
       case 'script': return view.summary ? clip(view.summary, 120) : `Script (${view.language})`
     }
@@ -137,12 +407,15 @@ export class SubagentService {
     this.hooks = hooks
   }
 
-  spawn(owner: SubagentOwner, options: { cli: string; task: string; model?: string; permissions?: PermissionProfile; timeoutMs: number }) {
+  spawn(owner: SubagentOwner, options: { cli: string; task: string; model?: string; permissions?: PermissionProfile; timeoutMs: number }): SubagentSnapshot {
     this.checkCapacity(owner)
     const owned = this.owned(owner)
     if (owned.length >= MAX_RETAINED_PER_TAB) {
       const oldestIdle = owned.find((agent) => !active(agent))
-      if (oldestIdle) this.agents.delete(oldestIdle.id)
+      if (oldestIdle) {
+        this.agents.delete(oldestIdle.id)
+        this.cleanupAgentDir(oldestIdle)
+      }
     }
     const agent: Subagent = {
       id: randomUUID(), owner, cli: options.cli, model: options.model,
@@ -155,14 +428,25 @@ export class SubagentService {
     return snapshot(agent)
   }
 
-  status(owner: SubagentOwner, id?: string) {
+  status(owner: SubagentOwner): SubagentSnapshot[]
+  status(owner: SubagentOwner, id: undefined, paging?: SubagentPagingOptions): SubagentSnapshot[]
+  status(owner: SubagentOwner, id: string, paging?: SubagentPagingOptions): SubagentSnapshot
+  status(owner: SubagentOwner, id?: string, paging?: SubagentPagingOptions): SubagentSnapshot | SubagentSnapshot[] {
+    if (paging !== undefined) {
+      const checked = validatePagination(paging, {
+        defaultMaxChars: DEFAULT_SUBAGENT_RESULT_MAX_CHARS,
+        minMaxChars: 1,
+        maxMaxChars: MAX_SUBAGENT_RESULT_MAX_CHARS
+      })
+      if (!checked.ok) throw new Error(checked.error)
+    }
     if (id === undefined) return this.owned(owner).map((agent) => snapshot(agent, false))
     const agent = this.get(owner, id)
     if (!active(agent) && !agent.notified) {
       agent.notified = true
       this.emitUiState(owner)
     }
-    return snapshot(agent)
+    return snapshot(agent, true, paging)
   }
 
   async message(owner: SubagentOwner, id: string, message: string) {
@@ -179,7 +463,7 @@ export class SubagentService {
     return { status: 'accepted' }
   }
 
-  resume(owner: SubagentOwner, id: string, task: string) {
+  resume(owner: SubagentOwner, id: string, task: string): SubagentSnapshot {
     const agent = this.get(owner, id)
     if (active(agent)) throw new Error('The subagent is still active. Use agent_wait or agent_message.')
     if (!agent.sessionId) throw new Error('The subagent has no session to continue.')
@@ -189,7 +473,7 @@ export class SubagentService {
     return snapshot(agent, false)
   }
 
-  stop(owner: SubagentOwner, id: string) {
+  stop(owner: SubagentOwner, id: string): SubagentSnapshot {
     const agent = this.get(owner, id)
     if (agent.run && agent.state !== 'stopping') {
       agent.state = 'stopping'
@@ -199,17 +483,26 @@ export class SubagentService {
     return snapshot(agent, false)
   }
 
-  async wait(owner: SubagentOwner, ids: string[], timeoutMs: number, signal?: AbortSignal) {
+  async wait(owner: SubagentOwner, ids: string[], timeoutMs: number, signal?: AbortSignal): Promise<SubagentSnapshot[]> {
     const { ready } = await this.waitDetailed(owner, ids, timeoutMs, signal)
     return ready
   }
 
   /** Wait for any of `ids` to finish, and also collect any other finished-but-unnotified
    *  subagents in the same tab so the caller learns about them without a PTY injection. */
-  async waitDetailed(owner: SubagentOwner, ids: string[], timeoutMs: number, signal?: AbortSignal) {
+  async waitDetailed(owner: SubagentOwner, ids: string[], timeoutMs: number, signal?: AbortSignal): Promise<SubagentWaitDetailedResult> {
     const uniqueIds = [...new Set(ids)]
     const idSet = new Set(uniqueIds)
-    const agents = uniqueIds.map((id) => this.get(owner, id))
+    const agents: Subagent[] = []
+    const missing: string[] = []
+    for (const id of uniqueIds) {
+      const agent = this.agents.get(id)
+      if (agent && this.belongsTo(agent, owner)) agents.push(agent)
+      else missing.push(id)
+    }
+    if (agents.length === 0) {
+      throw new Error(missing.length === 1 ? 'No subagent with that id in this tab.' : 'None of the requested subagent ids exist in this tab.')
+    }
     const ready = () => agents.filter((agent) => !active(agent))
     this.waitingTabs.set(owner.tabId, (this.waitingTabs.get(owner.tabId) ?? 0) + 1)
     try {
@@ -227,6 +520,16 @@ export class SubagentService {
         })
       }
       const done = ready()
+      const stillRunning: SubagentLiveness[] = agents
+        .filter(active)
+        .map((agent) => ({
+          id: agent.id,
+          cli: agent.cli,
+          ...(agent.model ? { model: agent.model } : {}),
+          state: agent.state,
+          elapsedSec: elapsedSec(agent),
+          ...(agent.latestActivity ? { latestActivity: agent.latestActivity } : {})
+        }))
       const otherFinished = this.owned(owner).filter(
         (agent) => !active(agent) && !agent.notified && !idSet.has(agent.id)
       )
@@ -240,7 +543,9 @@ export class SubagentService {
       if (changed) this.emitUiState(owner)
       return {
         ready: done.map((agent) => snapshot(agent)),
-        otherFinished: otherFinished.map((agent) => snapshot(agent, false))
+        otherFinished: otherFinished.map((agent) => snapshot(agent, false)),
+        missing,
+        stillRunning
       }
     } finally {
       const remaining = (this.waitingTabs.get(owner.tabId) ?? 1) - 1
@@ -250,6 +555,22 @@ export class SubagentService {
         const unnotified = this.owned(owner).filter((a) => !active(a) && !a.notified)
         if (unnotified.length > 0) void this.tryNotifyTab(owner)
       }
+    }
+  }
+
+  /** Restore finished subagents back to unnotified state if their completion could not be delivered. */
+  requeueUnnotified(owner: SubagentOwner, ids: string[]): void {
+    let changed = false
+    for (const id of ids) {
+      const agent = this.agents.get(id)
+      if (!agent || !this.belongsTo(agent, owner) || active(agent) || !agent.notified) continue
+      agent.notified = false
+      changed = true
+    }
+    if (!changed) return
+    this.emitUiState(owner)
+    if ((this.waitingTabs.get(owner.tabId) ?? 0) <= 0) {
+      void this.tryNotifyTab(owner)
     }
   }
 
@@ -288,10 +609,15 @@ export class SubagentService {
   forgetTab(tabId: string): void {
     const owner = this.findOwnerByTab(tabId)
     this.waitingTabs.delete(tabId)
+    const toForget: Subagent[] = []
     for (const agent of this.agents.values()) {
       if (agent.owner.tabId !== tabId) continue
+      toForget.push(agent)
+    }
+    for (const agent of toForget) {
       this.stop(agent.owner, agent.id)
       this.agents.delete(agent.id)
+      this.cleanupAgentDir(agent)
     }
     if (owner) {
       this.hooks.onUiChange?.(owner.projectPath, {
@@ -300,6 +626,33 @@ export class SubagentService {
         pendingFinished: [],
         notificationBlockedByDraft: false
       })
+    }
+  }
+
+  private cleanupAgentDir(agent: Subagent): void {
+    const agentRoot = join(this.runRoot(agent.owner.projectPath), agent.id)
+    try {
+      rmSync(agentRoot, { recursive: true, force: true })
+    } catch (error) {
+      this.reportError(error, agent.id)
+    }
+  }
+
+  private persistResult(agent: Subagent, text: string): void {
+    if (!agent.runDir) {
+      agent.resultPath = undefined
+      agent.resultPersistError = 'No run directory was initialized for this attempt.'
+      return
+    }
+    const resultPath = join(agent.runDir, 'result.txt')
+    try {
+      writeFileSync(resultPath, text, 'utf8')
+      agent.resultPath = resultPath
+      agent.resultPersistError = undefined
+    } catch (error) {
+      agent.resultPath = undefined
+      agent.resultPersistError = error instanceof Error ? error.message : String(error)
+      this.reportError(error, agent.id)
     }
   }
 
@@ -351,8 +704,14 @@ export class SubagentService {
   }
 
   private run(agent: Subagent, prompt: string): void {
+    const attemptId = randomUUID()
+    const runDir = join(this.runRoot(agent.owner.projectPath), agent.id, attemptId)
     agent.state = 'running'
-    agent.result = undefined
+    agent.attemptId = attemptId
+    agent.runDir = runDir
+    agent.fullResult = undefined
+    agent.resultPath = undefined
+    agent.resultPersistError = undefined
     agent.error = undefined
     agent.latestThinking = undefined
     agent.latestActivity = undefined
@@ -362,7 +721,6 @@ export class SubagentService {
     let sessionId = agent.sessionId
     let run: HeadlessRun
     try {
-      const runDir = join(this.runRoot(agent.owner.projectPath), agent.id, randomUUID())
       mkdirSync(runDir, { recursive: true })
       run = this.start(agent.cli, {
         cwd: agent.owner.projectPath,
@@ -396,14 +754,25 @@ export class SubagentService {
       this.reportError(error, agent.id)
       outcome = await failedRun('failed', 'The headless adapter failed unexpectedly.').result
     }
+    const forgotten = !this.agents.has(agent.id)
     const wasStopped = agent.state === 'stopping' && outcome.error?.code === 'cancelled'
     agent.run = undefined
     agent.finishedAt = Date.now()
     if (outcome.ok && outcome.sessionId) agent.sessionId = outcome.sessionId
     agent.state = wasStopped ? 'stopped' : outcome.ok ? 'completed' : 'failed'
-    if (!wasStopped) {
-      if (outcome.finalText) agent.result = clip(outcome.finalText, 8000)
-      if (outcome.error) agent.error = { code: outcome.error.code, message: clip(outcome.error.message, 1000) }
+
+    if (forgotten) {
+      this.notify(agent)
+      this.cleanupAgentDir(agent)
+      return
+    }
+
+    if (!wasStopped && outcome.error) {
+      agent.error = { code: outcome.error.code, message: clip(outcome.error.message, 1000) }
+    }
+    if (outcome.finalText) {
+      agent.fullResult = outcome.finalText
+      this.persistResult(agent, outcome.finalText)
     }
 
     // Standard MCP server-initiated notification (notifications/message)
@@ -416,6 +785,7 @@ export class SubagentService {
         cli: agent.cli,
         ...(agent.model ? { model: agent.model } : {}),
         state: agent.state,
+        ...(agent.attemptId ? { attemptId: agent.attemptId } : {}),
         ...(agent.error ? { error: agent.error } : {})
       }
     })

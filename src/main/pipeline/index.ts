@@ -272,7 +272,16 @@ export async function startPipelineServer(): Promise<void> {
             ),
             installedClis: async () => {
               const candidates = activeHeadlessTools()
-              const installed = await Promise.allSettled(candidates.map(async (tool) => await tool.isInstalled() ? [tool.id] : []))
+              const installed = await Promise.allSettled(candidates.map(async (tool) =>
+                await tool.isInstalled()
+                  ? [{
+                      id: tool.id,
+                      name: tool.name,
+                      supportsMessage: Boolean(tool.headless?.supportsMessage),
+                      supportsResume: Boolean(tool.headless?.supportsResume)
+                    }]
+                  : []
+              ))
               return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
             },
             enabledClis: () => activeHeadlessTools().map((tool) => tool.id)

@@ -177,6 +177,7 @@ export function cursorToolBlocks(event: Record<string, unknown>): HistoryBlock[]
 }
 
 export const cursorHeadless: HeadlessCapability = {
+  supportsResume: true,
   run(options: HeadlessRunOptions): HeadlessRun {
     const executable = options.executable ?? resolveCursorExecutable(options.env)
     if (!executable) return failedRun('not_installed', 'Cursor Agent executable was not found')

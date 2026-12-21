@@ -43,6 +43,7 @@ export function buildClaudeArgs(options: HeadlessRunOptions, sessionId: string, 
 }
 
 export const claudeHeadless: HeadlessCapability = {
+  supportsResume: true,
   run(options: HeadlessRunOptions): HeadlessRun {
     const resolved = options.executable ? null : resolveExecutable('claude', options.env)
     const executable = options.executable ?? (resolved ? { command: resolved } : null)

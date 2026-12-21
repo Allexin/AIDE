@@ -133,6 +133,7 @@ export function codexItemEntries(item: Record<string, unknown>): HistoryEntry[] 
 }
 
 export const codexHeadless: HeadlessCapability = {
+  supportsResume: true,
   run(options: HeadlessRunOptions): HeadlessRun {
     const resolved = options.executable ? null : resolveExecutable('codex', options.env)
     const executable = options.executable ?? (resolved ? { command: resolved } : null)

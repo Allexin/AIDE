@@ -107,6 +107,7 @@ export function antigravityToolStepBlocks(step: Record<string, unknown>): Histor
 }
 
 export const antigravityHeadless: HeadlessCapability = {
+  supportsResume: true,
   run(options: HeadlessRunOptions): HeadlessRun {
     const resolved = options.executable ? null : resolveAntigravityExecutable(options.env)
     const executable = options.executable ?? (resolved ? { command: resolved } : null)
