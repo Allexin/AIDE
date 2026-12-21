@@ -1,6 +1,6 @@
 # Stale Skills Warning — Specification
 
-Status: **in progress** (§1 implemented; §2 pending)
+Status: **implemented**
 
 ## Goal
 

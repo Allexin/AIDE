@@ -1,9 +1,20 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import type { SkillsScanResult } from '../../../../shared/skillsTypes'
 import { PlanSensor } from '../pipeline/PlanView'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
 import { useEditorStore } from '../../store/useEditorStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import UpdateDialog from './UpdateDialog'
+import StaleSkillsDialog from './StaleSkillsDialog'
+import {
+  createLatestScanRunner,
+  formatStaleSkillsLabel,
+  formatStaleSkillsTooltip,
+  scheduleIdleScan,
+  shouldRefreshSkillsOnFocus,
+  shouldShowStaleSkillsSensor,
+  type LatestScanRunner
+} from './staleSkillsLogic'
 import { AccountLabel, UsageLabel, useAccountUsage } from '../cli/AccountUsage'
 
 // Maps Monaco language IDs to display names for the language sensor.
@@ -64,6 +75,58 @@ export default function StatusBar(): React.ReactElement {
     })
   }, [])
 
+  // ── Stale skills sensor (non-blocking background scan) ──────────────────────
+  const [skillsStatus, setSkillsStatus] = useState<SkillsScanResult | null>(null)
+  const [showSkillsDialog, setShowSkillsDialog] = useState(false)
+  const lastSkillsScanAtRef = useRef(0)
+  const skillsRunnerRef = useRef<LatestScanRunner<SkillsScanResult> | null>(null)
+
+  useEffect(() => {
+    const runner = createLatestScanRunner(
+      () => {
+        lastSkillsScanAtRef.current = Date.now()
+        return window.editorApi.skillsScan()
+      },
+      (result) => {
+        lastSkillsScanAtRef.current = Math.max(lastSkillsScanAtRef.current, result.scannedAt)
+        setSkillsStatus(result)
+      }
+    )
+    skillsRunnerRef.current = runner
+
+    const cancelIdle = scheduleIdleScan(() => {
+      void runner.run()
+    })
+
+    const unsubscribeChanged = window.editorApi.onSkillsChanged(() => {
+      cancelIdle()
+      void runner.run()
+    })
+
+    const handleFocus = (): void => {
+      if (shouldRefreshSkillsOnFocus(lastSkillsScanAtRef.current, Date.now())) {
+        void runner.run()
+      }
+    }
+    window.addEventListener('focus', handleFocus)
+
+    return () => {
+      cancelIdle()
+      unsubscribeChanged()
+      window.removeEventListener('focus', handleFocus)
+      runner.dispose()
+      if (skillsRunnerRef.current === runner) {
+        skillsRunnerRef.current = null
+      }
+    }
+  }, [])
+
+  const refreshSkills = useCallback(async (): Promise<SkillsScanResult | null> => {
+    const runner = skillsRunnerRef.current
+    if (!runner) return null
+    return runner.run()
+  }, [])
+
   // ── Git branch sensor (left) ─────────────────────────────────────────────────
   const branch = gitStatus?.available ? gitStatus.branch : null
 
@@ -118,6 +181,15 @@ export default function StatusBar(): React.ReactElement {
         <PlanSensor style={sensorStyle} />
         <AccountLabel info={accountUsage} style={sensorStyle} />
         <UsageLabel info={accountUsage} style={sensorStyle} />
+        {shouldShowStaleSkillsSensor(skillsStatus) && skillsStatus && (
+          <span
+            title={formatStaleSkillsTooltip(skillsStatus.staleCount, skillsStatus.staleDays)}
+            onClick={() => setShowSkillsDialog(true)}
+            style={{ ...sensorStyle, color: '#ffe066', cursor: 'pointer' }}
+          >
+            {formatStaleSkillsLabel(skillsStatus.staleCount)}
+          </span>
+        )}
       </div>
 
       {/* Right sensors */}
@@ -158,6 +230,14 @@ export default function StatusBar(): React.ReactElement {
         <UpdateDialog
           status={updateStatus}
           onClose={() => setShowUpdateDialog(false)}
+        />
+      )}
+
+      {showSkillsDialog && skillsStatus && (
+        <StaleSkillsDialog
+          scanResult={skillsStatus}
+          onRefresh={refreshSkills}
+          onClose={() => setShowSkillsDialog(false)}
         />
       )}
     </div>

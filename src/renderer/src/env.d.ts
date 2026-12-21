@@ -383,6 +383,12 @@ interface EditorAPI {
   webViewToggleDevTools: () => Promise<void>
   webViewOpenExternal: (url?: string) => Promise<void>
   webViewReportPage: (info: { url?: string; title?: string }) => void
+
+  // Skills
+  skillsScan: () => Promise<import('../../shared/skillsTypes').SkillsScanResult>
+  skillsMarkReviewed: (realPath: string) => Promise<import('../../shared/skillsTypes').SkillActionResult>
+  skillsReveal: (realPath: string) => Promise<import('../../shared/skillsTypes').SkillActionResult>
+  onSkillsChanged: (cb: () => void) => () => void
 }
 
 interface ReleaseInfo {
@@ -593,6 +599,8 @@ interface SettingsAPI {
   resizeWindow: (height: number) => void
   getUpdatesConfig: () => Promise<{ notifyFrequency: 'never' | 'daily' | 'weekly' | 'monthly' }>
   saveUpdatesConfig: (config: { notifyFrequency: 'never' | 'daily' | 'weekly' | 'monthly' }) => Promise<void>
+  getSkillsConfig: () => Promise<import('../../shared/skillsTypes').SkillsConfig>
+  saveSkillsConfig: (config: import('../../shared/skillsTypes').SkillsConfig) => Promise<void>
   getSessionsConfig: () => Promise<SessionsConfig>
   saveSessionsConfig: (config: SessionsConfig) => Promise<void>
   getRemoteConfig: () => Promise<RemoteConfig>

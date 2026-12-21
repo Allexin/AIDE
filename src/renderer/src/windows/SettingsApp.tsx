@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { SettingsField } from '../../../shared/settingsTypes'
+import type { SkillsConfig } from '../../../shared/skillsTypes'
 import { maskEmails } from '../../../shared/emailMask'
 import { FEATURE_LABEL, FEATURE_NAMES, describeFeatureValue, resolveFeature, withFeatureChoice, type FeatureName, type FeatureSettings } from '../../../shared/features'
 import { isValidRemotePeerPin, type RemoteInboundPeerInfo, type RemoteOutboundPeerInfo } from '../../../shared/remotePeers'
+import { DEFAULT_STALE_DAYS, MAX_STALE_DAYS, parseStaleDaysInput } from '../components/layout/staleSkillsLogic'
 
 interface EditorSettingsConfig {
   swapPanelsOnFocus: boolean
@@ -706,6 +708,8 @@ export default function SettingsApp(): React.ReactElement {
   const [reasoning, setReasoning] = useState<ReasoningConfig>({ showPanel: false })
   const [privacy, setPrivacy] = useState<PrivacyConfig>({ maskEmails: false, viewerPagesStayInProject: false, viewerPagesNetwork: true })
   const [updates, setUpdates] = useState<UpdatesConfig>({ notifyFrequency: 'daily' })
+  const [skills, setSkills] = useState<SkillsConfig>({ staleDays: DEFAULT_STALE_DAYS })
+  const [staleDaysInput, setStaleDaysInput] = useState(String(DEFAULT_STALE_DAYS))
   const [sessions, setSessions] = useState<SessionsConfig>({ maxSessionsInPicker: 20, maxRecentProjects: 20 })
   const [remote, setRemote] = useState<RemoteConfig>({ enabled: false, remoteHost: '', buttonSize: 'medium', buttonRows: [] })
   const [initialRemoteEnabled, setInitialRemoteEnabled] = useState(false)
@@ -726,6 +730,10 @@ export default function SettingsApp(): React.ReactElement {
     window.settingsApi.getWorkInstruction().then(setWorkInstruction)
     window.settingsApi.getFeatures().then(setFeatures)
     window.settingsApi.getUpdatesConfig().then(setUpdates)
+    window.settingsApi.getSkillsConfig().then((cfg) => {
+      setSkills(cfg)
+      setStaleDaysInput(String(cfg.staleDays))
+    })
     window.settingsApi.getSessionsConfig().then(setSessions)
     window.settingsApi.getRemoteConfig().then((cfg) => {
       setRemote(cfg)
@@ -749,12 +757,19 @@ export default function SettingsApp(): React.ReactElement {
   }, [])
 
   const handleSave = async (): Promise<void> => {
+    const nextSkills: SkillsConfig = {
+      staleDays: parseStaleDaysInput(staleDaysInput, skills.staleDays)
+    }
+    setSkills(nextSkills)
+    setStaleDaysInput(String(nextSkills.staleDays))
+
     const saves: Promise<void>[] = [
       window.settingsApi.saveEditorConfig(editorSettings),
       window.settingsApi.saveReasoningConfig(reasoning),
       window.settingsApi.savePrivacyConfig(privacy),
       window.settingsApi.saveWorkInstruction(workInstruction.override),
       window.settingsApi.saveUpdatesConfig(updates),
+      window.settingsApi.saveSkillsConfig(nextSkills),
       window.settingsApi.saveSessionsConfig(sessions),
       window.settingsApi.saveRemoteConfig(remote)
     ]
@@ -925,6 +940,45 @@ export default function SettingsApp(): React.ReactElement {
                 </select>
                 <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
                   Updates are always checked daily. This controls how often a notification dialog appears.
+                </p>
+              </div>
+            </fieldset>
+
+            <fieldset style={fieldsetStyle}>
+              <legend style={legendStyle}>Skills</legend>
+              <div style={{ marginBottom: 4 }}>
+                <label
+                  htmlFor="settings-skills-stale-days"
+                  style={{ display: 'block', marginBottom: 4, color: '#999', fontSize: 12 }}
+                >
+                  Warn when a skill has not been updated for (days)
+                </label>
+                <input
+                  id="settings-skills-stale-days"
+                  type="number"
+                  min={0}
+                  max={MAX_STALE_DAYS}
+                  step={1}
+                  value={staleDaysInput}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setStaleDaysInput(raw)
+                    if (raw.trim() !== '') {
+                      const parsed = Number(raw)
+                      if (Number.isFinite(parsed) && parsed >= 0) {
+                        setSkills({ staleDays: Math.min(MAX_STALE_DAYS, Math.floor(parsed)) })
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    const normalized = parseStaleDaysInput(staleDaysInput, skills.staleDays)
+                    setSkills({ staleDays: normalized })
+                    setStaleDaysInput(String(normalized))
+                  }}
+                  style={{ ...inputStyle, width: 140 }}
+                />
+                <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+                  Skills older than this show a warning in the status bar. Set to 0 to disable.
                 </p>
               </div>
             </fieldset>

@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { SettingsField } from '../shared/settingsTypes'
 import type { FeatureLayer } from '../shared/features'
+import type { SkillsConfig } from '../shared/skillsTypes'
 import type {
   RemoteInboundPeerInfo,
   RemoteOutboundPeerInfo,
@@ -13,6 +14,7 @@ import type {
 
 export type {
   SettingsField,
+  SkillsConfig,
   RemoteOutboundPeerInfo,
   RemoteInboundPeerInfo,
   RemotePeersListResult,
@@ -103,6 +105,8 @@ export interface SettingsAPI {
   resizeWindow: (height: number) => void
   getUpdatesConfig: () => Promise<UpdatesConfig>
   saveUpdatesConfig: (config: UpdatesConfig) => Promise<void>
+  getSkillsConfig: () => Promise<SkillsConfig>
+  saveSkillsConfig: (config: SkillsConfig) => Promise<void>
   getSessionsConfig: () => Promise<SessionsConfig>
   saveSessionsConfig: (config: SessionsConfig) => Promise<void>
   getRemoteConfig: () => Promise<RemoteConfig>
@@ -135,6 +139,8 @@ const settingsApi: SettingsAPI = {
   resizeWindow: (height) => ipcRenderer.send('settings:resize', height),
   getUpdatesConfig: () => ipcRenderer.invoke('settings:get-updates'),
   saveUpdatesConfig: (config) => ipcRenderer.invoke('settings:save-updates', config),
+  getSkillsConfig: () => ipcRenderer.invoke('settings:get-skills'),
+  saveSkillsConfig: (config) => ipcRenderer.invoke('settings:save-skills', config),
   getSessionsConfig: () => ipcRenderer.invoke('settings:get-sessions'),
   saveSessionsConfig: (config) => ipcRenderer.invoke('settings:save-sessions', config),
   getRemoteConfig: () => ipcRenderer.invoke('settings:get-remote'),

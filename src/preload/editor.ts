@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { SkillActionResult, SkillsScanResult } from '../shared/skillsTypes'
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 export type GalleryMode = 'hidden' | 'shown' | 'auto'
@@ -295,6 +296,12 @@ export interface EditorAPI {
   webViewToggleDevTools: () => Promise<void>
   webViewOpenExternal: (url?: string) => Promise<void>
   webViewReportPage: (info: { url?: string; title?: string }) => void
+
+  // Skills
+  skillsScan: () => Promise<SkillsScanResult>
+  skillsMarkReviewed: (realPath: string) => Promise<SkillActionResult>
+  skillsReveal: (realPath: string) => Promise<SkillActionResult>
+  onSkillsChanged: (cb: () => void) => () => void
 }
 
 interface ReleaseInfo {
@@ -679,7 +686,17 @@ const editorApi: EditorAPI = {
   webViewClose: () => ipcRenderer.invoke('webview:close'),
   webViewToggleDevTools: () => ipcRenderer.invoke('webview:toggle-devtools'),
   webViewOpenExternal: (url) => ipcRenderer.invoke('webview:open-external', url),
-  webViewReportPage: (info) => ipcRenderer.send('webview:report-page', info)
+  webViewReportPage: (info) => ipcRenderer.send('webview:report-page', info),
+
+  // Skills
+  skillsScan: () => ipcRenderer.invoke('skills:scan'),
+  skillsMarkReviewed: (realPath) => ipcRenderer.invoke('skills:mark-reviewed', realPath),
+  skillsReveal: (realPath) => ipcRenderer.invoke('skills:reveal', realPath),
+  onSkillsChanged: (cb) => {
+    const handler = (): void => cb()
+    ipcRenderer.on('skills:changed', handler)
+    return () => ipcRenderer.removeListener('skills:changed', handler)
+  }
 }
 
 contextBridge.exposeInMainWorld('editorApi', editorApi)
