@@ -251,6 +251,50 @@ describe('plan edits', () => {
     expect(converted.tasks[1].milestone).toBeUndefined()
     expect(converted.tasks[1].machine).toBe('feature')
   })
+
+  it('inherits spec on split unless overridden, echoes replacedAcceptance, and warns only when children drop acceptance', () => {
+    const base = newPlan({
+      id: 'car',
+      title: 'Car',
+      spec: 'docs/car.md',
+      tasks: [
+        {
+          id: 'cabin',
+          title: 'Cabin slice',
+          phase: 'Cabin',
+          spec: 'docs/car.md#cabin',
+          acceptance: ['Driver can sit comfortably', 'Seatbelts latch'],
+          milestone: true
+        }
+      ]
+    })
+
+    // Splitting while dropping all acceptance emits both replacedAcceptance and a warning.
+    const dropped = applyOps(base, [{
+      op: 'split',
+      id: 'cabin',
+      into: [
+        { id: 'dash', title: 'Dashboard', machine: 'feature' },
+        { id: 'wheel', title: 'Steering wheel', spec: 'docs/car.md#steering', machine: 'feature', after: ['dash'] }
+      ]
+    }])
+    expect(dropped.plan.tasks[0].spec).toBe('docs/car.md#cabin')
+    expect(dropped.plan.tasks[1].spec).toBe('docs/car.md#steering')
+    expect(dropped.replacedAcceptance).toEqual([{ id: 'cabin', acceptance: ['Driver can sit comfortably', 'Seatbelts latch'] }])
+    expect(dropped.warnings).toHaveLength(1)
+    expect(dropped.warnings[0]).toContain('Driver can sit comfortably')
+
+    // Splitting with child acceptance still echoes replacedAcceptance for verification but emits no warning.
+    const preserved = applyOps(base, [{
+      op: 'split',
+      id: 'cabin',
+      into: [
+        { id: 'seats', title: 'Seats & belts', machine: 'feature', acceptance: ['Driver can sit comfortably', 'Seatbelts latch'] }
+      ]
+    }])
+    expect(preserved.replacedAcceptance).toEqual([{ id: 'cabin', acceptance: ['Driver can sit comfortably', 'Seatbelts latch'] }])
+    expect(preserved.warnings).toEqual([])
+  })
 })
 
 describe('what comes next', () => {

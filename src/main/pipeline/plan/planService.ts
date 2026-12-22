@@ -12,7 +12,7 @@ import { outputContract, invalidOutputPrompt } from '../engine/context'
 import { validateAgainstSchema } from '../engine/schema'
 import { clip, pipelineEvents } from '../events'
 import type { PipelineManager } from '../manager'
-import { applyOps, markDone, newPlan, nextTask, planDetail, planOutline, type PlanOp } from './planFile'
+import { applyOps, markDone, newPlan, nextTask, planDetail, planOutline, type PlanOp, type ReplacedAcceptance } from './planFile'
 import { PlanStore } from './planStore'
 import { rootSetup, type GitSetup } from '../gitConfig'
 import { journalCommitsText, skippedLabel } from '../../../shared/pipelineCommits'
@@ -93,7 +93,7 @@ const JOURNAL_FOR_VIEW = 200
 export const ORCHESTRATOR_ROLE = [
   'You are the Orchestrator of a plan in AIDE. You wake when a step of the plan ends, in a new session, with no memory of earlier calls; what you need is below, and you may read the project\'s files (the specs the tasks point at) to judge.',
   'You decide one thing: whether the plan can go on to its next task now. Answer "next" to start it, or "wake" to hand over to the Strategist, the agent that owns the plan.',
-  'Judge the step against the whole plan, not only the next task: did it meet its acceptance, does what it did or found change what a later task relies on, do the follow-ups show a recurring problem. Tasks marked [milestone] in the plan outline are unexpanded future slices; do not treat their lack of a machine or leaf-level detail as a plan error (AIDE automatically holds for the Strategist when a milestone becomes next).',
+  'Judge the step against the whole plan, not only the next task: did it meet its acceptance, does what it did or found change what a later task relies on, do the follow-ups show a recurring problem. If a required behavior or acceptance criterion from the task or plan spec was silently omitted, stubbed, or left uncovered by any remaining task or milestone, wake the Strategist. Tasks marked [milestone] in the plan outline are unexpanded future slices; do not treat their lack of a machine or leaf-level detail as a plan error (AIDE automatically holds for the Strategist when a milestone becomes next).',
   'You do not change the plan and you do not edit files. If you think the plan should change, answer "wake" and say what you propose in "proposal". If a completed step reveals a structural mismatch between codebase reality (ground truth) and the remaining tasks of the active slice or the spec, do not try to force stale tasks through via workarounds in "handoff" — answer "wake" and propose regenerating the remaining tail of the slice from ground truth. The checks and reviewers inside the step already did their work; do not repeat them. When you are in doubt, wake the Strategist: a needless wake costs little, a wrong step costs a lot.',
   'For "next", fill "params" for the machine that does the task (what the plan leaves open), and put what the next step must know from this one in "handoff"; it is your only way to pass anything on. For "wake", set every param to null.'
 ].join('\n\n')
@@ -111,7 +111,7 @@ export const PERSISTENT_ORCHESTRATOR_ROLE = [
   'You never edit files, never modify the plan (propose plan changes in "proposal" and wake/escalate), and never stop a run (if a run should stop, escalate and say so in "proposal").',
   'On every turn, the user message specifies the current turn type ("between-task decision" vs "escalation inside a step"), the allowed actions, and the current output JSON schema, which take precedence over any previous turn\'s task or schema.',
   'Tasks marked [milestone] in the plan outline are unexpanded future slices; do not treat their lack of a machine or leaf-level detail as a plan error (AIDE automatically holds for the Strategist when a milestone becomes next). If a completed step or an escalation reveals a structural mismatch between codebase reality (ground truth) and the remaining tasks of the active slice or the spec, do not try to force stale tasks through via workarounds in "handoff" or "retry" text — answer "wake" or "escalate" and propose regenerating the remaining tail of the slice from ground truth.',
-  'For a between-task decision: decide whether the plan can go on to its next task now ("next") or hand over to the Strategist ("wake"). Judge the step against the whole plan, not only the next task: did it meet its acceptance, does what it did or found change what a later task relies on, do the follow-ups show a recurring problem. Checks and reviewers inside the step already did their work; do not repeat them. For "next", fill "params" for the machine (what the plan leaves open) and put what the next step must know in "handoff". For "wake", set every param to null. When in doubt, wake the Strategist.',
+  'For a between-task decision: decide whether the plan can go on to its next task now ("next") or hand over to the Strategist ("wake"). Judge the step against the whole plan, not only the next task: did it meet its acceptance, does what it did or found change what a later task relies on, do the follow-ups show a recurring problem. If a required behavior or acceptance criterion from the task or plan spec was silently omitted, stubbed, or left uncovered by any remaining task or milestone, wake the Strategist. Checks and reviewers inside the step already did their work; do not repeat them. For "next", fill "params" for the machine (what the plan leaves open) and put what the next step must know in "handoff". For "wake", set every param to null. When in doubt, wake the Strategist.',
   'For an escalation inside a step: answer it yourself ("answer") when the plan, the task\'s spec and acceptance, and this plan\'s instructions decide it; otherwise pass it to the Strategist ("escalate"). With "answer", choose one of the allowed actions and write in "text" what every later step of the run reads. For a retry of a step, "text" is the instruction the step works by: concrete, within the task, never giving the step a way out ("if you cannot, report it"). When in doubt, escalate.',
   'On every turn, rewrite "shiftNote" from scratch (concise <= 800 characters, 3-5 short facts covering key codebase/spec observations, unresolved risks, and non-obvious decisions in this shift; never append blindly).'
 ].join('\n\n')
@@ -294,6 +294,45 @@ function deepEqual(a: unknown, b: unknown): boolean {
 
 function sameFixedParams(a: Record<string, unknown> | undefined, b: Record<string, unknown> | undefined): boolean {
   return deepEqual(a ?? {}, b ?? {})
+}
+
+const MAX_FOLLOWUPS_IN_HOLD = 5
+
+function milestoneHoldReason(plan: PlanFile, task: PlanTask): string {
+  const parts: string[] = [`Milestone "${task.id}" (${task.title}) reached.`]
+  if (task.spec && plan.spec && task.spec !== plan.spec) {
+    parts.push(`Spec: ${task.spec} (plan spec: ${plan.spec}).`)
+  } else if (task.spec || plan.spec) {
+    parts.push(`Spec: ${task.spec ?? plan.spec}.`)
+  }
+  if (task.acceptance?.length) {
+    parts.push(`Acceptance to preserve across split: ${task.acceptance.join('; ')}.`)
+  }
+  if (plan.followups.length) {
+    const shown = plan.followups.slice(0, MAX_FOLLOWUPS_IN_HOLD).map((f) => `${f.id} (${f.from}): ${f.text}`).join(' | ')
+    const extra = plan.followups.length > MAX_FOLLOWUPS_IN_HOLD ? ` (+${plan.followups.length - MAX_FOLLOWUPS_IN_HOLD} more)` : ''
+    parts.push(`Open follow-ups to triage (${plan.followups.length}): ${shown}${extra}.`)
+  }
+  parts.push('Inspect the current codebase (ground truth), verify every milestone acceptance item and open follow-up is accounted for, expand this milestone into concrete tasks with plan_edit (op "split") — or update/drop it — then call plan_run.')
+  return parts.join(' ')
+}
+
+function finishedHoldReason(plan: PlanFile): string {
+  const parts: string[] = ['Every task of the plan is done or dropped.']
+  if (plan.followups.length) {
+    parts.push(`${plan.followups.length} open follow-up${plan.followups.length === 1 ? '' : 's'} remain untriaged.`)
+  }
+  if (plan.spec) {
+    parts.push(`Verify end-to-end coverage against ${plan.spec} if a final spec audit has not yet run.`)
+  }
+  return parts.join(' ')
+}
+
+export interface PlanEditResult {
+  revision: number
+  changed: PlanTask[]
+  replacedAcceptance?: ReplacedAcceptance[]
+  warnings?: string[]
 }
 
 export class PlanRevisionConflictError extends Error {
@@ -572,7 +611,7 @@ export class PlanService extends EventEmitter {
     return run && !run.isFinal() && run.state.planTask?.plan === planId ? run.state.planTask.task : null
   }
 
-  edit(projectPath: string, planId: string | undefined, baseRevision: number, ops: PlanOp[], by: 'strategist' | 'user' = 'strategist'): { revision: number; changed: PlanTask[] } {
+  edit(projectPath: string, planId: string | undefined, baseRevision: number, ops: PlanOp[], by: 'strategist' | 'user' = 'strategist'): PlanEditResult {
     const id = this.resolveId(projectPath, planId)
     const store = this.store(projectPath)
     const plan = store.read(id)
@@ -583,7 +622,7 @@ export class PlanService extends EventEmitter {
         plan.revision
       )
     }
-    const { plan: edited, changed } = applyOps(plan, ops, this.lockedTask(projectPath, id))
+    const { plan: edited, changed, replacedAcceptance, warnings } = applyOps(plan, ops, this.lockedTask(projectPath, id))
     if (ops.some((op) => op.op === 'set' && op.orchestrator !== undefined) && edited.orchestrator?.cli) {
       const cliErr = this.manager.checkHeadlessCli(edited.orchestrator.cli)
       if (cliErr) throw new Error(cliErr)
@@ -592,7 +631,12 @@ export class PlanService extends EventEmitter {
     store.write(edited)
     store.appendJournal(id, { kind: 'note', at: new Date().toISOString(), text: `Revision ${edited.revision} by the ${by}: ${ops.map((op) => op.op).join(', ')}` })
     this.emit('changed', projectPath)
-    return { revision: edited.revision, changed: edited.tasks.filter((t) => changed.includes(t.id)) }
+    return {
+      revision: edited.revision,
+      changed: edited.tasks.filter((t) => changed.includes(t.id)),
+      ...(replacedAcceptance.length ? { replacedAcceptance } : {}),
+      ...(warnings.length ? { warnings } : {})
+    }
   }
 
   activate(projectPath: string, planId: string): void {
@@ -915,12 +959,12 @@ export class PlanService extends EventEmitter {
         }
         store.write({ ...plan, state: 'done' })
         this.releaseOp(projectPath, slot, true)
-        this.hold(projectPath, id, 'finished', 'Every task of the plan is done or dropped.', { status: 'finished' })
+        this.hold(projectPath, id, 'finished', finishedHoldReason(plan), { status: 'finished' })
         return
       }
       if (next.milestone) {
         this.releaseOp(projectPath, slot, true)
-        this.hold(projectPath, id, 'milestone', `Milestone "${next.id}" (${next.title}) reached. Inspect the current codebase (ground truth), expand this milestone into concrete tasks with plan_edit (op "split") — or update/drop it — then call plan_run.`, { task: next.id })
+        this.hold(projectPath, id, 'milestone', milestoneHoldReason(plan, next), { task: next.id })
         return
       }
       if (!next.machine) { this.releaseOp(projectPath, slot, true); this.hold(projectPath, id, 'no_machine', `Task "${next.id}" has no machine.`, { task: next.id }); return }

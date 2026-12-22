@@ -79,26 +79,46 @@ planning, leave that mode, then call `plan_create`.
 ### Rolling-horizon planning (for larger work)
 
 For multi-phase or larger work, avoid planning dozens of fragile leaf tasks up
-front. Use a top-down rolling-horizon workflow:
+front. Defer **implementation breakdown** (HOW), not **product requirements**
+(WHAT). Use a top-down rolling-horizon workflow:
 
-1. **Stable spec with `Non-Goals` and coarse slices**: write a top-level `spec`
-   document covering the overall goal, acceptance criteria, explicit
-   `Non-Goals` (what stays out of scope), and coarse vertical slices.
-2. **Concrete active slice + future milestones**: expand only the active slice
-   into 3–5 concrete tasks (`machine`, `spec`, `acceptance`). Represent future
-   slices as `milestone: true` tasks (no `machine` or `params`) chained via
-   `after`.
-3. **Ground-truth inspection before `split`**: when `plan_attention` kind
-   `milestone` arrives, read the actual codebase state (files, interfaces,
-   tests, and `followups`), update the spec if reality diverged, expand the
-   milestone with `plan_edit` op `split` (downstream `after` references rewire
-   automatically to the last generated child), and resume with `plan_run`.
+1. **Stable spec with Requirements Ledger, `Non-Goals`, and vertical slices**:
+   write a top-level `spec` document containing:
+   - a compact numbered **Requirements Checklist** (`REQ-1`, `REQ-2`, …) of
+     concrete capabilities and user-visible outcomes (so essential details are
+     fixed up front without freezing fragile file-level tasks),
+   - explicit **`Non-Goals`** (what stays out of scope), and
+   - coarse **vertical slices** (end-to-end user scenarios, not isolated
+     horizontal layers).
+2. **Concrete active slice + vertical milestones + final `spec-audit` milestone**:
+   expand only the active slice into 3–5 concrete tasks (`machine`, `spec`,
+   `acceptance`). Represent future slices as `milestone: true` tasks (no
+   `machine` or `params`) chained via `after`, giving each milestone observable
+   vertical `acceptance` criteria tied to the spec's `REQ-*` items. End
+   multi-slice plans with a final `spec-audit` milestone (or `checkpoint: true`
+   audit task) dedicated to end-to-end spec coverage verification.
+3. **Ground-truth inspection & acceptance conservation before `split`**: when
+   `plan_attention` kind `milestone` arrives (which includes the milestone's
+   `spec`, `acceptance`, and any open `followups`), read the actual codebase
+   state, triage open `followups`, update the spec if reality diverged, and
+   expand the milestone with `plan_edit` op `split`. Ensure every milestone
+   `acceptance` item is preserved across the expanded child tasks (or explicitly
+   deferred to a follow-on milestone / dropped with a reason). `split` inherits
+   `phase` and `spec` (unless overridden), rewires downstream `after` references
+   to the last child, and echoes `replacedAcceptance` (plus a warning if no
+   child specifies `acceptance`). Then resume with `plan_run`.
 4. **Refusal → Regenerate tail**: if a step reports `plan_wrong` / `blocked`
    due to a structural mismatch, or the Orchestrator wakes you because codebase
-   reality diverged from the remaining slice, do not patch stale tasks one by
-   one. Regenerate the remaining tail of the active slice atomically in a single
-   `plan_edit` batch (`drop` stale pending tasks with a reason + `add`/`split`
-   fresh tasks grounded in current code).
+   reality diverged from the remaining slice (or omitted a required spec
+   behavior), do not patch stale tasks one by one. Regenerate the remaining tail
+   of the active slice atomically in a single `plan_edit` batch (`drop` stale
+   pending tasks with a reason + `add`/`split` fresh tasks grounded in current
+   code).
+5. **Final Spec Coverage Audit**: at the closing `spec-audit` milestone, use a
+   fresh read-only check comparing every `REQ-*` and `Non-Goal` in the top-level
+   `spec` against the real codebase, UI, and tests (plus any remaining
+   `followups`). Expand any discovered gaps into concrete tasks before letting
+   the plan finish.
 
 ### The Orchestrator's prompt
 
@@ -197,10 +217,12 @@ unexpanded slice is ready to inspect and expand), `run_failed`, `checkpoint`,
 `plan_edit` with `baseRevision` and `ops`: `add`, `update`, `move`, `split`, `drop`,
 `set`, `dismiss`. A batch is validated at once and applied all or nothing, so
 errors come back in the call. You can edit at any time; only the task a running
-step works on is locked. `split` gives every new task the dependencies of the one
-it replaces, besides its own `after`, and rewires downstream dependants to the
-last child; it does not copy `milestone: true` to children unless a child sets
-it explicitly (for example, concrete tasks plus a remaining follow-on
+step works on is locked. `split` gives every new task the parent's `phase`,
+`spec` (unless overridden), and dependencies (besides its own `after`), rewires
+downstream dependants to the last child, and echoes `replacedAcceptance` (plus a
+warning if none of the new tasks set `acceptance`) when replacing a task that
+had `acceptance`; it does not copy `milestone: true` to children unless a child
+sets it explicitly (for example, concrete tasks plus a remaining follow-on
 milestone). To turn a milestone into a single concrete task, use `update` to
 clear `milestone: null` and set `machine`. Read with `plan_status` first:
 `plan_get` with a `taskId` when you need more. The whole plan stays in your

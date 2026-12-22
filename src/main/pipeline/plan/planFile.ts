@@ -179,15 +179,29 @@ function requireIndex(tasks: PlanTask[], id: string): number {
   return index
 }
 
+export interface ReplacedAcceptance {
+  id: string
+  acceptance: string[]
+}
+
+export interface ApplyOpsResult {
+  plan: PlanFile
+  changed: string[]
+  replacedAcceptance: ReplacedAcceptance[]
+  warnings: string[]
+}
+
 /**
  * Apply a batch of operations and return the new plan with the ids of the tasks
  * they changed; the input is not modified. All or nothing: throws on the first
  * bad operation or when the result is not a valid plan. `locked` is the task a
  * running step works on: it cannot be changed.
  */
-export function applyOps(plan: PlanFile, ops: PlanOp[], locked: string | null = null): { plan: PlanFile; changed: string[] } {
+export function applyOps(plan: PlanFile, ops: PlanOp[], locked: string | null = null): ApplyOpsResult {
   const next: PlanFile = JSON.parse(JSON.stringify(plan)) as PlanFile
   const changed = new Set<string>()
+  const replacedAcceptance: ReplacedAcceptance[] = []
+  const warnings: string[] = []
   const guard = (id: string): void => {
     if (id === locked) throw new Error(`Task "${id}" is running; change it after the step ends, or pause or stop the run first.`)
   }
@@ -222,11 +236,27 @@ export function applyOps(plan: PlanFile, ops: PlanOp[], locked: string | null = 
         const index = requireIndex(next.tasks, op.id)
         if (!Array.isArray(op.into) || op.into.length === 0) throw new Error(`split of "${op.id}" needs "into".`)
         const parent = next.tasks[index]
-        // Every part waits for what the task waited for, besides what it names itself.
+        // Every part waits for what the task waited for, besides what it names itself,
+        // and inherits phase and spec unless overridden.
         const parts = op.into.map((part) => {
           const after = [...new Set([...(parent.after ?? []), ...(part.after ?? [])])]
-          return { status: 'pending', ...(parent.phase ? { phase: parent.phase } : {}), ...part, ...(after.length ? { after } : {}) } as PlanTask
+          return {
+            status: 'pending',
+            ...part,
+            ...(part.phase === undefined && parent.phase ? { phase: parent.phase } : {}),
+            ...(part.spec === undefined && parent.spec ? { spec: parent.spec } : {}),
+            ...(after.length ? { after } : {})
+          } as PlanTask
         })
+        if (parent.acceptance?.length) {
+          replacedAcceptance.push({ id: parent.id, acceptance: [...parent.acceptance] })
+          if (parts.every((part) => !part.acceptance?.length)) {
+            warnings.push(
+              `Split of "${parent.id}" replaced acceptance criteria (${parent.acceptance.join('; ')}) ` +
+              `but none of the new tasks specify "acceptance"; verify no requirements were dropped.`
+            )
+          }
+        }
         next.tasks.splice(index, 1, ...parts)
         const last = parts[parts.length - 1].id
         for (const task of next.tasks) if (task.after?.includes(op.id)) task.after = task.after.map((dep) => (dep === op.id ? last : dep))
@@ -259,7 +289,7 @@ export function applyOps(plan: PlanFile, ops: PlanOp[], locked: string | null = 
   }
   const problems = planProblems(next)
   if (problems.length) throw new Error(`The edit would make the plan invalid:\n- ${problems.join('\n- ')}`)
-  return { plan: next, changed: [...changed] }
+  return { plan: next, changed: [...changed], replacedAcceptance, warnings }
 }
 
 /** The first pending task, in file order, whose dependencies are all done or dropped. */

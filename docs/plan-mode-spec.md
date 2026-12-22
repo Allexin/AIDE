@@ -113,7 +113,7 @@ once (unique ids, known dependencies, no cycles), so there is no separate valida
 | `add` | Add a task, optionally `before` another |
 | `update` | Change fields of a task, including its status |
 | `move` | Change a task's position |
-| `split` | Replace a task with several; each inherits its dependencies besides its own `after`, its dependants wait for the last one. Does not copy `milestone: true` to children unless a child sets it explicitly |
+| `split` | Replace a task with several; each inherits its `phase`, `spec` (unless overridden), and dependencies besides its own `after`, and its dependants wait for the last one. Does not copy `milestone: true` to children unless a child sets it explicitly. Returns `replacedAcceptance` (and a warning if no child sets `acceptance`) when replacing a task that had `acceptance` |
 | `drop` | Set `dropped` with a reason |
 | `set` | Change `title`, `goal`, `spec`, `orchestrator` |
 | `dismiss` | Remove a follow-up |
@@ -172,20 +172,29 @@ before.
 Plans support rolling-horizon hierarchical planning (`docs/rolling-horizon-planning-spec.md`) on top
 of the flat ordered `tasks[]` array without changing pipeline machines or `ENGINE_VERSION`:
 
-1. **Stable top-level `spec`**: capture the overall goal, acceptance criteria, explicit `Non-Goals`,
-   and coarse vertical slices.
-2. **Concrete active slice + future milestones**: expand only the currently active slice into 3–5
-   concrete tasks (`machine`, `spec`, `acceptance`) and represent future slices as `milestone: true`
-   placeholders chained via `after`.
-3. **Ground-truth expansion**: when autopilot reaches a milestone, AIDE holds with non-quiet
-   `plan_attention` kind `milestone` without invoking the Orchestrator. The Strategist inspects the
-   real codebase state, updates the spec if needed, expands the milestone via `plan_edit` (`split`),
-   and resumes with `plan_run`.
+1. **Stable top-level `spec` with Requirements Ledger**: capture the overall goal, a compact numbered
+   requirements/capabilities checklist (`REQ-*`), explicit `Non-Goals`, and coarse vertical slices
+   (defer implementation breakdown, not product requirements).
+2. **Concrete active slice + vertical milestones + final `spec-audit` milestone**: expand only the
+   currently active slice into 3–5 concrete tasks (`machine`, `spec`, `acceptance`), represent future
+   slices as `milestone: true` placeholders with observable vertical `acceptance` chained via
+   `after`, and end multi-slice plans with a closing `spec-audit` milestone to check full spec
+   coverage with fresh eyes.
+3. **Ground-truth expansion & acceptance conservation**: when autopilot reaches a milestone, AIDE
+   holds with non-quiet `plan_attention` kind `milestone` (surfacing the milestone's `spec`,
+   `acceptance`, and open `followups`) without invoking the Orchestrator. The Strategist inspects the
+   real codebase state, triages `followups`, updates the spec if needed, expands the milestone via
+   `plan_edit` (`split`) preserving every acceptance item (`split` inherits `spec` and echoes
+   `replacedAcceptance` / warns if children omit `acceptance`), and resumes with `plan_run`.
 4. **Refusal → Regenerate tail**: the Orchestrator role instructs it not to treat `[milestone]`
-   entries as missing `machine`, and to `wake` / `escalate` instead of forcing workarounds when
+   entries as missing `machine`, to `wake` if a required behavior or spec criterion was silently
+   omitted/stubbed or left uncovered, and to `wake` / `escalate` instead of forcing workarounds when
    codebase reality contradicts the remaining tasks of the active slice. On structural refusal
    (`plan_wrong` / `blocked`) or mismatch wake, the Strategist regenerates the remaining tail of
    the slice atomically (`drop` stale pending tasks + `add`/`split` fresh tasks).
+5. **Final coverage & follow-up check**: when the last task finishes, the `finished` hold reason
+   surfaces any untriaged open `followups` and reminds to verify end-to-end coverage against
+   `plan.spec` if a final spec audit has not yet run.
 
 ### The Orchestrator's call
 

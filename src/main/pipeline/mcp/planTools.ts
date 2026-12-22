@@ -66,7 +66,7 @@ const OPS_SCHEMA = {
       task: { ...TASK_SCHEMA, description: 'add: the new task.' },
       before: { type: 'string', description: 'add, move: the task to go before; the end when absent.' },
       fields: { type: 'object', description: 'update: fields to change, null removes one. Includes status: mark work done by hand this way.' },
-      into: { type: 'array', items: TASK_SCHEMA, description: 'split: the tasks that replace it; each inherits its dependencies (besides its own "after"), and tasks that waited for it wait for the last one.' },
+      into: { type: 'array', items: TASK_SCHEMA, description: 'split: the tasks that replace it; each inherits its phase, spec (unless overridden), and dependencies (besides its own "after"), and tasks that waited for it wait for the last one.' },
       reason: { type: 'string', description: 'drop: why.' },
       title: { type: 'string', description: 'set' },
       goal: { type: 'string', description: 'set' },

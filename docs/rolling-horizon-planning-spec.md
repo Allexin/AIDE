@@ -39,7 +39,7 @@ Validation rules in `taskProblems()`:
   - `pending`, `blocked`, and `dropped` are valid statuses.
 
 `applyOps()` behavior:
-- `split`: keeps existing behavior — copies `phase` and `after`, does **not** copy `milestone: true` to child tasks (unless a child explicitly sets `milestone: true`, e.g. splitting a large milestone into concrete tasks plus a remaining follow-on milestone), and rewrites downstream `after` references from the split milestone's `id` to the last generated child's `id`.
+- `split`: inherits `phase`, `spec` (unless overridden by the child), and `after`, does **not** copy `milestone: true` to child tasks (unless a child explicitly sets `milestone: true`, e.g. splitting a large milestone into concrete tasks plus a remaining follow-on milestone), and rewrites downstream `after` references from the split milestone's `id` to the last generated child's `id`. When splitting a task that defines `acceptance`, `applyOps()` / `PlanService.edit()` returns `replacedAcceptance` (`[{ id, acceptance }]`) and emits a non-blocking `warnings` entry if none of the generated child tasks define `acceptance`, preventing silent requirement drops across expansion.
 - `update`: clearing `milestone: null` and setting `machine` converts a milestone into a single concrete task cleanly.
 
 ### 3.2 `planOutline()` and `planDetail()` (`src/main/pipeline/plan/planFile.ts`)
@@ -84,9 +84,10 @@ Formatting and percentage helpers in `src/shared/plan.ts`:
 - Add `milestone: 'milestone reached'` to `SHIFT_RESET_LABELS`.
 - In `PlanService.decide()`:
   - Immediately after checking `!next` and **before** checking `!next.machine`, check `if (next.milestone)`:
-    - Release the operation slot and call `this.hold(projectPath, id, 'milestone', ..., { task: next.id })` with a clear message instructing the Strategist to inspect ground truth and expand the milestone via `plan_edit` (`split`) (or drop/update it), then call `plan_run`.
+    - Release the operation slot and call `this.hold(projectPath, id, 'milestone', milestoneHoldReason(plan, next), { task: next.id })`. The hold reason includes the milestone's `spec` (and plan `spec` if different), every milestone `acceptance` item to preserve across `split`, any open `followups` to triage (up to 5 inline, with `+N more` if overflow), and instructions to inspect ground truth and expand via `plan_edit` (`split`) (or update/drop it), then call `plan_run`.
     - Do **not** invoke the Orchestrator CLI.
     - Calling `this.hold(..., 'milestone', ...)` automatically resets any active persistent Orchestrator shift with `resetReason: 'milestone'` while preserving `lastShiftNote`.
+  - When `!next` and no open tasks remain (`finished` hold), `finishedHoldReason(plan)` preserves `'Every task of the plan is done or dropped.'` and appends counts of any untriaged open `followups` and a reminder to verify end-to-end coverage against `plan.spec` if a final spec audit has not yet run.
 - In `PlanService.afterStep()`:
   - When checking `maxUnreviewed` (`review_due`), check `const upcoming = nextTask(plan)`: if `upcoming && !upcoming.milestone && auto.unreviewed >= limit`, hold with `review_due`; if `upcoming?.milestone`, proceed to `startOrDeferDecide()` so `decide()` holds immediately with the more specific `milestone` attention. (Explicit `checkpoint: true` on the finished task still triggers `checkpoint` first.)
 - In `PlanService.checkLink()`:
@@ -98,9 +99,10 @@ Formatting and percentage helpers in `src/shared/plan.ts`:
 
 ### 3.5 Orchestrator Role Guidance (`src/main/pipeline/plan/planService.ts`)
 
-Update both `ORCHESTRATOR_ROLE` and `PERSISTENT_ORCHESTRATOR_ROLE` with two concise rules:
+Update both `ORCHESTRATOR_ROLE` and `PERSISTENT_ORCHESTRATOR_ROLE` with three concise rules:
 1. Tasks marked `[milestone]` in the plan outline are unexpanded future slices; do not treat their lack of `machine` or leaf-level detail as a plan error (AIDE automatically holds for the Strategist when a milestone becomes next).
 2. If a completed step or an escalation reveals a structural mismatch between codebase reality (ground truth) and the remaining tasks of the active slice or the spec, do **not** try to force stale tasks through via workarounds in `handoff` or `retry` text — answer `"wake"` / `"escalate"` and propose regenerating the remaining tail of the slice from ground truth.
+3. During between-task decisions, if a required behavior or acceptance criterion from the task or plan spec was silently omitted, stubbed, or left uncovered by any remaining task or milestone, wake the Strategist.
 
 ### 3.6 MCP Tool Schemas (`src/main/pipeline/mcp/planTools.ts`)
 

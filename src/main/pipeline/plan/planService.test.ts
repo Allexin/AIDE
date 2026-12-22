@@ -3745,6 +3745,74 @@ describe('rolling-horizon milestones', () => {
       expect(role).toMatch(/structural mismatch/i)
       expect(role).toMatch(/ground truth/i)
       expect(role).toMatch(/regenerat/i)
+      expect(role).toMatch(/silently omitted|stubbed/i)
     }
+  })
+
+  it('surfaces milestone spec, acceptance, and open follow-ups in milestone hold, echoes replacedAcceptance on edit, and reminds on finish', async () => {
+    const fx = fixture()
+    approvedPlan(fx, {
+      spec: 'docs/car-spec.md',
+      tasks: [
+        { id: 'chassis', title: 'Build chassis', machine: 'feature' },
+        {
+          id: 'cabin',
+          title: 'Cabin slice',
+          after: ['chassis'],
+          spec: 'docs/car-spec.md#cabin',
+          acceptance: ['Driver can sit comfortably', 'Seatbelts latch'],
+          milestone: true
+        }
+      ]
+    })
+
+    // Seed 6 open follow-ups on disk to verify inline summary + "+1 more" truncation.
+    const seeded = fx.file()
+    seeded.followups = Array.from({ length: 6 }, (_, i) => ({
+      id: `f${i + 1}`,
+      text: `Finding ${i + 1}`,
+      from: 'chassis',
+      at: '2026-12-22T00:00:00.000Z'
+    }))
+    writeFileSync(join(fx.dir, 'aide', 'plans', 'p.json'), JSON.stringify(seeded, null, 2) + '\n')
+
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'milestone')
+
+    const milestoneAttn = fx.plans.snapshot(fx.dir).autopilot?.attention
+    expect(milestoneAttn?.kind).toBe('milestone')
+    expect(milestoneAttn?.reason).toContain('Spec: docs/car-spec.md#cabin (plan spec: docs/car-spec.md).')
+    expect(milestoneAttn?.reason).toContain('Acceptance to preserve across split: Driver can sit comfortably; Seatbelts latch.')
+    expect(milestoneAttn?.reason).toContain('Open follow-ups to triage (6):')
+    expect(milestoneAttn?.reason).toContain('f1 (chassis): Finding 1')
+    expect(milestoneAttn?.reason).toContain('(+1 more)')
+
+    // Splitting without child acceptance surfaces both replacedAcceptance and warnings.
+    const splitRes = fx.plans.edit(fx.dir, 'p', fx.file().revision, [{
+      op: 'split',
+      id: 'cabin',
+      into: [{ id: 'seats', title: 'Install seats', machine: 'feature' }]
+    }])
+    expect(splitRes.replacedAcceptance).toEqual([{ id: 'cabin', acceptance: ['Driver can sit comfortably', 'Seatbelts latch'] }])
+    expect(splitRes.warnings).toHaveLength(1)
+    expect(splitRes.changed[0].spec).toBe('docs/car-spec.md#cabin')
+
+    // Ordinary non-split edit omits replacedAcceptance and warnings.
+    const updateRes = fx.plans.edit(fx.dir, 'p', fx.file().revision, [{
+      op: 'update',
+      id: 'seats',
+      fields: { acceptance: ['Driver can sit comfortably', 'Seatbelts latch'] }
+    }])
+    expect(updateRes.replacedAcceptance).toBeUndefined()
+    expect(updateRes.warnings).toBeUndefined()
+
+    // Finishing with open follow-ups and a plan spec surfaces both in the finished attention reason.
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'finished')
+
+    const finishAttn = fx.plans.snapshot(fx.dir).autopilot?.attention
+    expect(finishAttn?.reason).toContain('Every task of the plan is done or dropped.')
+    expect(finishAttn?.reason).toContain('6 open follow-ups remain untriaged.')
+    expect(finishAttn?.reason).toContain('Verify end-to-end coverage against docs/car-spec.md')
   })
 })
