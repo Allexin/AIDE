@@ -57,6 +57,7 @@ appImage:
   artifactName: AIDE-linux-x64-${version}.AppImage
 
 deb:
+  packageName: aide-editor
   artifactName: AIDE-linux-amd64-${version}.deb
 
 compression: maximum
