@@ -1,7 +1,7 @@
 import { existsSync } from 'fs'
 import { delimiter, join, posix } from 'path'
 import { homedir } from 'os'
-import { isExecutableFilePosix, stripTrailingPathSeparators } from '../../platform'
+import { isExecutableFilePosix, posixUserBinDirs, stripTrailingPathSeparators } from '../../platform'
 import type { HeadlessErrorCode, HeadlessResult, HeadlessRun, HeadlessRunOptions } from './types'
 import type { ProcessResult } from '../processRunner'
 
@@ -31,8 +31,8 @@ export function resolveExecutable(
   const sep = opts.pathDelimiter ?? delimiter
   const home = opts.homeDir ?? homedir()
   const isExecPosix = opts.isExecutablePosix ?? isExecutableFilePosix
-  const localBin = !isWindows && home.startsWith('/') ? posix.join(home, '.local', 'bin') : join(home, '.local', 'bin')
-  const dirs = [...(env.PATH ?? env.Path ?? '').split(sep), localBin]
+  const fallbackDirs = isWindows ? [join(home, '.local', 'bin')] : posixUserBinDirs(home, env, platform)
+  const dirs = [...(env.PATH ?? env.Path ?? '').split(sep), ...fallbackDirs]
   const seen = new Set<string>()
   for (const dir of dirs) {
     if (!dir) continue

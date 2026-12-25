@@ -32,7 +32,7 @@ import { featureRefusal, featureSaveRefusal, projectFeatures, readFeatureLayers,
 import { ALL_FEATURES_ON, parseFeatureLayer, type FeatureLayer, type FeatureName } from '../../shared/features'
 import type { AnswerAction, RunControl } from '../pipeline/viewService'
 import { orchestrators } from '../pipeline/orchestrators'
-import { osDisplayName } from '../platform'
+import { hydratePosixShellPath, isWindows, osDisplayName } from '../platform'
 import { runGitStatus } from '../filetree/gitStatus'
 import { searchProjectFileIndex } from '../filetree/fileIndex'
 import { startNativeDrag } from '../filetree/nativeDrag'
@@ -696,7 +696,13 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const tool = getToolById(toolId)
     if (!tool) return { ok: false, error: 'Unknown tool' }
     try {
-      const problem = tool.installProblem ? await tool.installProblem() : (await tool.isInstalled() ? null : 'Not found in PATH')
+      const checkProblem = async (): Promise<string | null> =>
+        tool.installProblem ? await tool.installProblem() : (await tool.isInstalled() ? null : 'Not found in PATH')
+      let problem = await checkProblem()
+      if (problem && !isWindows) {
+        const refreshed = await hydratePosixShellPath()
+        if (refreshed.updated) problem = await checkProblem()
+      }
       if (problem) return { ok: false, error: problem }
       const current = getActivatedTools()
       if (!current.includes(toolId)) {

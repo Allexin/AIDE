@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'fs'
 import { delimiter, dirname, join } from 'path'
 import { homedir } from 'os'
 import { runProcess } from '../processRunner'
-import { classifyFailure, isClassifiedFailure, failedRun, parseFinalJson, parseJsonLine, processError, promptWithRoleAndSchema, resolveExecutable } from './common'
+import { classifyFailure, isClassifiedFailure, failedRun, parseFinalJson, parseJsonLine, processError, promptWithRoleAndSchema, resolveExecutable, type ResolveExecutableOptions } from './common'
 import { openCodePartBlocks } from '../../pty/cliTools/openCodeParts'
 import { readOpenCodeRetry, readOpenCodeRunCost, readOpenCodeRunModels, type OpenCodeRetry } from '../../pty/cliTools/openCodeScanner'
 import type { HeadlessCapability, HeadlessResult, HeadlessRunOptions, HeadlessRun, ResultTool } from './types'
@@ -50,20 +50,28 @@ const READ_ONLY_AGENT_CONFIG = {
 // ── Executable and version ────────────────────────────────────────────────────
 
 /**
- * The native opencode executable. npm installs put only a `.cmd` shim on PATH
- * (which needs a shell); the shim names the real binary, which is used instead.
+ * The native opencode executable (`opencode`, falling back to `opencode2`).
+ * npm installs on Windows put only a `.cmd` shim on PATH (which needs a shell);
+ * the shim names the real binary, which is used instead.
  */
-export function resolveOpenCodeExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
-  const direct = resolveExecutable('opencode', env)
-  if (direct || process.platform !== 'win32') return direct
-  for (const dir of (env.PATH ?? env.Path ?? '').split(delimiter)) {
-    if (!dir) continue
-    const shim = join(dir, 'opencode.cmd')
-    if (!existsSync(shim)) continue
-    try {
-      const target = /"%dp0%\\([^"]+\.exe)"/i.exec(readFileSync(shim, 'utf8'))?.[1]
-      if (target && existsSync(join(dirname(shim), target))) return join(dirname(shim), target)
-    } catch { /* unreadable shim */ }
+export function resolveOpenCodeExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: ResolveExecutableOptions = {}
+): string | null {
+  const platform = opts.platform ?? process.platform
+  const direct = resolveExecutable('opencode', env, opts) ?? resolveExecutable('opencode2', env, opts)
+  if (direct || platform !== 'win32') return direct
+  const sep = opts.pathDelimiter ?? delimiter
+  for (const shimName of ['opencode.cmd', 'opencode2.cmd']) {
+    for (const dir of (env.PATH ?? env.Path ?? '').split(sep)) {
+      if (!dir) continue
+      const shim = join(dir, shimName)
+      if (!existsSync(shim)) continue
+      try {
+        const target = /"%dp0%\\([^"]+\.exe)"/i.exec(readFileSync(shim, 'utf8'))?.[1]
+        if (target && existsSync(join(dirname(shim), target))) return join(dirname(shim), target)
+      } catch { /* unreadable shim */ }
+    }
   }
   return null
 }

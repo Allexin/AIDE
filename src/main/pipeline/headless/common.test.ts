@@ -3,6 +3,7 @@ import { tmpdir } from 'os'
 import { delimiter, join } from 'path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { resolveExecutable } from './common'
+import { resolveOpenCodeExecutable } from './openCodeHeadless'
 
 const tempDirs: string[] = []
 afterAll(() => {
@@ -45,6 +46,31 @@ describe('resolveExecutable', () => {
     if (process.platform !== 'win32') chmodSync(agyBin, 0o755)
 
     expect(resolveExecutable('agy', { PATH: '' }, { platform: 'linux', homeDir: home })).toBe(agyBin)
+
+    // OpenCode 2 installed by official curl installer into ~/.opencode/bin is found even when omitted from PATH.
+    const openCodeDir = join(home, '.opencode', 'bin')
+    mkdirSync(openCodeDir, { recursive: true })
+    const openCodeBin = join(openCodeDir, 'opencode')
+    writeFileSync(openCodeBin, '#!/bin/sh\n', 'utf8')
+    if (process.platform !== 'win32') chmodSync(openCodeBin, 0o755)
+
+    const isExec = process.platform === 'win32' ? (p: string) => p === openCodeBin : undefined
+    expect(
+      resolveOpenCodeExecutable({ PATH: '' }, { platform: 'linux', homeDir: home, isExecutablePosix: isExec })
+    ).toBe(openCodeBin)
+
+    // Falls back to `opencode2` when `opencode` is absent.
+    const onlyV2Home = join(root, 'home-v2-only')
+    const onlyV2BinDir = join(onlyV2Home, '.opencode', 'bin')
+    mkdirSync(onlyV2BinDir, { recursive: true })
+    const openCode2Bin = join(onlyV2BinDir, 'opencode2')
+    writeFileSync(openCode2Bin, '#!/bin/sh\n', 'utf8')
+    if (process.platform !== 'win32') chmodSync(openCode2Bin, 0o755)
+
+    const isExec2 = process.platform === 'win32' ? (p: string) => p === openCode2Bin : undefined
+    expect(
+      resolveOpenCodeExecutable({ PATH: '' }, { platform: 'linux', homeDir: onlyV2Home, isExecutablePosix: isExec2 })
+    ).toBe(openCode2Bin)
   })
 
   it('on POSIX rejects non-executable files', () => {

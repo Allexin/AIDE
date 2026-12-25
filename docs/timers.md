@@ -16,6 +16,7 @@ failure, never treated as success.
 | Where | Limit | Waits for | On timeout |
 |---|---|---|---|
 | `PtyManager.startHealthCheck` (`READY_TIMEOUT_MS`) | 15 s | the CLI's ready/dead signal in its output | verdict `unknown`; a queued prompt is not sent and a line is logged |
+| `platform.hydratePosixShellPath` (`SHELL_PATH_PROBE_TIMEOUT_MS`) | 3 s | the user's interactive login shell printing its `PATH` markers on POSIX | kills the detached probe process group, logs `posix-shell-path-probe-failed`, and keeps the inherited `PATH` |
 | `pasteDelivery.deliverBracketedPaste` (`PASTE_ECHO_TIMEOUT_MS`) | 3 s | the CLI rendering a bracketed paste and its output settling before Enter is sent | logs and submits anyway |
 | `antigravity.preloadAntigravityMcp` (`PRELOAD_*_WAIT_MS`) | 0.5–4 s | Antigravity TUI startup settling, `/mcp` echo, MCP overlay listing `aide`, and `Esc` closing the overlay (temporary workaround for a known Antigravity CLI issue where workspace MCP servers do not attach until `/mcp` or turn 2) | advances to the next step / sends `Esc` so the overlay is never left open |
 | `PtyManager.closeTabAndWaitExit` (`EXIT_TIMEOUT_MS`) | 5 s | the PTY's `onExit` before a session is resumed again | `pty-restart-exit-timeout` diagnostics event, resume proceeds |

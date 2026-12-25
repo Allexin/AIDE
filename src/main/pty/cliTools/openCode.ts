@@ -10,6 +10,7 @@
  * Active model: read from ~/.config/opencode/opencode.json and shown in status bar.
  */
 
+import { basename } from 'path'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { listProcesses } from '../../platform'
@@ -143,6 +144,14 @@ export function openCodeMcpConfigContent(servers: LaunchMcpServer[], existing?: 
   return openCodeLaunchConfigContent({ mcpServers: servers, existing })
 }
 
+function openCodeCommandName(): string {
+  const exe = resolveOpenCodeExecutable()
+  if (exe && basename(exe).replace(/\.(exe|cmd)$/i, '').toLowerCase() === 'opencode2') {
+    return 'opencode2'
+  }
+  return 'opencode'
+}
+
 export const openCodeTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
@@ -245,7 +254,7 @@ export const openCodeTool: CliTool = {
   },
 
   newSessionCommand(): string {
-    return 'opencode --standalone'
+    return `${openCodeCommandName()} --standalone`
   },
 
   compactCommand(): string {
@@ -253,7 +262,7 @@ export const openCodeTool: CliTool = {
   },
 
   resumeCommand(sessionId: string): string {
-    return `opencode --standalone --session ${sessionId}`
+    return `${openCodeCommandName()} --standalone --session ${sessionId}`
   },
 
   // ── Startup health ────────────────────────────────────────────────────────

@@ -25,29 +25,37 @@ afterAll(() => {
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
 })
 
-describe('PTY launch environment and ~/.local/bin resolution', () => {
-  it('makes tools installed only in ~/.local/bin launchable when inherited PATH omits ~/.local/bin', () => {
+describe('PTY launch environment and POSIX user CLI bin resolution', () => {
+  it('makes tools installed only in ~/.local/bin or ~/.opencode/bin launchable when inherited PATH omits them', () => {
     const root = mkdtempSync(join(tmpdir(), 'aide-pty-launch-'))
     tempDirs.push(root)
     const home = join(root, 'home')
     const localBin = join(home, '.local', 'bin')
+    const openCodeDir = join(home, '.opencode', 'bin')
     const sysBin = join(root, 'sysbin')
     mkdirSync(localBin, { recursive: true })
+    mkdirSync(openCodeDir, { recursive: true })
     mkdirSync(sysBin, { recursive: true })
 
     const claudeBin = join(localBin, 'claude')
+    const openCodeBin = join(openCodeDir, 'opencode')
     writeFileSync(claudeBin, '#!/bin/sh\n', 'utf8')
-    if (!isWindows) chmodSync(claudeBin, 0o755)
+    writeFileSync(openCodeBin, '#!/bin/sh\n', 'utf8')
+    if (!isWindows) {
+      chmodSync(claudeBin, 0o755)
+      chmodSync(openCodeBin, 0o755)
+    }
 
-    // Tool is discovered via ~/.local/bin even though inherited PATH only has sysBin.
+    // Both tools are discovered via ~/.local/bin and ~/.opencode/bin even though inherited PATH only has sysBin.
     const inheritedEnv: NodeJS.ProcessEnv = { PATH: sysBin, SHELL: '/usr/bin/fish' }
     expect(findExecutablePosix('claude', { pathVar: inheritedEnv.PATH, homeDir: home, pathDelimiter: delimiter })).toBe(true)
+    expect(findExecutablePosix('opencode', { pathVar: inheritedEnv.PATH, homeDir: home, pathDelimiter: delimiter })).toBe(true)
 
-    // Non-POSIX fish shell falls back to non-login `/bin/sh -c`, so PTY env must include ~/.local/bin.
-    const shell = defaultShell('claude', { platform: 'linux', shell: inheritedEnv.SHELL })
+    // Non-POSIX fish shell falls back to non-login `/bin/sh -c`, so PTY env must include both dirs.
+    const shell = defaultShell('opencode --standalone', { platform: 'linux', shell: inheritedEnv.SHELL })
     expect(shell).toEqual({
       file: '/bin/sh',
-      args: ['-c', "claude; exec '/usr/bin/fish' -l"]
+      args: ['-c', "unset AIDE_PTY_PATH; opencode --standalone; exec '/usr/bin/fish' -l"]
     })
 
     const launchEnv = buildPtyLaunchEnv(
@@ -61,15 +69,19 @@ describe('PTY launch environment and ~/.local/bin resolution', () => {
     expect(launchEnv.AIDE_TAB_ID).toBe('tab-1')
     expect(launchEnv.PWD).toBe('/home/u/project')
     expect(launchEnv.PATH.split(delimiter)).toContain(localBin)
+    expect(launchEnv.PATH.split(delimiter)).toContain(openCodeDir)
+    expect(launchEnv.AIDE_PTY_PATH).toBe(launchEnv.PATH)
 
-    // Looking up `claude` using only the spawned PTY's PATH (without ~/.local/bin fallback) now succeeds.
-    expect(
-      findExecutablePosix('claude', {
-        pathVar: launchEnv.PATH,
-        homeDir: join(root, 'empty-home'),
-        pathDelimiter: delimiter
-      })
-    ).toBe(true)
+    // Looking up `claude` and `opencode` using only the spawned PTY's PATH (without fallback home) succeeds.
+    for (const binName of ['claude', 'opencode']) {
+      expect(
+        findExecutablePosix(binName, {
+          pathVar: launchEnv.PATH,
+          homeDir: join(root, 'empty-home'),
+          pathDelimiter: delimiter
+        })
+      ).toBe(true)
+    }
   })
 })
 

@@ -87,7 +87,11 @@ export function buildPtyLaunchEnv(
   env.PWD = projectPath
   if (toolEnv) Object.assign(env, toolEnv)
   if (launchEnv) Object.assign(env, launchEnv)
-  return ensurePosixLocalBinInPath(env, platformOpts)
+  const resolved = ensurePosixLocalBinInPath(env, platformOpts)
+  if ((platformOpts?.platform ?? process.platform) !== 'win32') {
+    resolved.AIDE_PTY_PATH = resolved.PATH
+  }
+  return resolved
 }
 
 export class PtyManager {

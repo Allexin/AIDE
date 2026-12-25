@@ -1,4 +1,4 @@
-import { execFile, execSync } from 'child_process'
+import { execFile, execSync, spawn } from 'child_process'
 import { readFileSync, readdirSync, accessSync, statSync, constants } from 'fs'
 import { homedir } from 'os'
 import { join, delimiter, posix } from 'path'
@@ -60,11 +60,22 @@ export function defaultShell(command?: string, opts: DefaultShellOptions = {}): 
   const quotedShell = `'${userShell.replace(/'/g, "'\\''")}'`
   const shellName = posix.basename(userShell)
   if (POSIX_SHELLS.has(shellName)) {
-    return { file: userShell, args: ['-l', '-c', `${command}; exec ${quotedShell} -l`] }
+    // Login shells (`-l`) run `/etc/profile` (and `/etc/zprofile` `path_helper` on macOS),
+    // which overwrites inherited `PATH`, while `-c` disables interactive mode (`-i`), skipping
+    // `~/.bashrc` and `~/.zshrc`. Restore `AIDE_PTY_PATH` (set by `buildPtyLaunchEnv`) so user
+    // CLIs in `~/.opencode/bin`, `nvm`, `bun`, `~/.local/bin`, etc. stay on `PATH`.
+    return {
+      file: userShell,
+      args: [
+        '-l',
+        '-c',
+        `PATH="\${AIDE_PTY_PATH:+\$AIDE_PTY_PATH:}\$PATH"; unset AIDE_PTY_PATH; export PATH; ${command}; exec ${quotedShell} -l`
+      ]
+    }
   }
   // Non-POSIX shells (fish, nu, csh/tcsh, etc.) break on POSIX quoting and `; exec`.
-  // Run the bootstrap command in /bin/sh, then replace it with the user's login shell.
-  return { file: '/bin/sh', args: ['-c', `${command}; exec ${quotedShell} -l`] }
+  // Run the bootstrap command in /bin/sh (non-login, preserving `env.PATH`), then replace it with the user's login shell.
+  return { file: '/bin/sh', args: ['-c', `unset AIDE_PTY_PATH; ${command}; exec ${quotedShell} -l`] }
 }
 
 /**
@@ -187,15 +198,65 @@ export interface EnsurePosixLocalBinOptions {
   platform?: NodeJS.Platform
   homeDir?: string
   pathDelimiter?: string
+  dirExists?: (dirPath: string) => boolean
 }
 
 /** Standard POSIX default command search directories used when PATH is unset/empty. */
 const POSIX_DEFAULT_PATH_DIRS = ['/usr/local/bin', '/usr/bin', '/bin']
 
+function joinPosixHome(home: string, ...segments: string[]): string {
+  return home.startsWith('/') ? posix.join(home, ...segments) : join(home, ...segments)
+}
+
+function isDirectoryOnDisk(dirPath: string): boolean {
+  try {
+    return statSync(dirPath, { throwIfNoEntry: false })?.isDirectory() === true
+  } catch {
+    return false
+  }
+}
+
 /**
- * On POSIX, ensure `~/.local/bin` is present on `env.PATH` (appended if missing) so
- * interactive PTY commands — including `/bin/sh -c` for non-POSIX login shells — can
- * launch tools discovered in `~/.local/bin` when a GUI session omitted it from `PATH`.
+ * Well-known per-user CLI binary directories on POSIX (`~/.local/bin`, `~/.opencode/bin`,
+ * `~/.bun/bin`, `pnpm`, `~/.npm-global/bin`, `~/.volta/bin`, `mise`/`asdf` shims, Nix, Homebrew).
+ * Many CLI installers write `PATH` updates only to `~/.bashrc` or `~/.zshrc`, which desktop
+ * launchers do not source; scanning these directories directly finds tools even when shell
+ * startup was skipped (`--no-modify-path`) or when a tool was installed while AIDE was open.
+ */
+export function posixUserBinDirs(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  const home = homeDir ?? homedir()
+  const xdgData = env.XDG_DATA_HOME || joinPosixHome(home, '.local', 'share')
+  const pnpmHome = env.PNPM_HOME || (xdgData.startsWith('/') ? posix.join(xdgData, 'pnpm') : join(xdgData, 'pnpm'))
+  const miseShims = xdgData.startsWith('/') ? posix.join(xdgData, 'mise', 'shims') : join(xdgData, 'mise', 'shims')
+  const dirs: string[] = []
+  if (env.OPENCODE_INSTALL_DIR) dirs.push(env.OPENCODE_INSTALL_DIR)
+  dirs.push(
+    joinPosixHome(home, '.local', 'bin'),
+    joinPosixHome(home, '.opencode', 'bin'),
+    joinPosixHome(home, '.bun', 'bin'),
+    pnpmHome,
+    joinPosixHome(home, '.npm-global', 'bin'),
+    joinPosixHome(home, '.volta', 'bin'),
+    miseShims,
+    joinPosixHome(home, '.asdf', 'shims'),
+    joinPosixHome(home, '.nix-profile', 'bin')
+  )
+  if (platform === 'darwin') {
+    dirs.push('/opt/homebrew/bin')
+  } else if (platform !== 'win32') {
+    dirs.push('/home/linuxbrew/.linuxbrew/bin')
+  }
+  return dirs
+}
+
+/**
+ * On POSIX, ensure `~/.local/bin` (always) plus any existing per-user CLI bin directories
+ * (`~/.opencode/bin`, `~/.bun/bin`, etc.) are present on `env.PATH` so interactive PTY
+ * commands can launch user-installed CLIs even when a GUI session omitted them from `PATH`.
  * When `PATH` is unset or empty, preserves standard POSIX system directories ahead of
  * `~/.local/bin` so ordinary system commands remain resolvable.
  * On Windows, returns `env` unchanged.
@@ -208,15 +269,27 @@ export function ensurePosixLocalBinInPath(
   if (platform === 'win32') return env
   const home = opts.homeDir ?? homedir()
   const sep = opts.pathDelimiter ?? ':'
-  const localBin = home.startsWith('/') ? posix.join(home, '.local', 'bin') : join(home, '.local', 'bin')
+  const checkDir = opts.dirExists ?? isDirectoryOnDisk
+  const localBin = joinPosixHome(home, '.local', 'bin')
   const localBinKey = stripTrailingPathSeparators(localBin, platform)
+
   const current = env.PATH ?? ''
   const entries = current.split(sep).filter(Boolean)
-  if (entries.some((dir) => stripTrailingPathSeparators(dir, platform) === localBinKey)) return env
-  if (entries.length === 0) {
-    return { ...env, PATH: [...POSIX_DEFAULT_PATH_DIRS, localBin].join(sep) }
+  const baseEntries = entries.length > 0 ? entries : [...POSIX_DEFAULT_PATH_DIRS]
+  const seen = new Set<string>(baseEntries.map((dir) => stripTrailingPathSeparators(dir, platform)))
+
+  const toAppend: string[] = []
+  for (const dir of posixUserBinDirs(home, env, platform)) {
+    if (!dir) continue
+    const key = stripTrailingPathSeparators(dir, platform)
+    if (seen.has(key)) continue
+    if (key !== localBinKey && !checkDir(dir)) continue
+    seen.add(key)
+    toAppend.push(dir)
   }
-  return { ...env, PATH: `${current}${sep}${localBin}` }
+
+  if (entries.length > 0 && toAppend.length === 0) return env
+  return { ...env, PATH: [...baseEntries, ...toAppend].join(sep) }
 }
 
 /** True when `filePath` is a regular file (following symlinks) with POSIX execute permission. */
@@ -234,17 +307,20 @@ export interface FindExecutablePosixOptions {
   pathVar?: string
   homeDir?: string
   pathDelimiter?: string
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
   isExecutable?: (filePath: string) => boolean
 }
 
-/** Resolve an executable on POSIX by scanning `PATH` plus `~/.local/bin` (deduplicated). */
+/** Resolve an executable on POSIX by scanning `PATH` plus standard user CLI bin directories (deduplicated). */
 export function findExecutablePosix(name: string, opts: FindExecutablePosixOptions = {}): boolean {
-  const pathVar = opts.pathVar ?? process.env.PATH ?? ''
+  const env = opts.env ?? process.env
+  const platform = opts.platform ?? (process.platform === 'darwin' ? 'darwin' : 'linux')
+  const pathVar = opts.pathVar ?? env.PATH ?? ''
   const home = opts.homeDir ?? homedir()
   const sep = opts.pathDelimiter ?? delimiter
   const check = opts.isExecutable ?? isExecutableFilePosix
-  const localBin = home.startsWith('/') ? posix.join(home, '.local', 'bin') : join(home, '.local', 'bin')
-  const dirs = [...pathVar.split(sep), localBin]
+  const dirs = [...pathVar.split(sep), ...posixUserBinDirs(home, env, platform)]
   const seen = new Set<string>()
   for (const dir of dirs) {
     if (!dir) continue
@@ -255,6 +331,171 @@ export function findExecutablePosix(name: string, opts: FindExecutablePosixOptio
     if (check(candidate)) return true
   }
   return false
+}
+
+/** Safety limit on waiting for the user's login+interactive shell to print its PATH. */
+export const SHELL_PATH_PROBE_TIMEOUT_MS = 3000
+
+const PATH_MARKER_START = '__AIDE_PATH_START__'
+const PATH_MARKER_END = '__AIDE_PATH_END__'
+// Unquoted `/bin/sh` + single-quoted POSIX `printf` works identically across bash, zsh,
+// dash/sh, ksh, ash, fish, csh/tcsh, and Nushell, printing the exported child PATH verbatim.
+const SHELL_PATH_PROBE_CMD = `/bin/sh -c 'printf "${PATH_MARKER_START}%s${PATH_MARKER_END}" "$PATH"'`
+
+/**
+ * Merge `primaryPath` ahead of `fallbackPath`, deduplicating entries (with POSIX trailing-slash
+ * normalization) while preserving first-seen priority order so user toolchains (`nvm`,
+ * `~/.opencode/bin`, `~/.bun/bin`, etc.) shadow older system binaries just as in a terminal.
+ */
+export function mergePosixPathEntries(primaryPath: string, fallbackPath: string, sep = ':'): string {
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const dir of [...primaryPath.split(sep), ...fallbackPath.split(sep)]) {
+    if (!dir) continue
+    const key = stripTrailingPathSeparators(dir, 'linux')
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(key)
+  }
+  return merged.join(sep)
+}
+
+export interface HydratePosixShellPathOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  shell?: string
+  timeoutMs?: number
+  pathDelimiter?: string
+}
+
+export interface HydratePosixShellPathResult {
+  updated: boolean
+  path: string
+  shell?: string
+  timedOut?: boolean
+  error?: string
+}
+
+/**
+ * Query the user's interactive login shell (`$SHELL -i -l -c ...`) once on POSIX and merge
+ * its `PATH` ahead of `env.PATH` (defaults to `process.env`).
+ *
+ * Desktop environments on Linux and macOS launch GUI apps without sourcing `~/.bashrc`,
+ * `~/.zshrc`, or `config.fish`, leaving tools installed by `opencode`, `nvm`, `fnm`, `mise`,
+ * `bun`, `volta`, or Linuxbrew off `process.env.PATH`. Spawning detached (`setsid`) with
+ * `stdin: 'ignore'` prevents `SIGTTIN`/`SIGTTOU` stops and interactive prompts from hanging,
+ * and resolving as soon as the end marker arrives avoids waiting on background daemons
+ * (e.g. `ssh-agent`) that keep inherited stdout pipes open.
+ */
+export function hydratePosixShellPath(
+  opts: HydratePosixShellPathOptions = {}
+): Promise<HydratePosixShellPathResult> {
+  const platform = opts.platform ?? process.platform
+  const env = opts.env ?? process.env
+  const currentPath = env.PATH ?? ''
+  if (platform === 'win32' || env.AIDE_RESOLVING_ENVIRONMENT === '1') {
+    return Promise.resolve({ updated: false, path: currentPath })
+  }
+
+  const sep = opts.pathDelimiter ?? ':'
+  const timeoutMs = opts.timeoutMs ?? SHELL_PATH_PROBE_TIMEOUT_MS
+  const rawShell = 'shell' in opts ? opts.shell : env.SHELL
+  const userShell = rawShell || (platform === 'darwin' ? '/bin/zsh' : '/bin/bash')
+  const shellName = posix.basename(userShell)
+  // BSD csh/tcsh rejects `-l` combined with `-c`, and always reads `.cshrc`/`.tcshrc` on `-i -c`.
+  const args =
+    shellName === 'csh' || shellName === 'tcsh'
+      ? ['-i', '-c', SHELL_PATH_PROBE_CMD]
+      : ['-i', '-l', '-c', SHELL_PATH_PROBE_CMD]
+
+  return new Promise<HydratePosixShellPathResult>((resolve) => {
+    let settled = false
+    let stdout = ''
+    let child: ReturnType<typeof spawn> | null = null
+
+    const killDetached = (): void => {
+      if (!child?.pid) return
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+      }
+    }
+
+    const cleanupStreams = (): void => {
+      try { child?.stdout?.destroy() } catch {}
+      try { child?.stderr?.destroy() } catch {}
+    }
+
+    const finish = (result: HydratePosixShellPathResult): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      cleanupStreams()
+      resolve(result)
+    }
+
+    const tryExtractAndApply = (): boolean => {
+      const startIdx = stdout.indexOf(PATH_MARKER_START)
+      if (startIdx === -1) return false
+      const contentStart = startIdx + PATH_MARKER_START.length
+      const endIdx = stdout.indexOf(PATH_MARKER_END, contentStart)
+      if (endIdx === -1) return false
+
+      const probedPath = stdout.slice(contentStart, endIdx).trim()
+      if (!probedPath) {
+        finish({ updated: false, path: currentPath, shell: userShell })
+        return true
+      }
+      const merged = mergePosixPathEntries(probedPath, currentPath, sep)
+      const updated = merged !== currentPath
+      if (updated) env.PATH = merged
+      finish({ updated, path: merged, shell: userShell })
+      return true
+    }
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      killDetached()
+      finish({ updated: false, path: currentPath, shell: userShell, timedOut: true })
+    }, timeoutMs)
+
+    try {
+      child = spawn(userShell, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+        env: { ...env, AIDE_RESOLVING_ENVIRONMENT: '1' }
+      })
+    } catch (err) {
+      finish({
+        updated: false,
+        path: currentPath,
+        shell: userShell,
+        error: err instanceof Error ? err.message : String(err)
+      })
+      return
+    }
+
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk
+      tryExtractAndApply()
+    })
+    child.on('error', (err) => {
+      finish({ updated: false, path: currentPath, shell: userShell, error: err.message })
+    })
+    child.on('close', (code) => {
+      if (tryExtractAndApply()) return
+      finish({
+        updated: false,
+        path: currentPath,
+        shell: userShell,
+        ...(code !== 0 ? { error: `exited with code ${code}` } : {})
+      })
+    })
+  })
 }
 
 /** Process start time in epoch ms, for lock-file staleness checks. Synchronous
