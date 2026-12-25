@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { useEditorStore } from './useEditorStore'
+import { usePanelStore } from './usePanelStore'
 import { logManager } from './useLogStore'
 
 let highlightReqCounter = 0
@@ -46,7 +47,7 @@ interface FileTreeState {
   init: (projectPath: string) => Promise<void>
   expandDir: (dirPath: string) => Promise<void>
   collapseDir: (dirPath: string) => void
-  selectDir: (dirPath: string) => Promise<void>
+  selectDir: (dirPath: string, reopenGallery?: boolean) => Promise<void>
   selectFile: (node: TreeNode) => void
   highlightFiles: (relPaths: string[], seq?: number) => Promise<void>
   clearHighlight: () => void
@@ -83,6 +84,7 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
 
   init: async (projectPath: string) => {
     highlightReqCounter++
+    usePanelStore.getState().clearGalleryDismissed()
     set({
       projectPath,
       selectedDir: projectPath,
@@ -119,6 +121,7 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
   },
 
   expandDir: async (dirPath: string) => {
+    usePanelStore.getState().clearGalleryDismissed()
     const { dirContents } = get()
     // Load children only if not already cached
     if (!dirContents.has(dirPath)) {
@@ -138,7 +141,10 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
     set({ expandedDirs: newExpanded })
   },
 
-  selectDir: async (dirPath: string) => {
+  selectDir: async (dirPath: string, reopenGallery = false) => {
+    if (reopenGallery || get().selectedDir !== dirPath) {
+      usePanelStore.getState().clearGalleryDismissed()
+    }
     set({ selectedDir: dirPath })
     if (!get().dirContents.has(dirPath)) {
       try {
@@ -278,7 +284,7 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
     const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     if (!normalizedRel) {
       if (kind === 'directory') {
-        await get().selectDir(projectPath)
+        await get().selectDir(projectPath, true)
         set((s) => ({ revealTargetPath: projectPath, revealSeq: s.revealSeq + 1 }))
       }
       return null
@@ -366,6 +372,9 @@ export const useFileTreeStore = create<FileTreeState>((set, get) => ({
       disableModifiedOnly = !visible
     }
 
+    if (kind === 'directory') {
+      usePanelStore.getState().clearGalleryDismissed()
+    }
     set({
       dirContents: newContents,
       expandedDirs: newExpanded,

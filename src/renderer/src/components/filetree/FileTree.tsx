@@ -700,8 +700,11 @@ function NodeItem({
       clearHighlightedPath(node.relativePath)
     }
     if (isDir) {
+      if (isModifiedOnly) {
+        void selectDir(node.path, true)
+        return
+      }
       void selectDir(node.path)
-      if (isModifiedOnly) return
       if (isExpanded) collapseDir(node.path)
       else expandDir(node.path)
     } else {
@@ -1105,7 +1108,7 @@ export default function FileTree(): React.ReactElement {
         <div
           data-filetree-path={projectPath}
           title={projectPath}
-          onClick={() => void selectDir(projectPath)}
+          onClick={() => void selectDir(projectPath, true)}
           onDoubleClick={() => void window.editorApi.shellOpenPath(projectPath)}
           onContextMenu={(e) => {
             e.preventDefault()

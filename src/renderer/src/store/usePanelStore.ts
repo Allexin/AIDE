@@ -1,5 +1,19 @@
 import { create } from 'zustand'
 import { DEFAULT_WEBVIEW_WIDTH_PX } from '../../../shared/webView'
+import type { GalleryMode } from '../../../shared/mediaTypes'
+
+export function isGalleryVisible(
+  galleryMode: GalleryMode,
+  selectedDir: string | null,
+  selectedDirHasMedia: boolean,
+  galleryDismissedDir: string | null
+): boolean {
+  if (galleryMode === 'shown') return true
+  if (galleryMode === 'auto') {
+    return selectedDir !== null && selectedDirHasMedia && galleryDismissedDir !== selectedDir
+  }
+  return false
+}
 
 interface PanelConfig {
   activePanelRatio: number
@@ -27,6 +41,8 @@ interface PanelState {
   editorVisible: boolean
   terminalCollapsed: boolean
   logPanelExpanded: boolean
+  /** Directory for which Auto gallery was temporarily closed via the × button. */
+  galleryDismissedDir: string | null
   /** Which panel is currently "active" (receives the activePanelRatio width when swapPanelsOnFocus is on). */
   focusedPanel: 'editor' | 'terminal'
 
@@ -41,6 +57,8 @@ interface PanelState {
   setEditorSplitRatio: (ratio: number) => void
   setFileTreeWidth: (width: number) => void
   setGalleryMode: (mode: GalleryMode) => void
+  closeGallery: (selectedDir: string | null) => void
+  clearGalleryDismissed: () => void
   setGalleryWidth: (width: number) => void
   setWebViewWidth: (width: number) => void
   setLogPanelHeight: (height: number) => void
@@ -63,6 +81,7 @@ export const usePanelStore = create<PanelState>((set) => ({
   editorVisible: false,
   terminalCollapsed: false,
   logPanelExpanded: false,
+  galleryDismissedDir: null,
   focusedPanel: 'terminal',
 
   initFromConfig: (config: PanelConfig) =>
@@ -73,6 +92,7 @@ export const usePanelStore = create<PanelState>((set) => ({
       collapsedWidthPx: config.collapsedWidthPx,
       fileTreeWidthPx: config.fileTreeWidthPx,
       galleryMode: config.galleryMode ?? 'auto',
+      galleryDismissedDir: null,
       galleryWidthPx: config.galleryWidthPx ?? 260,
       webViewWidthPx: config.webViewWidthPx ?? DEFAULT_WEBVIEW_WIDTH_PX,
       logPanelExpandedHeightPx: config.logPanelExpandedHeightPx
@@ -96,7 +116,10 @@ export const usePanelStore = create<PanelState>((set) => ({
   setEditorSplitRatio: (ratio: number) => set({ editorSplitRatio: ratio }),
 
   setFileTreeWidth: (width: number) => set({ fileTreeWidthPx: width }),
-  setGalleryMode: (mode: GalleryMode) => set({ galleryMode: mode }),
+  setGalleryMode: (mode: GalleryMode) => set({ galleryMode: mode, galleryDismissedDir: null }),
+  closeGallery: (selectedDir: string | null) =>
+    set({ galleryMode: 'auto', galleryDismissedDir: selectedDir }),
+  clearGalleryDismissed: () => set({ galleryDismissedDir: null }),
   setGalleryWidth: (width: number) => set({ galleryWidthPx: width }),
   setWebViewWidth: (width: number) => set({ webViewWidthPx: width }),
   setLogPanelHeight: (height: number) => set({ logPanelExpandedHeightPx: height }),

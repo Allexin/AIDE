@@ -46,7 +46,7 @@ export function nextGalleryMode(mode: GalleryMode): GalleryMode {
 }
 
 export default function GalleryColumn(): React.ReactElement {
-  const { galleryMode, galleryWidthPx, setGalleryMode, setGalleryWidth } = usePanelStore()
+  const { galleryMode, galleryWidthPx, setGalleryMode, closeGallery, setGalleryWidth } = usePanelStore()
   const { projectPath, selectedDir, dirContents, fsRevision, selectFile, setContextMenu } = useFileTreeStore()
   const { openFile, previewBaseUrl } = useEditorStore()
 
@@ -217,9 +217,9 @@ export default function GalleryColumn(): React.ReactElement {
     void window.editorApi.saveGallerySettings({ galleryMode: next })
   }
 
-  const handleHide = (): void => {
-    setGalleryMode('hidden')
-    void window.editorApi.saveGallerySettings({ galleryMode: 'hidden' })
+  const handleClose = (): void => {
+    closeGallery(selectedDir)
+    void window.editorApi.saveGallerySettings({ galleryMode: 'auto' })
   }
 
   const folderLabel = getFolderLabel(selectedDir, projectPath)
@@ -294,8 +294,8 @@ export default function GalleryColumn(): React.ReactElement {
           </button>
 
           <button
-            title="Hide gallery column"
-            onClick={handleHide}
+            title="Close gallery column"
+            onClick={handleClose}
             style={{
               background: 'none',
               border: 'none',

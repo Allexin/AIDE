@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { usePanelStore } from '../store/usePanelStore'
+import { isGalleryVisible, usePanelStore } from '../store/usePanelStore'
 import { logManager } from '../store/useLogStore'
 import { useEditorStore } from '../store/useEditorStore'
 import { useFileTreeStore } from '../store/useFileTreeStore'
@@ -31,6 +31,7 @@ export default function EditorApp(): React.ReactElement {
     swapPanelsOnFocus,
     collapsedWidthPx,
     galleryMode,
+    galleryDismissedDir,
     editorVisible,
     terminalCollapsed,
     focusedPanel,
@@ -205,7 +206,12 @@ export default function EditorApp(): React.ReactElement {
   const selectedDirHasMedia =
     selectedDir !== null &&
     (dirContents.get(selectedDir) ?? []).some((n) => n.type === 'file' && isMediaFile(n.name))
-  const galleryVisible = galleryMode === 'shown' || (galleryMode === 'auto' && selectedDirHasMedia)
+  const galleryVisible = isGalleryVisible(
+    galleryMode,
+    selectedDir,
+    selectedDirHasMedia,
+    galleryDismissedDir
+  )
   const webViewDocked = features.webView && Boolean(webViewState?.open && webViewState.mode === 'docked')
 
   return (
