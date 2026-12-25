@@ -58,7 +58,9 @@ async function describe(entry) {
   const info = { href, title: entry.name, desc: '', image: '', date: new Date(entry.mtime) };
   try {
     // Only the head is needed: the first 16 KB (some pages here are megabytes).
-    const html = await (await fetch(href, { headers: { Range: 'bytes=0-16383' } })).text();
+    // cache: 'no-store' avoids poisoning Chromium/Brave's HTTP cache with a 206 partial entry
+    // (which otherwise causes navigating to the card to render only the first 16 KB on 304).
+    const html = await (await fetch(href, { headers: { Range: 'bytes=0-16383' }, cache: 'no-store' })).text();
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const t = doc.querySelector('title')?.textContent.trim();
     if (t && !/^Index of /.test(t)) info.title = t;
