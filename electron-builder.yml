@@ -32,6 +32,10 @@ win:
   icon: app_icon.ico
   artifactName: AIDE-windows-x64-${version}-portable.7z
   signAndEditExecutable: false
+  # Keep maximum compression for the one-time-unpacked Windows .7z archive only;
+  # setting it globally forces 1 MB LZMA2 (xz) SquashFS blocks in Linux AppImages,
+  # severely slowing every FUSE-mounted launch on older CPUs.
+  compression: maximum
   # The self-updater unpacks the portable archive with this.
   extraResources:
     - from: node_modules/7zip-bin/win/x64/7za.exe
@@ -59,7 +63,5 @@ appImage:
 deb:
   packageName: aide-editor
   artifactName: AIDE-linux-amd64-${version}.deb
-
-compression: maximum
 
 npmRebuild: false

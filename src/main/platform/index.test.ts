@@ -15,7 +15,10 @@ import {
   mergePosixPathEntries,
   normalizePathForCompare,
   posixUserBinDirs,
-  stripTrailingPathSeparators
+  startPosixShellPathHydration,
+  stripTrailingPathSeparators,
+  waitForPosixShellPathHydration,
+  type HydratePosixShellPathResult
 } from './index'
 
 const tempDirs: string[] = []
@@ -417,5 +420,54 @@ describe('normalizePathForCompare', () => {
     expect(normalizePathForCompare('/', 'linux')).toBe('/')
     expect(normalizePathForCompare('///', 'linux')).toBe('/')
     expect(normalizePathForCompare('', 'linux')).toBe('')
+  })
+})
+
+describe('startPosixShellPathHydration and waitForPosixShellPathHydration', () => {
+  it('resolves waitForPosixShellPathHydration immediately when no background probe is running', async () => {
+    await expect(waitForPosixShellPathHydration()).resolves.toBeUndefined()
+  })
+
+  it('deduplicates concurrent starts, blocks waiters until complete, and clears in-flight state', async () => {
+    let finishProbe!: (res: HydratePosixShellPathResult) => void
+    let runs = 0
+    const fakeRunner = (): Promise<HydratePosixShellPathResult> => {
+      runs++
+      return new Promise<HydratePosixShellPathResult>((resolve) => {
+        finishProbe = resolve
+      })
+    }
+
+    const p1 = startPosixShellPathHydration({}, fakeRunner)
+    const p2 = startPosixShellPathHydration({}, fakeRunner)
+    expect(p1).toBe(p2)
+    expect(runs).toBe(1)
+
+    let waiterDone = false
+    const waiter = waitForPosixShellPathHydration().then(() => {
+      waiterDone = true
+    })
+    await Promise.resolve()
+    expect(waiterDone).toBe(false)
+
+    finishProbe({ updated: true, path: '/custom/bin:/usr/bin', shell: '/bin/zsh' })
+    const result = await p1
+    await waiter
+    expect(waiterDone).toBe(true)
+    expect(result).toEqual({ updated: true, path: '/custom/bin:/usr/bin', shell: '/bin/zsh' })
+
+    // Subsequent start launches a fresh probe once the first one finished
+    const p3 = startPosixShellPathHydration(
+      {},
+      async () => ({ updated: false, path: '/custom/bin:/usr/bin' })
+    )
+    expect(p3).not.toBe(p1)
+    await p3
+  })
+
+  it('swallows unexpected runner rejections in waitForPosixShellPathHydration', async () => {
+    const p = startPosixShellPathHydration({}, () => Promise.reject(new Error('boom')))
+    await expect(waitForPosixShellPathHydration()).resolves.toBeUndefined()
+    await expect(p).rejects.toThrow('boom')
   })
 })

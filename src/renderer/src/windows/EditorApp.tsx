@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { isGalleryVisible, usePanelStore } from '../store/usePanelStore'
 import { logManager } from '../store/useLogStore'
 import { useEditorStore } from '../store/useEditorStore'
@@ -8,7 +8,6 @@ import MainToolbar from '../components/layout/MainToolbar'
 import FileTreeColumn from '../components/layout/FileTreeColumn'
 import GalleryColumn from '../components/layout/GalleryColumn'
 import WebViewColumn from '../components/layout/WebViewColumn'
-import EditorPanel from '../components/layout/EditorPanel'
 import { isMediaFile } from '../../../shared/mediaTypes'
 import TerminalPanel from '../components/layout/TerminalPanel'
 import LogPanel from '../components/layout/LogPanel'
@@ -18,6 +17,8 @@ import { connectPipelineStore } from '../store/usePipelineStore'
 import { connectPlanStore } from '../store/usePlanStore'
 import { connectFeatureStore, shownFeatures, useFeatureStore } from '../store/useFeatureStore'
 import { connectWebViewStore, useWebViewStore } from '../store/useWebViewStore'
+
+const EditorPanel = React.lazy(() => import('../components/layout/EditorPanel'))
 
 export default function EditorApp(): React.ReactElement {
   const [initialized, setInitialized] = useState(false)
@@ -236,7 +237,9 @@ export default function EditorApp(): React.ReactElement {
         <div ref={centerAreaRef} style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
           {editorVisible ? (
             // Editor panel with computed flex width
-            <EditorPanel style={leftStyle} />
+            <Suspense fallback={<div style={{ ...leftStyle, background: '#1e1e1e' }} />}>
+              <EditorPanel style={leftStyle} />
+            </Suspense>
           ) : (
             // Empty spacer keeps terminal strip pinned to the right when collapsed
             terminalCollapsed && <div style={{ flex: 1 }} />

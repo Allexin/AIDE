@@ -165,8 +165,10 @@ async function listProcessesLinux(): Promise<ProcInfo[]> {
 }
 
 /** Resolve an executable on PATH (replaces `where` / PowerShell Get-Command). */
-export function findExecutable(name: string): Promise<boolean> {
-  return isWindows ? findExecutableWindows(name) : Promise.resolve(findExecutablePosix(name))
+export async function findExecutable(name: string): Promise<boolean> {
+  if (isWindows) return findExecutableWindows(name)
+  await waitForPosixShellPathHydration()
+  return findExecutablePosix(name)
 }
 
 async function findExecutableWindows(name: string): Promise<boolean> {
@@ -496,6 +498,41 @@ export function hydratePosixShellPath(
       })
     })
   })
+}
+
+let pendingShellPathHydration: Promise<HydratePosixShellPathResult> | null = null
+
+/**
+ * Start `hydratePosixShellPath` in the background once and track the in-flight
+ * promise so opening initial windows does not wait on a slow login shell
+ * (`nvm`, `oh-my-zsh`, `conda`), while CLI detection and PTY launches can
+ * await `waitForPosixShellPathHydration()` before reading `process.env.PATH`.
+ */
+export function startPosixShellPathHydration(
+  opts: HydratePosixShellPathOptions = {},
+  runner: (opts: HydratePosixShellPathOptions) => Promise<HydratePosixShellPathResult> = hydratePosixShellPath
+): Promise<HydratePosixShellPathResult> {
+  if (pendingShellPathHydration) return pendingShellPathHydration
+  const promise = runner(opts).finally(() => {
+    if (pendingShellPathHydration === promise) {
+      pendingShellPathHydration = null
+    }
+  })
+  pendingShellPathHydration = promise
+  return promise
+}
+
+/**
+ * Wait for an in-flight startup `startPosixShellPathHydration()` if one is active;
+ * resolves immediately when none is running (on Windows, after completion, or in tests).
+ */
+export async function waitForPosixShellPathHydration(): Promise<void> {
+  if (!pendingShellPathHydration) return
+  try {
+    await pendingShellPathHydration
+  } catch {
+    // hydratePosixShellPath always resolves; guard custom runners so callers never fail.
+  }
 }
 
 /** Process start time in epoch ms, for lock-file staleness checks. Synchronous

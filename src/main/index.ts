@@ -23,7 +23,7 @@ import { webViewService } from './webView/webViewService'
 import { installPreviewProtocol, registerPreviewScheme } from './viewer/previewProtocol'
 import { getCommandLineArgumentsHelp, hasCommandLineHelpArg, resolveStartupArgs } from './startupArgs'
 import { flush as flushSessionMetaCache } from './pty/cliTools/sessionMetaCache'
-import { hydratePosixShellPath } from './platform'
+import { startPosixShellPathHydration, waitForPosixShellPathHydration } from './platform'
 
 // Started before anything else so that a crash during startup is still recorded.
 initDiagnostics()
@@ -54,20 +54,24 @@ if (hasCommandLineHelpArg(userArgs)) {
   process.stdout.write(`${getCommandLineArgumentsHelp()}\n`)
   process.exit(0)
 } else app.whenReady().then(async () => {
-  const shellPathResult = await hydratePosixShellPath()
-  if (shellPathResult.timedOut || shellPathResult.error) {
-    logEvent(
-      'posix-shell-path-probe-failed',
-      {
-        shell: shellPathResult.shell ?? null,
-        timedOut: shellPathResult.timedOut ?? false,
-        error: shellPathResult.error ?? null
-      },
-      'warn'
-    )
-  } else if (shellPathResult.updated) {
-    logEvent('posix-shell-path-hydrated', { shell: shellPathResult.shell ?? null })
-  }
+  // Probe the user's login shell PATH in the background so opening PickerWindow /
+  // EditorWindow is never blocked by slow ~/.bashrc or ~/.zshrc scripts; first-run
+  // onboarding and PTY / CLI detection await waitForPosixShellPathHydration().
+  void startPosixShellPathHydration().then((shellPathResult) => {
+    if (shellPathResult.timedOut || shellPathResult.error) {
+      logEvent(
+        'posix-shell-path-probe-failed',
+        {
+          shell: shellPathResult.shell ?? null,
+          timedOut: shellPathResult.timedOut ?? false,
+          error: shellPathResult.error ?? null
+        },
+        'warn'
+      )
+    } else if (shellPathResult.updated) {
+      logEvent('posix-shell-path-hydrated', { shell: shellPathResult.shell ?? null })
+    }
+  })
 
   initAppConfig()
   initAppState()
@@ -75,6 +79,9 @@ if (hasCommandLineHelpArg(userArgs)) {
   const startupArgs = resolveStartupArgs(userArgs, process.cwd())
 
   if (!startupArgs.noGlobalState) {
+    if (!isOnboardingCompleted()) {
+      await waitForPosixShellPathHydration()
+    }
     const onboarding = await runFirstRunOnboarding({
       isCompleted: isOnboardingCompleted,
       tools: getRegisteredTools(),

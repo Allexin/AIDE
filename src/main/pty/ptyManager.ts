@@ -8,7 +8,12 @@ import { getToolById, getDefaultTool } from './cliTools/registry'
 import { cliLog } from './cliTools/cliLogger'
 import { getHookServer } from '../hooks/hookServer'
 import type { HookBinding } from '../hooks/hookServer'
-import { defaultShell, ensurePosixLocalBinInPath, type EnsurePosixLocalBinOptions } from '../platform'
+import {
+  defaultShell,
+  ensurePosixLocalBinInPath,
+  waitForPosixShellPathHydration,
+  type EnsurePosixLocalBinOptions
+} from '../platform'
 import { getDefaultToolId, type SavedSessionEntry } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
 import { logEvent, countPtyData } from '../diagnostics'
@@ -156,6 +161,7 @@ export class PtyManager {
     newToolId: string | undefined,
     activatedTools: string[] = [],
   ): Promise<{ tabs: SessionTabInfo[]; activeSessionId: string | null }> {
+    await waitForPosixShellPathHydration()
     this.activatedTools = activatedTools
     const restorable = selectedSessions.filter((entry) => !!entry.sessionId)
     if (restorable.length > 0) {
@@ -247,18 +253,21 @@ export class PtyManager {
   }
 
   async createNewSessionTab(toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
+    await waitForPosixShellPathHydration()
     const tool = (toolId ? getToolById(toolId) : undefined) ?? getDefaultTool(activatedTools, getDefaultToolId())
     await tool.prepareProject?.(this.projectPath)
     return this.spawnNewSessionTab(tool)
   }
 
   async resumeSessionTab(sessionId: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
+    await waitForPosixShellPathHydration()
     const tool = (toolId ? getToolById(toolId) : undefined) ?? getDefaultTool(activatedTools, getDefaultToolId())
     await tool.prepareProject?.(this.projectPath)
     return this.spawnResumeTab(sessionId, false, tool)
   }
 
   async createNewSessionWithPrompt(prompt: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
+    await waitForPosixShellPathHydration()
     const tool = (toolId ? getToolById(toolId) : undefined) ?? getDefaultTool(activatedTools, getDefaultToolId())
     await tool.prepareProject?.(this.projectPath)
     const tabInfo = this.spawnNewSessionTab(tool)
@@ -415,6 +424,7 @@ export class PtyManager {
    *  leaving other tools' tabs untouched. The renderer is told about the replacement before the
    *  old tab goes, because it never drops its last tab. */
   async restartToolTabs(toolId: string): Promise<Array<{ oldTabId: string; newTabId: string }>> {
+    await waitForPosixShellPathHydration()
     const old = [...this.tabs.values()].filter((t) => t.tool.id === toolId)
     if (old.length === 0) return []
 

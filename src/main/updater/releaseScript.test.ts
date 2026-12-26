@@ -339,8 +339,9 @@ describe('scripts/release.mjs cross-platform support', () => {
       files?: string[]
       afterPack?: string
       asarUnpack?: string[]
-      win?: { artifactName?: string }
-      linux?: { icon?: string; target?: Array<{ target: string }> }
+      compression?: string
+      win?: { artifactName?: string; compression?: string }
+      linux?: { icon?: string; compression?: string; target?: Array<{ target: string }> }
       appImage?: { artifactName?: string }
       deb?: { artifactName?: string }
     }
@@ -357,6 +358,12 @@ describe('scripts/release.mjs cross-platform support', () => {
       ])
     )
     expect(cfg.linux?.icon).toBe('app_icon.png')
+    // Keep maximum compression scoped to win (.7z unpacked once); global maximum forces
+    // slow xz SquashFS decompression on every Linux AppImage mount, and linux.compression
+    // would be forwarded to fpm --deb-compression.
+    expect(cfg.compression).toBeUndefined()
+    expect(cfg.linux?.compression).toBeUndefined()
+    expect(cfg.win?.compression).toBe('maximum')
     const version = '0.1.503'
     expect(cfg.win?.artifactName?.replace('${version}', version)).toBe(installAssetName(version, 'win32'))
     expect(cfg.appImage?.artifactName?.replace('${version}', version)).toBe(installAssetName(version, 'linux'))

@@ -1,13 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import Editor, { DiffEditor, OnMount } from '@monaco-editor/react'
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { OnMount } from '@monaco-editor/react'
 import type * as MonacoNS from 'monaco-editor'
-import '../../monacoSetup'
 import { useEditorStore } from '../../store/useEditorStore'
 import { usePanelStore } from '../../store/usePanelStore'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
 import { logManager } from '../../store/useLogStore'
 import BinaryViewer, { type BinaryViewKind } from '../editor/BinaryViewer'
+import { shouldMountDiffEditor, shouldMountMonaco } from '../editor/monacoActivation'
 import { formatFileSize, getMediaKind, isBinaryMediaKind, isMarkdownFile } from '../../../../shared/mediaTypes'
+
+const MonacoSurface = React.lazy(() => import('../editor/MonacoSurface'))
 
 const LOG_CH = 'Editor Debug'
 function editorLog(msg: string): void {
@@ -395,9 +397,27 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
   const [previewMode, setPreviewMode] = useState<'preview' | 'code'>('preview')
   const [markdownPreviewContent, setMarkdownPreviewContent] = useState<string>('')
   const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null)
+  const [hasTextContent, setHasTextContent] = useState(false)
+  const [monacoActivated, setMonacoActivated] = useState(false)
+  const [diffActivated, setDiffActivated] = useState(false)
 
   const isDualMode = binaryView?.kind === 'svg' || binaryView?.kind === 'markdown'
   const isShowingBinary = binaryView !== null && !(isDualMode && previewMode === 'code')
+  const mountMonaco = shouldMountMonaco({
+    hasTextContent,
+    isShowingBinary,
+    diffMode,
+    alreadyActivated: monacoActivated
+  })
+  const mountDiff = shouldMountDiffEditor(diffMode, diffActivated)
+
+  useEffect(() => {
+    if (mountMonaco && !monacoActivated) setMonacoActivated(true)
+  }, [mountMonaco, monacoActivated])
+
+  useEffect(() => {
+    if (mountDiff && !diffActivated) setDiffActivated(true)
+  }, [mountDiff, diffActivated])
 
   // ── Sibling navigation for previewed files (← / →) ──────────────────────────
   const dirContents = useFileTreeStore((s) => s.dirContents)
@@ -487,6 +507,7 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       loadedRelativePathRef.current = useEditorStore.getState().openRelativePath
       diskContentRef.current = content
       diskMtimeRef.current = mtime
+      setHasTextContent(true)
       setDirty(false)
       const lang = getLanguage(filePath)
       setLanguage(lang)
@@ -568,6 +589,9 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         loadedRelativePathRef.current = useEditorStore.getState().openRelativePath
         diskContentRef.current = ''
         diskMtimeRef.current = readResult.mtime
+        pendingContentRef.current = null
+        pendingLangRef.current = null
+        setHasTextContent(false)
         setDirty(false)
         setDiffMode(false)
         setImageDims(null)
@@ -667,6 +691,9 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
       // Editor is being closed
       loadedFileRef.current = null
       loadedRelativePathRef.current = null
+      pendingContentRef.current = null
+      pendingLangRef.current = null
+      setHasTextContent(false)
       setDirty(false)
       setDiffMode(false)
       setNoDiffState(null)
@@ -716,6 +743,9 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
     setTriggerDiffNow(false)
     const filePath = loadedFileRef.current
     if (filePath) {
+      if (binaryViewRef.current?.kind === 'svg' || binaryViewRef.current?.kind === 'markdown') {
+        setPreviewMode('code')
+      }
       loadDiff(filePath, diskContentRef.current, 'context')
     }
   }, [triggerDiffNow, setTriggerDiffNow, loadDiff])
@@ -798,7 +828,16 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         return
       }
 
-      if (!editorRef.current) return
+      if (!editorRef.current) {
+        // Monaco has not mounted yet (e.g. viewing Markdown/SVG preview or loading lazy chunk):
+        // keep disk state and pending content fresh so switching to Code/Diff sees the latest file.
+        diskContentRef.current = result.content
+        diskMtimeRef.current = result.mtime
+        if (pendingContentRef.current !== null) {
+          pendingContentRef.current = result.content
+        }
+        return
+      }
       const hasLocalChanges = dirtyRef.current
 
       if (!hasLocalChanges) {
@@ -1309,46 +1348,22 @@ export default function EditorPanel({ style }: EditorPanelProps): React.ReactEle
         </button>
       </div>
 
-      {/* ── Editor area — Monaco stays mounted; BinaryViewer overlays when active ── */}
+      {/* ── Editor area — Monaco mounts lazily on first code/diff view and stays mounted; BinaryViewer overlays when active ── */}
       <div style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
-        {/* Regular Monaco Editor */}
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            display: isShowingBinary || diffMode ? 'none' : 'block'
-          }}
-        >
-          <Editor
-            theme="vs-dark"
-            defaultValue=""
-            language={language}
-            onMount={handleEditorMount}
-            options={monacoOptions}
-          />
-        </div>
-
-        {/* Monaco Diff Editor */}
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            display: !isShowingBinary && diffMode ? 'block' : 'none'
-          }}
-        >
-          <DiffEditor
-            theme="vs-dark"
-            original={headContent}
-            modified={diffDiskContent}
-            options={{
-              readOnly: true,
-              renderSideBySide: true,
-              automaticLayout: true,
-              scrollBeyondLastLine: false,
-              minimap: { enabled: false }
-            }}
-          />
-        </div>
+        {mountMonaco && (
+          <Suspense fallback={<div style={{ position: 'absolute', inset: 0, background: '#1e1e1e' }} />}>
+            <MonacoSurface
+              language={language}
+              onMount={handleEditorMount}
+              options={monacoOptions}
+              hidden={isShowingBinary}
+              diffMode={diffMode}
+              mountDiff={mountDiff}
+              headContent={headContent}
+              diffDiskContent={diffDiskContent}
+            />
+          </Suspense>
+        )}
 
         {/* Read-only Binary / Media Viewer */}
         {isShowingBinary && binaryView && openFile && openRelativePath && (

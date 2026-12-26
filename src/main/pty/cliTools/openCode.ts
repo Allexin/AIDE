@@ -13,7 +13,7 @@
 import { basename } from 'path'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { listProcesses } from '../../platform'
+import { listProcesses, waitForPosixShellPathHydration } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import type { CliTool, CliSession, UsageInfo, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
 import type { HookBinding } from '../../hooks/hookServer'
@@ -129,6 +129,7 @@ function readConfig(): OpenCodeConfig | null {
 // ── Install check ─────────────────────────────────────────────────────────────
 
 async function installProblem(): Promise<string | null> {
+  await waitForPosixShellPathHydration()
   const executable = resolveOpenCodeExecutable()
   if (!executable) return 'Not found in PATH'
   const found = await openCodeMajorVersion(executable)
