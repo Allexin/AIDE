@@ -2,7 +2,7 @@ import http from 'http'
 import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 import { logEvent } from '../../diagnostics'
 import { McpServer, type RequestContext, type ToolDefinition } from '../mcp/protocol'
-import { CODEX_SESSION_CONTEXT_TOOL } from '../mcp/tools'
+import { CODEX_SESSION_CONTEXT_TOOL, type McpScope } from '../mcp/tools'
 import { orchestrators } from '../orchestrators'
 import { tabActivity } from '../../pty/tabActivity'
 import { inWaitScope, isSignificant, pipelineEvents, type PipelineEvent } from '../events'
@@ -32,6 +32,12 @@ import { pruneStaleRuntimes, removeAllProjectRuntimes, removeProjectRuntime, wri
  * guarantees as the hook server: localhost only, permanent 'error' listeners.
  */
 
+export interface ScopedMcpConfig {
+  serverName: string
+  instructions: string | ((context: RequestContext) => string)
+  tools: (context: RequestContext) => ToolDefinition[]
+}
+
 export interface PipelineServerOptions {
   runtimeDir: string
   serverName: string
@@ -39,6 +45,8 @@ export interface PipelineServerOptions {
   instructions: string | ((context: RequestContext) => string)
   /** The tools for the connection that asks; read for every request. */
   tools: (context: RequestContext) => ToolDefinition[]
+  /** Optional scoped MCP servers mounted at `/mcp/core` and `/mcp/orchestration`. */
+  scopes?: Partial<Record<Exclude<McpScope, 'all'>, ScopedMcpConfig>>
   /** Why a tool missing from that list cannot be called (see ServerInfo.unavailableTool). */
   unavailableTool?: (name: string, context: RequestContext) => string | null
   /** Fallback tab resolution from request `_meta` session/conversation ids when a shared-config CLI cannot send `x-aide-tab` (e.g. Antigravity). */
@@ -62,6 +70,7 @@ export interface McpHttpEndpoint {
 
 interface HttpMcpSession {
   id: string
+  scope: McpScope
   projectPath: string
   tabIds: Set<string>
   sseStreams: Set<http.ServerResponse>
@@ -152,6 +161,7 @@ export class PipelineServer {
   private readonly httpSessions = new Map<string, HttpMcpSession>()
   private readonly httpSseByTab = new Map<string, Set<http.ServerResponse>>()
   private mcp: McpServer | null = null
+  private readonly scopedMcps = new Map<Exclude<McpScope, 'all'>, McpServer>()
   private options: PipelineServerOptions | null = null
   private readonly channels = new Map<string, OpenChannel>()
 
@@ -160,6 +170,18 @@ export class PipelineServer {
     this.options = options
     this.token = randomBytes(24).toString('hex')
     this.mcp = new McpServer({ name: options.serverName, version: options.serverVersion, instructions: options.instructions, unavailableTool: options.unavailableTool }, options.tools)
+    this.scopedMcps.clear()
+    for (const scope of ['core', 'orchestration'] as const) {
+      const cfg = options.scopes?.[scope]
+      if (!cfg) continue
+      this.scopedMcps.set(
+        scope,
+        new McpServer(
+          { name: cfg.serverName, version: options.serverVersion, instructions: cfg.instructions, unavailableTool: options.unavailableTool },
+          cfg.tools
+        )
+      )
+    }
     pruneStaleRuntimes(options.runtimeDir, isAlive)
     this.server = http.createServer((req, res) => { void this.handle(req, res) })
     await new Promise<void>((resolve, reject) => {
@@ -187,17 +209,26 @@ export class PipelineServer {
 
   isRunning(): boolean { return this.server !== null }
 
-  /** Direct Streamable HTTP MCP connection details for a project (and optionally a tab). */
-  mcpEndpoint(projectPath: string, tabId?: string | null): McpHttpEndpoint | null {
+  /** Direct Streamable HTTP MCP connection details for a project (and optionally a tab and scope). */
+  mcpEndpoint(projectPath: string, tabId?: string | null, scope: McpScope = 'all'): McpHttpEndpoint | null {
     if (!this.server || !this.port || !this.token) return null
+    const suffix = scope === 'all' ? '' : `/${scope}`
     return {
-      url: `http://127.0.0.1:${this.port}/mcp`,
+      url: `http://127.0.0.1:${this.port}/mcp${suffix}`,
       headers: {
         'x-aide-token': this.token,
         'x-aide-project-b64': Buffer.from(projectPath, 'utf8').toString('base64')
       },
       tabHeaders: tabId ? { 'x-aide-tab': tabId } : {}
     }
+  }
+
+  private mcpForScope(scope: McpScope): McpServer {
+    if (scope !== 'all') {
+      const scoped = this.scopedMcps.get(scope)
+      if (scoped) return scoped
+    }
+    return this.mcp!
   }
 
   /** Publish a discovery file so agents working in `projectPath` can reach this instance. */
@@ -215,7 +246,7 @@ export class PipelineServer {
         if (!res.destroyed && !res.writableEnded) res.end()
       }
       this.httpSessions.delete(id)
-      this.mcp?.forgetConnection(id)
+      this.mcpForScope(session.scope).forgetConnection(id)
     }
   }
 
@@ -245,9 +276,10 @@ export class PipelineServer {
     for (const res of this.openStreams) res.end()
     this.openStreams.clear()
     this.mcpNotificationStreams.clear()
-    for (const id of this.httpSessions.keys()) this.mcp?.forgetConnection(id)
+    for (const [id, session] of this.httpSessions) this.mcpForScope(session.scope).forgetConnection(id)
     this.httpSessions.clear()
     this.httpSseByTab.clear()
+    this.scopedMcps.clear()
     const srv = this.server
     this.server = null
     if (srv) {
@@ -293,7 +325,7 @@ export class PipelineServer {
       for (const res of tabStreams) sseTargets.add(res)
     }
     for (const session of this.httpSessions.values()) {
-      if (session.projectPath === projectPath && session.tabIds.has(tabId)) {
+      if (session.projectPath === projectPath && session.scope !== 'orchestration' && session.tabIds.has(tabId)) {
         for (const res of session.sseStreams) sseTargets.add(res)
       }
     }
@@ -324,20 +356,25 @@ export class PipelineServer {
         res.writeHead(403, { 'content-type': 'text/plain' }).end('Forbidden')
         return
       }
+      const mcpScope: McpScope | null =
+        url.pathname === '/mcp' ? 'all'
+          : url.pathname === '/mcp/core' ? 'core'
+            : url.pathname === '/mcp/orchestration' ? 'orchestration'
+              : null
       const tabId = headerTabId(req)
       if (tabId) {
         orchestrators.touch(projectPath, tabId)
-        // An agent calling the pipeline is working, whatever its PTY shows. Messages on /mcp are read first:
+        // An agent calling the pipeline is working, whatever its PTY shows. Messages on /mcp* are read first:
         // a notification (notifications/cancelled) means the agent stopped, not that it works.
-        if (url.pathname !== '/mcp' && url.pathname !== '/mcp/notifications') tabActivity.markBusy(tabId)
+        if (mcpScope === null && url.pathname !== '/mcp/notifications') tabActivity.markBusy(tabId)
       }
-      if (req.method === 'POST' && url.pathname === '/mcp') await this.handleMcp(req, res, projectPath, this.mcp!, true)
-      else if (req.method === 'GET' && url.pathname === '/mcp') this.handleMcpSse(req, res, projectPath, tabId)
-      else if (req.method === 'DELETE' && url.pathname === '/mcp') this.handleMcpDelete(req, res, projectPath)
+      if (mcpScope !== null && req.method === 'POST') await this.handleMcp(req, res, projectPath, this.mcpForScope(mcpScope), mcpScope)
+      else if (mcpScope !== null && req.method === 'GET') this.handleMcpSse(req, res, projectPath, tabId, mcpScope)
+      else if (mcpScope !== null && req.method === 'DELETE') this.handleMcpDelete(req, res, projectPath)
       else if (req.method === 'GET' && url.pathname === '/mcp/notifications') this.handleMcpNotifications(res, projectPath, tabId)
       else if (req.method === 'POST' && url.pathname === '/step') {
         const channel = this.channels.get(String(req.headers['x-aide-step'] ?? ''))
-        if (channel && channel.projectPath === projectPath) await this.handleMcp(req, res, projectPath, channel.mcp, false)
+        if (channel && channel.projectPath === projectPath) await this.handleMcp(req, res, projectPath, channel.mcp, null)
         else res.writeHead(404, { 'content-type': 'text/plain' }).end('No such step')
       }
       else if (req.method === 'GET' && url.pathname === '/events') this.handleEvents(url, res, projectPath)
@@ -357,7 +394,7 @@ export class PipelineServer {
     res: http.ServerResponse,
     projectPath: string,
     mcp: McpServer,
-    enableSessions: boolean
+    sessionScope: McpScope | null
   ): Promise<void> {
     res.setTimeout(0)
     const connection = new AbortController()
@@ -398,11 +435,12 @@ export class PipelineServer {
     let connectionId = shimConnId
     let issuedSessionId: string | null = null
 
-    if (enableSessions && !shimConnId) {
+    if (sessionScope !== null && !shimConnId) {
       const requestedSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : ''
       if (isInitializeRequest(payload)) {
         const session: HttpMcpSession = {
           id: randomUUID(),
+          scope: sessionScope,
           projectPath,
           tabIds: new Set(tabId ? [tabId] : []),
           sseStreams: new Set()
@@ -443,7 +481,7 @@ export class PipelineServer {
     }
   }
 
-  private handleMcpSse(req: http.IncomingMessage, res: http.ServerResponse, projectPath: string, tabId: string | null): void {
+  private handleMcpSse(req: http.IncomingMessage, res: http.ServerResponse, projectPath: string, tabId: string | null, scope: McpScope): void {
     res.setTimeout(0)
     res.writeHead(200, {
       'content-type': 'text/event-stream',
@@ -461,7 +499,9 @@ export class PipelineServer {
       if (tabId) boundSession.tabIds.add(tabId)
     }
 
-    const tabKey = tabId ? `${projectPath}\n${tabId}` : null
+    // Only core/all streams receive tab-scoped server notifications (subagents live on core),
+    // preventing duplicate delivery when a tab connects to both `aide` and `aide_orchestration`.
+    const tabKey = tabId && scope !== 'orchestration' ? `${projectPath}\n${tabId}` : null
     if (tabKey) {
       let set = this.httpSseByTab.get(tabKey)
       if (!set) {
@@ -502,7 +542,7 @@ export class PipelineServer {
           if (!stream.destroyed && !stream.writableEnded) stream.end()
         }
         this.httpSessions.delete(sessionId)
-        this.mcp?.forgetConnection(sessionId)
+        this.mcpForScope(session.scope).forgetConnection(sessionId)
       }
     }
     res.writeHead(200).end()

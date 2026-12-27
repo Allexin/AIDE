@@ -183,16 +183,38 @@ export function openCodeLaunchConfigContent(input: OpenCodeLaunchConfigInput): s
   const next: Record<string, unknown> = { ...config }
 
   if (input.mcpServers.length > 0) {
-    const mcp = { ...((config.mcp && typeof config.mcp === 'object' && !Array.isArray(config.mcp) ? config.mcp : {}) as Record<string, unknown>) }
+    const existingMcp = (config.mcp && typeof config.mcp === 'object' && !Array.isArray(config.mcp)
+      ? config.mcp
+      : {}) as Record<string, unknown>
+    const existingServers = (existingMcp.servers && typeof existingMcp.servers === 'object' && !Array.isArray(existingMcp.servers)
+      ? existingMcp.servers
+      : {}) as Record<string, unknown>
+
+    // OpenCode 2's native `Config.MCP` schema puts servers under `mcp.servers` (and uses
+    // `disabled?: boolean` + `codemode?: boolean`). Flat `mcp.<name>` entries trigger the v1
+    // compatibility layer which strips `codemode`, so lift any flat user entries into `servers`.
+    const servers: Record<string, unknown> = { ...existingServers }
+    for (const [key, value] of Object.entries(existingMcp)) {
+      if (key === 'servers' || key === 'timeout') continue
+      if (value && typeof value === 'object' && !Array.isArray(value) && !(key in servers)) {
+        servers[key] = value
+      }
+    }
+
     for (const server of input.mcpServers) {
-      mcp[server.name] = {
+      const entry: Record<string, unknown> = {
         type: 'remote',
         url: server.url,
         headers: { ...server.headers, ...server.tabHeaders },
-        oauth: false,
-        enabled: true
+        oauth: false
       }
+      if (server.eagerTools && server.eagerTools.length > 0) entry.codemode = false
+      else if (server.defer) entry.codemode = true
+      servers[server.name] = entry
     }
+
+    const mcp: Record<string, unknown> = { servers }
+    if (existingMcp.timeout !== undefined) mcp.timeout = existingMcp.timeout
     next.mcp = mcp
   }
 

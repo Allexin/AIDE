@@ -6,12 +6,12 @@ import { join, relative, sep } from 'path'
 import { logEvent } from '../diagnostics'
 import { pipelineServer } from './server/pipelineServer'
 import { writeLauncher } from './server/runtimeFiles'
-import { AIDE_WORK_INSTRUCTION, buildPipelineTools, serverInstructions } from './mcp/tools'
+import { AIDE_WORK_INSTRUCTION, buildPipelineTools, filterToolsByScope, serverInstructions } from './mcp/tools'
 import { getAppConfig } from '../config/appConfig'
 import { getActivatedTools } from '../config/appState'
 import { orchestrators } from './orchestrators'
 import { setLaunchMcpProvider } from '../pty/ptyManager'
-import { aideMcpServers } from '../aideMcp/launch'
+import { AIDE_MCP_SERVER_NAME, AIDE_ORCHESTRATION_MCP_SERVER_NAME, aideMcpServers } from '../aideMcp/launch'
 import { PipelineManager } from './manager'
 import { PipelineViewService } from './viewService'
 import { sharedPipelinesDir } from './engine/library'
@@ -221,9 +221,68 @@ export async function startPipelineServer(): Promise<void> {
   detachAppEndpointsActivity = appEndpoints.attach()
   try {
     launcherPath = writeLauncher(runtimeDir(), process.execPath, shimPath())
+    const buildToolsForProject = (projectPath: string) => {
+      const features = projectFeatures(projectPath)
+      return buildPipelineTools(() => ({
+        aideVersion: app.getVersion(),
+        launcherPath,
+        manager: pipelineManager,
+        enabledClis: () => activeHeadlessTools().map((tool) => ({ id: tool.id, name: tool.name })),
+        authoringGuide,
+        smoke: (proj, machineId, pingAgents, options) =>
+          smokeTestMachine(pipelineManager, proj, machineId, pingAgents, { isEnabled: isCliEnabled, signal: options?.signal }),
+        plans: planService,
+        memory: memoryService,
+        planGuide,
+        toolbarGuide,
+        viewerGuide,
+        workInstruction,
+        cacheTtl: tabCacheTtl,
+        features,
+        viewShow: (proj, tabId, args) => viewerService.show(proj, tabId, args),
+        webView: {
+          open: (proj, tabId, args) => webViewService.openFromAgent(proj, tabId, args),
+          close: (proj) => webViewService.closeFromAgent(proj)
+        },
+        fileTree: {
+          highlight: (proj, paths) => fileTreeHighlightService.highlight(proj, paths)
+        },
+        agents: {
+          list: (proj, tabId, scope) => agentMessaging.listAgentsWithPeers(proj, tabId, scope),
+          send: (proj, tabId, to, message) => agentMessaging.sendMessage(proj, tabId, to, message)
+        },
+        subagents: {
+          service: subagents,
+          liveTab: (proj, tabId) => [...ptyRegistry.values()].some((mgr) =>
+            mgr.getProjectPath() === proj && mgr.getTabs().some((tab) => tab.tabId === tabId)
+          ),
+          installedClis: async () => {
+            const candidates = activeHeadlessTools()
+            const installed = await Promise.allSettled(candidates.map(async (tool) =>
+              await tool.isInstalled()
+                ? [{
+                    id: tool.id,
+                    name: tool.name,
+                    supportsMessage: Boolean(tool.headless?.supportsMessage),
+                    supportsResume: Boolean(tool.headless?.supportsResume)
+                  }]
+                : []
+            ))
+            return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
+          },
+          enabledClis: () => activeHeadlessTools().map((tool) => tool.id)
+        },
+        apps: {
+          list: (proj, tabId) => appEndpoints.listApps(proj, tabId),
+          attach: (proj, tabId, id, force) => appEndpoints.attachApp(proj, tabId, id, force),
+          call: (proj, tabId, action, args, appId) => appEndpoints.callAction(proj, tabId, action, args, appId),
+          detach: (proj, tabId, appId) => appEndpoints.detachApp(proj, tabId, appId)
+        }
+      }))
+    }
     await pipelineServer.start({
       runtimeDir: runtimeDir(),
-      serverName: 'aide',
+      serverName: AIDE_MCP_SERVER_NAME,
       serverVersion: app.getVersion(),
       agentHandlers: {
         list: () => agentMessaging.listLocal(),
@@ -239,87 +298,49 @@ export async function startPipelineServer(): Promise<void> {
       // A feature switched off in Settings leaves its part out.
       instructions: (context) => {
         const features = projectFeatures(context.projectPath)
-        return serverInstructions(workInstruction(), features)
+        return serverInstructions(workInstruction(), features, 'all')
       },
       // The switches of the asking project, read for every request (a client reads the list at initialize).
       unavailableTool: (name, context) => {
         const feature = toolFeature(name)
         return feature && !projectFeatures(context.projectPath)[feature] ? featureOffText(feature) : null
       },
-      tools: (context) => {
-        const features = projectFeatures(context.projectPath)
-        return buildPipelineTools(() => ({
-          aideVersion: app.getVersion(),
-          launcherPath,
-          manager: pipelineManager,
-          enabledClis: () => activeHeadlessTools().map((tool) => ({ id: tool.id, name: tool.name })),
-          authoringGuide,
-          smoke: (projectPath, machineId, pingAgents, options) =>
-            smokeTestMachine(pipelineManager, projectPath, machineId, pingAgents, { isEnabled: isCliEnabled, signal: options?.signal }),
-          plans: planService,
-          memory: memoryService,
-          planGuide,
-          toolbarGuide,
-          viewerGuide,
-          workInstruction,
-          cacheTtl: tabCacheTtl,
-          features,
-          viewShow: (projectPath, tabId, args) => viewerService.show(projectPath, tabId, args),
-          webView: {
-            open: (projectPath, tabId, args) => webViewService.openFromAgent(projectPath, tabId, args),
-            close: (projectPath) => webViewService.closeFromAgent(projectPath)
-          },
-          fileTree: {
-            highlight: (projectPath, paths) => fileTreeHighlightService.highlight(projectPath, paths)
-          },
-          agents: {
-            list: (projectPath, tabId, scope) => agentMessaging.listAgentsWithPeers(projectPath, tabId, scope),
-            send: (projectPath, tabId, to, message) => agentMessaging.sendMessage(projectPath, tabId, to, message)
-          },
-          subagents: {
-            service: subagents,
-            liveTab: (projectPath, tabId) => [...ptyRegistry.values()].some((mgr) =>
-              mgr.getProjectPath() === projectPath && mgr.getTabs().some((tab) => tab.tabId === tabId)
-            ),
-            installedClis: async () => {
-              const candidates = activeHeadlessTools()
-              const installed = await Promise.allSettled(candidates.map(async (tool) =>
-                await tool.isInstalled()
-                  ? [{
-                      id: tool.id,
-                      name: tool.name,
-                      supportsMessage: Boolean(tool.headless?.supportsMessage),
-                      supportsResume: Boolean(tool.headless?.supportsResume)
-                    }]
-                  : []
-              ))
-              return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
-            },
-            enabledClis: () => activeHeadlessTools().map((tool) => tool.id)
-          },
-          apps: {
-            list: (projectPath, tabId) => appEndpoints.listApps(projectPath, tabId),
-            attach: (projectPath, tabId, id, force) => appEndpoints.attachApp(projectPath, tabId, id, force),
-            call: (projectPath, tabId, action, args, appId) => appEndpoints.callAction(projectPath, tabId, action, args, appId),
-            detach: (projectPath, tabId, appId) => appEndpoints.detachApp(projectPath, tabId, appId)
-          }
-        }))
+      tools: (context) => buildToolsForProject(context.projectPath),
+      scopes: {
+        core: {
+          serverName: AIDE_MCP_SERVER_NAME,
+          instructions: (context) => serverInstructions(workInstruction(), projectFeatures(context.projectPath), 'core'),
+          tools: (context) => filterToolsByScope(buildToolsForProject(context.projectPath), 'core')
+        },
+        orchestration: {
+          serverName: AIDE_ORCHESTRATION_MCP_SERVER_NAME,
+          instructions: (context) => serverInstructions(workInstruction(), projectFeatures(context.projectPath), 'orchestration'),
+          tools: (context) => filterToolsByScope(buildToolsForProject(context.projectPath), 'orchestration')
+        }
       }
     })
     tabActivity.on('forget', forgetSubagents)
     tabActivity.on('draft-changed', onSubagentTabActivity)
     tabActivity.on('idle', onSubagentTabActivity)
     logEvent('pipeline-server-started', { port: pipelineServer.getPort() })
-    // CLI tabs connect directly to AIDE's local Streamable HTTP MCP endpoint.
+    // CLI tabs connect directly to AIDE's scoped Streamable HTTP MCP endpoints:
+    // `aide` (core, eager) and `aide_orchestration` (pipelines/plans/memory, deferred).
     setLaunchMcpProvider((tool, tabId, projectPath) => {
-      const endpoint = pipelineServer.mcpEndpoint(projectPath, tabId)
-      if (!endpoint) return []
-      const eagerTools = buildPipelineTools(() => ({
-        aideVersion: app.getVersion(),
-        launcherPath,
-        features: projectFeatures(projectPath)
-      })).filter((t) => !t.hidden).map((t) => t.name)
-      return aideMcpServers(tool, endpoint, eagerTools)
+      const core = pipelineServer.mcpEndpoint(projectPath, tabId, 'core')
+      if (!core) return []
+      const features = projectFeatures(projectPath)
+      const orchestration = (features.pipelines || features.plans)
+        ? pipelineServer.mcpEndpoint(projectPath, tabId, 'orchestration')
+        : null
+      const coreEagerTools = filterToolsByScope(
+        buildPipelineTools(() => ({
+          aideVersion: app.getVersion(),
+          launcherPath,
+          features
+        })),
+        'core'
+      ).filter((t) => !t.hidden).map((t) => t.name)
+      return aideMcpServers(tool, { core, orchestration }, coreEagerTools)
     })
   } catch (err) {
     // Orchestration becomes unavailable; the editor itself is unaffected.

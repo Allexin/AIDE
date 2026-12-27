@@ -47,9 +47,17 @@ describe('openCodeHooks', () => {
   it('merges MCP servers and plugin paths over existing OPENCODE_CONFIG_CONTENT without dropping user plugins', () => {
     const server: LaunchMcpServer = {
       name: 'aide',
-      url: 'http://127.0.0.1:1234/mcp',
+      url: 'http://127.0.0.1:1234/mcp/core',
       headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==' },
-      tabHeaders: { 'x-aide-tab': 'tab-7' }
+      tabHeaders: { 'x-aide-tab': 'tab-7' },
+      eagerTools: ['view_show']
+    }
+    const orch: LaunchMcpServer = {
+      name: 'aide_orchestration',
+      url: 'http://127.0.0.1:1234/mcp/orchestration',
+      headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==' },
+      tabHeaders: { 'x-aide-tab': 'tab-7' },
+      defer: true
     }
     const existing = JSON.stringify({
       theme: 'dark',
@@ -60,7 +68,7 @@ describe('openCodeHooks', () => {
 
     const merged = JSON.parse(
       openCodeLaunchConfigContent({
-        mcpServers: [server],
+        mcpServers: [server, orch],
         pluginDir: 'C:\\Users\\Allex\\aide\\opencode-aide-hook',
         existing
       })
@@ -75,13 +83,22 @@ describe('openCodeHooks', () => {
       'legacy-plugin'
     ])
     expect(merged.mcp).toEqual({
-      mine: { type: 'remote', url: 'http://x' },
-      aide: {
-        type: 'remote',
-        url: 'http://127.0.0.1:1234/mcp',
-        headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==', 'x-aide-tab': 'tab-7' },
-        oauth: false,
-        enabled: true
+      servers: {
+        mine: { type: 'remote', url: 'http://x' },
+        aide: {
+          type: 'remote',
+          url: 'http://127.0.0.1:1234/mcp/core',
+          headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==', 'x-aide-tab': 'tab-7' },
+          oauth: false,
+          codemode: false
+        },
+        aide_orchestration: {
+          type: 'remote',
+          url: 'http://127.0.0.1:1234/mcp/orchestration',
+          headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==', 'x-aide-tab': 'tab-7' },
+          oauth: false,
+          codemode: true
+        }
       }
     })
 

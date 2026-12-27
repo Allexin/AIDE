@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { AIDE_WORK_INSTRUCTION, AIDE_WORK_INSTRUCTION_WITHOUT_PLANS, CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, serverInstructions, workInstructionFor } from './tools'
+import { AIDE_WORK_INSTRUCTION, AIDE_WORK_INSTRUCTION_WITHOUT_PLANS, CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, codexDiscoveryCue, filterToolsByScope, serverInstructions, workInstructionFor } from './tools'
 import { McpServer, type RequestContext } from './protocol'
 import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureName, type FeatureSet } from '../../../shared/features'
 import type { PlanService } from '../plan/planService'
@@ -257,7 +257,58 @@ describe('feature switches in the MCP server', () => {
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('agent_')
     expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('subagent_')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('mcp__aide')
+    expect(minimalOut.hookSpecificOutput.additionalContext).not.toContain('mcp__aide_orchestration')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`aide_guide`')
     expect(minimalOut.hookSpecificOutput.additionalContext).toContain('`view_show`')
+  })
+
+  it('splits tools and instructions cleanly between core (aide) and orchestration (aide_orchestration)', () => {
+    const all = buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'L', features: ALL_FEATURES_ON }))
+    const coreNames = filterToolsByScope(all, 'core').filter((t) => !t.hidden).map((t) => t.name)
+    const orchNames = filterToolsByScope(all, 'orchestration').filter((t) => !t.hidden).map((t) => t.name)
+
+    expect(coreNames).toContain('view_show')
+    expect(coreNames).toContain('web_view')
+    expect(coreNames).toContain('filetree_highlight')
+    expect(coreNames).toContain('agent_list')
+    expect(coreNames).toContain('subagent_spawn')
+    expect(coreNames).toContain('app_list')
+    expect(coreNames).toContain('aide_guide')
+    expect(coreNames.some((n) => n.startsWith('pipeline_') || n.startsWith('plan_') || n.startsWith('memory_'))).toBe(false)
+
+    expect(orchNames).toContain('pipeline_hello')
+    expect(orchNames).toContain('plan_list')
+    expect(orchNames).toContain('memory_list')
+    expect(orchNames.every((n) => n.startsWith('pipeline_') || n.startsWith('plan_') || n.startsWith('memory_'))).toBe(true)
+    expect(coreNames.length + orchNames.length).toBe(all.filter((t) => !t.hidden).length)
+
+    // Hidden Codex SessionStart hook tool stays on core (`aide`).
+    expect(filterToolsByScope(all, 'core').some((t) => t.name === CODEX_SESSION_CONTEXT_TOOL)).toBe(true)
+    expect(filterToolsByScope(all, 'orchestration').some((t) => t.name === CODEX_SESSION_CONTEXT_TOOL)).toBe(false)
+
+    // Scoped instructions each stay within the 240-char leading summary cap and avoid cross-domain bleed.
+    const coreText = serverInstructions(AIDE_WORK_INSTRUCTION, ALL_FEATURES_ON, 'core')
+    const orchText = serverInstructions(AIDE_WORK_INSTRUCTION, ALL_FEATURES_ON, 'orchestration')
+    const coreFirst = coreText.slice(0, coreText.indexOf('. ') + 1)
+    const orchFirst = orchText.slice(0, orchText.indexOf('. ') + 1)
+    expect(coreFirst.length).toBeLessThanOrEqual(240)
+    expect(orchFirst.length).toBeLessThanOrEqual(240)
+
+    expect(coreText).toContain('view_show')
+    expect(coreText).toContain('images')
+    expect(coreText).toContain('instead of reading it into context')
+    expect(coreText).not.toContain('pipeline_hello')
+    expect(coreText).not.toContain(AIDE_WORK_INSTRUCTION)
+
+    expect(orchText).toContain('pipeline_hello')
+    expect(orchText).toContain('plan_*')
+    expect(orchText).toContain(AIDE_WORK_INSTRUCTION)
+    expect(orchText).not.toContain('view_show')
+    expect(orchText).not.toContain('subagent_spawn')
+
+    // Codex discovery cue names both namespaces when pipelines/plans are enabled, and only mcp__aide otherwise.
+    expect(codexDiscoveryCue(ALL_FEATURES_ON)).toContain('mcp__aide')
+    expect(codexDiscoveryCue(ALL_FEATURES_ON)).toContain('mcp__aide_orchestration')
+    expect(codexDiscoveryCue({ pipelines: false, plans: false, agents: true, webView: true })).not.toContain('mcp__aide_orchestration')
   })
 })

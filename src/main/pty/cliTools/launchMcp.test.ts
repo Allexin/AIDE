@@ -94,17 +94,33 @@ describe('AIDE MCP server at launch', () => {
     expect(failedMcp).toEqual({})
   })
 
-  it('gives Claude Code, Cursor and OpenCode the HTTP server with the tab identity', () => {
+  it('gives Claude Code, Cursor and OpenCode the HTTP servers with tab identity and OpenCode codemode hints', () => {
     const headers = { ...server.headers, ...server.tabHeaders }
+    const coreServer: LaunchMcpServer = { ...server, url: 'http://127.0.0.1:45678/mcp/core', eagerTools: ['view_show', 'aide_guide'] }
+    const orchServer: LaunchMcpServer = {
+      ...server,
+      name: 'aide_orchestration',
+      url: 'http://127.0.0.1:45678/mcp/orchestration',
+      defer: true
+    }
     expect(JSON.parse(claudeMcpConfig([server]))).toEqual({ mcpServers: { aide: { type: 'http', url: server.url, headers } } })
     expect(claudeMcpEnv([server], {})).toBeUndefined()
-    expect(claudeMcpEnv([{ ...server, eagerTools: ['pipeline_hello'] }], {})).toEqual({ ENABLE_TOOL_SEARCH: 'false' })
-    expect(claudeMcpEnv([{ ...server, eagerTools: ['pipeline_hello'] }], { ENABLE_TOOL_SEARCH: 'auto:5' })).toBeUndefined()
+    expect(claudeMcpEnv([{ ...server, eagerTools: ['view_show'] }], {})).toEqual({ ENABLE_TOOL_SEARCH: 'false' })
+    expect(claudeMcpEnv([{ ...server, eagerTools: ['view_show'] }], { ENABLE_TOOL_SEARCH: 'auto:5' })).toBeUndefined()
     expect(JSON.parse(cursorMcpPlugin([server]))).toMatchObject({ name: 'aide', mcpServers: { aide: { url: server.url, headers } } })
-    const content = JSON.parse(openCodeMcpConfigContent([server], JSON.stringify({ theme: 'dark', mcp: { mine: { type: 'remote', url: 'http://x' } } })))
+    const content = JSON.parse(openCodeMcpConfigContent(
+      [coreServer, orchServer],
+      JSON.stringify({ theme: 'dark', mcp: { mine: { type: 'remote', url: 'http://x' } } })
+    ))
     expect(content).toEqual({
       theme: 'dark',
-      mcp: { mine: { type: 'remote', url: 'http://x' }, aide: { type: 'remote', url: server.url, headers, oauth: false, enabled: true } }
+      mcp: {
+        servers: {
+          mine: { type: 'remote', url: 'http://x' },
+          aide: { type: 'remote', url: coreServer.url, headers, oauth: false, codemode: false },
+          aide_orchestration: { type: 'remote', url: orchServer.url, headers, oauth: false, codemode: true }
+        }
+      }
     })
   })
 
@@ -147,26 +163,36 @@ describe('AIDE MCP server at launch', () => {
     const path = join(project, '.agents', 'mcp_config.json')
     writeFileSync(path, JSON.stringify({ mcpServers: { mine: { command: 'node', args: ['x.js'] } } }))
 
-    const agyServer: LaunchMcpServer = { ...server, eagerTools: ['pipeline_hello', 'agent_list', 'agent_send'] }
-    expect(syncAntigravityMcpConfig(project, [agyServer], ['aide'])).toBe(true)
+    const agyServer: LaunchMcpServer = { ...server, url: 'http://127.0.0.1:45678/mcp/core', eagerTools: ['view_show', 'agent_list', 'agent_send'] }
+    const agyOrch: LaunchMcpServer = { ...server, name: 'aide_orchestration', url: 'http://127.0.0.1:45678/mcp/orchestration', defer: true }
+    expect(syncAntigravityMcpConfig(project, [agyServer, agyOrch], ['aide', 'aide_orchestration'])).toBe(true)
     expect(JSON.parse(readFileSync(path, 'utf-8')).mcpServers).toEqual({
       mine: { command: 'node', args: ['x.js'] },
       aide: {
-        url: server.url,
+        url: agyServer.url,
         headers: server.headers,
         timeoutSeconds: 3100,
         tools: {
-          pipeline_hello: { eager: true },
+          view_show: { eager: true },
           agent_list: { eager: true },
           agent_send: { eager: true }
         }
+      },
+      aide_orchestration: {
+        url: agyOrch.url,
+        headers: server.headers,
+        timeoutSeconds: 3100
       }
     })
     expect(readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8')).toBe('# local\n/.agents/mcp_config.json\n')
-    expect(syncAntigravityMcpConfig(project, [agyServer], ['aide'])).toBe(false)
+    expect(syncAntigravityMcpConfig(project, [agyServer, agyOrch], ['aide', 'aide_orchestration'])).toBe(false)
 
-    // Turned off: AIDE's entry goes, user's stays.
-    expect(syncAntigravityMcpConfig(project, [], ['aide'])).toBe(true)
+    // Pipelines + plans turned off: aide_orchestration is removed while aide and mine stay.
+    expect(syncAntigravityMcpConfig(project, [agyServer], ['aide', 'aide_orchestration'])).toBe(true)
+    expect(Object.keys(JSON.parse(readFileSync(path, 'utf-8')).mcpServers)).toEqual(['mine', 'aide'])
+
+    // Turned off completely: both AIDE entries go, user's stays.
+    expect(syncAntigravityMcpConfig(project, [], ['aide', 'aide_orchestration'])).toBe(true)
     expect(Object.keys(JSON.parse(readFileSync(path, 'utf-8')).mcpServers)).toEqual(['mine'])
 
     // Per-tab --settings merges permissions, trusts workspace, and wires title hook only when user has none.

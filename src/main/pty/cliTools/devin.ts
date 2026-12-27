@@ -17,7 +17,7 @@ import type { CliTool, CliSession, CompactionSource, SettingsField, HistoryEntry
 import type { HookBinding } from '../../hooks/hookServer'
 import { tabActivity } from '../tabActivity'
 import { DEVIN_LOCAL_MCP_CONFIG, syncDevinMcpConfig } from './devinMcp'
-import { AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
+import { AIDE_MANAGED_MCP_SERVERS } from '../../aideMcp/launch'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { findExecutable, listProcesses } from '../../platform'
 import { devinHeadless } from '../../pipeline/headless/devinHeadless'
@@ -262,7 +262,7 @@ export const devinTool: CliTool = {
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
     try {
-      if (syncDevinMcpConfig(ctx.projectPath, ctx.mcpServers, [AIDE_MCP_SERVER_NAME])) cliLog(LOG_CH, `[mcp] updated ${DEVIN_LOCAL_MCP_CONFIG} in ${ctx.projectPath}`)
+      if (syncDevinMcpConfig(ctx.projectPath, ctx.mcpServers, [...AIDE_MANAGED_MCP_SERVERS])) cliLog(LOG_CH, `[mcp] updated ${DEVIN_LOCAL_MCP_CONFIG} in ${ctx.projectPath}`)
     } catch (err) {
       cliLog(LOG_CH, `[mcp] ${err instanceof Error ? err.message : String(err)}`)
     }

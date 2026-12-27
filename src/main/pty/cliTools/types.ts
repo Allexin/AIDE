@@ -23,8 +23,10 @@ export interface LaunchMcpServer {
   tabHeaders: Record<string, string>
   /** How long one tool call may take, for CLIs that cut long calls by default. */
   toolTimeoutSec?: number
-  /** Tool names that CLIs with lazy MCP loading (e.g. Antigravity) should register eagerly upfront. */
+  /** Tool names that CLIs with lazy/deferred MCP loading (e.g. Antigravity, OpenCode) should expose eagerly upfront. */
   eagerTools?: string[]
+  /** Hint to CLIs with per-server deferred loading (e.g. OpenCode Code Mode) to keep this server deferred on demand. */
+  defer?: boolean
 }
 
 /** Context passed to CliTool.prepareLaunch at spawn time. */

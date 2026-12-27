@@ -6,7 +6,7 @@ import { join, resolve } from 'path'
 import { tmpdir } from 'os'
 import { createInterface } from 'readline'
 import { PipelineServer } from './pipelineServer'
-import { CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools } from '../mcp/tools'
+import { CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, filterToolsByScope } from '../mcp/tools'
 import { orchestrators } from '../orchestrators'
 import { pipelineEvents } from '../events'
 import { tabActivity } from '../../pty/tabActivity'
@@ -71,17 +71,30 @@ describe('pipeline server + stdio shim', () => {
   beforeAll(async () => {
     mkdirSync(nested, { recursive: true })
     server.registerProject(project)
+    const allTools = (context: { projectPath: string }) => buildPipelineTools(() => ({
+      aideVersion: '0.0.0-test',
+      launcherPath: 'aide-pipeline',
+      workInstruction: () => `Work instruction for ${context.projectPath}`
+    }))
     await server.start({
       runtimeDir,
       serverName: 'aide',
       serverVersion: '0.0.0-test',
       instructions: 'test instructions',
       resolveTabBySession: (proj, sid) => (proj === project && sid === 'conv-agy-42' ? 'tab-agy-42' : null),
-      tools: (context) => buildPipelineTools(() => ({
-        aideVersion: '0.0.0-test',
-        launcherPath: 'aide-pipeline',
-        workInstruction: () => `Work instruction for ${context.projectPath}`
-      }))
+      tools: allTools,
+      scopes: {
+        core: {
+          serverName: 'aide',
+          instructions: 'core instructions',
+          tools: (ctx) => filterToolsByScope(allTools(ctx), 'core')
+        },
+        orchestration: {
+          serverName: 'aide_orchestration',
+          instructions: 'orchestration instructions',
+          tools: (ctx) => filterToolsByScope(allTools(ctx), 'orchestration')
+        }
+      }
     })
   })
 
@@ -716,6 +729,81 @@ describe('pipeline server + stdio shim', () => {
       await fetch(endpoint.url, { method: 'DELETE', headers: { ...endpoint.headers, 'mcp-session-id': sessionId } })
       await reader.read()
       tabActivity.forget('tab-agy-42')
+    })
+
+    it('serves disjoint tool sets on /mcp/core and /mcp/orchestration and routes SSE notifications only to core', async () => {
+      const coreEp = server.mcpEndpoint(project, 'tab-split-1', 'core')!
+      const orchEp = server.mcpEndpoint(project, 'tab-split-1', 'orchestration')!
+      expect(coreEp.url).toBe(`http://127.0.0.1:${server.getPort()}/mcp/core`)
+      expect(orchEp.url).toBe(`http://127.0.0.1:${server.getPort()}/mcp/orchestration`)
+
+      const coreHeaders = { ...coreEp.headers, ...coreEp.tabHeaders, 'content-type': 'application/json' }
+      const orchHeaders = { ...orchEp.headers, ...orchEp.tabHeaders, 'content-type': 'application/json' }
+
+      const coreInit = await fetch(coreEp.url, {
+        method: 'POST',
+        headers: coreHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } })
+      })
+      const coreSid = coreInit.headers.get('mcp-session-id')!
+      expect(await coreInit.json()).toMatchObject({ result: { serverInfo: { name: 'aide' }, instructions: 'core instructions' } })
+
+      const orchInit = await fetch(orchEp.url, {
+        method: 'POST',
+        headers: orchHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } })
+      })
+      const orchSid = orchInit.headers.get('mcp-session-id')!
+      expect(await orchInit.json()).toMatchObject({ result: { serverInfo: { name: 'aide_orchestration' }, instructions: 'orchestration instructions' } })
+
+      const coreList = await (await fetch(coreEp.url, {
+        method: 'POST',
+        headers: { ...coreHeaders, 'mcp-session-id': coreSid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+      })).json() as { result: { tools: Array<{ name: string }> } }
+      const orchList = await (await fetch(orchEp.url, {
+        method: 'POST',
+        headers: { ...orchHeaders, 'mcp-session-id': orchSid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+      })).json() as { result: { tools: Array<{ name: string }> } }
+
+      const coreToolNames = coreList.result.tools.map((t) => t.name)
+      const orchToolNames = orchList.result.tools.map((t) => t.name)
+      expect(coreToolNames).toContain('view_show')
+      expect(coreToolNames).not.toContain('pipeline_hello')
+      expect(orchToolNames).toContain('pipeline_hello')
+      expect(orchToolNames).not.toContain('view_show')
+
+      // Open SSE streams on both endpoints; notification must arrive on core only (no duplicate on orchestration).
+      const coreSse = await fetch(coreEp.url, {
+        method: 'GET',
+        headers: { ...coreEp.headers, ...coreEp.tabHeaders, 'mcp-session-id': coreSid, accept: 'text/event-stream' }
+      })
+      const orchSse = await fetch(orchEp.url, {
+        method: 'GET',
+        headers: { ...orchEp.headers, ...orchEp.tabHeaders, 'mcp-session-id': orchSid, accept: 'text/event-stream' }
+      })
+      const coreReader = coreSse.body!.getReader()
+      const orchReader = orchSse.body!.getReader()
+      const dec = new TextDecoder()
+      let coreBuf = ''
+      let orchBuf = ''
+      while (!coreBuf.includes(': connected')) coreBuf += dec.decode((await coreReader.read()).value, { stream: true })
+      while (!orchBuf.includes(': connected')) orchBuf += dec.decode((await orchReader.read()).value, { stream: true })
+
+      expect(server.sendMcpNotification(project, 'tab-split-1', 'notifications/message', { data: { id: 'sub-once' } })).toBe(true)
+      while (!coreBuf.includes('sub-once')) coreBuf += dec.decode((await coreReader.read()).value, { stream: true })
+
+      await fetch(coreEp.url, { method: 'DELETE', headers: { ...coreHeaders, 'mcp-session-id': coreSid } })
+      await fetch(orchEp.url, { method: 'DELETE', headers: { ...orchHeaders, 'mcp-session-id': orchSid } })
+      // Drain orchestration SSE to EOF and verify the notification never went there.
+      for (;;) {
+        const chunk = await orchReader.read()
+        if (chunk.done) break
+        orchBuf += dec.decode(chunk.value, { stream: true })
+      }
+      expect(orchBuf).not.toContain('sub-once')
+      tabActivity.forget('tab-split-1')
     })
   })
 })

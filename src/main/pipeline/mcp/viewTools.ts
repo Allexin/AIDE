@@ -53,8 +53,8 @@ export function buildViewTools(env: () => ViewToolEnvironment): ToolDefinition[]
     {
       name: 'view_show',
       description:
-        'Show the user a project file (Markdown rendered, images, HTML pages, text) in AIDE\'s viewer window with changes since the last show marked; returns at once, and user comments arrive back as one message with line numbers. ' +
-        'Call it once after finishing a set of edits (each call becomes the base of the next diff), using `range` for a slice of a large file or `marks` on images to draw or request annotations. ' +
+        'Show the user any project file (images, textures, Markdown rendered, HTML pages, text) in AIDE\'s viewer window instead of reading it into context; marks changes since the last show, returns at once, and user comments arrive back as one message with line numbers. ' +
+        'Use this whenever the user asks to see or inspect an existing file or image, or once after finishing a set of edits (each call becomes the base of the next diff), using `range` for a slice of a large file or `marks` on images to draw or request annotations. ' +
         'HTML pages run in a sandbox, load project files (prefer bundled assets over CDNs), auto-reload outside dot folders, and can send comment text with `parent.postMessage`. ' +
         'Call `aide_guide` with `topic: "viewer"` for full details on range bounds, image mark schemas and coordinates, and HTML sandbox messaging.',
       inputSchema: {

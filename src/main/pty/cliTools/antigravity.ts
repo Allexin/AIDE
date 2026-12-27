@@ -10,7 +10,7 @@
 
 import { existsSync } from 'fs'
 import { basename, join } from 'path'
-import { AIDE_MCP_KEY, AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
+import { AIDE_MANAGED_MCP_SERVERS, AIDE_MCP_KEY } from '../../aideMcp/launch'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import type { HookBinding } from '../../hooks/hookServer'
 import { antigravityHeadless, resolveAntigravityExecutable } from '../../pipeline/headless/antigravityHeadless'
@@ -305,7 +305,7 @@ export const antigravityTool: CliTool = {
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
     try {
-      if (syncAntigravityMcpConfig(ctx.projectPath, ctx.mcpServers, [AIDE_MCP_SERVER_NAME])) {
+      if (syncAntigravityMcpConfig(ctx.projectPath, ctx.mcpServers, [...AIDE_MANAGED_MCP_SERVERS])) {
         cliLog(LOG_CH, `[mcp] updated ${ANTIGRAVITY_MCP_CONFIG} in ${ctx.projectPath}`)
       }
     } catch (err) {

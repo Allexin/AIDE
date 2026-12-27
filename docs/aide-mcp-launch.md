@@ -15,14 +15,25 @@ the server in its own config.
 - **Spec.** When AIDE's server is up, `startPipelineServer` registers a
   provider with the PTY manager (`setLaunchMcpProvider`). Before every spawn
   `PtyManager.prepareLaunch` asks it for the tab's servers
-  (`aideMcpServers`, `src/main/aideMcp/launch.ts`): AIDE's local Streamable HTTP
-  MCP endpoint (`http://127.0.0.1:<port>/mcp`) with project auth headers
-  (`x-aide-token`, UTF-8 base64 `x-aide-project-b64`), per-tab `x-aide-tab`
-  header (`tabHeaders`), and a tool timeout of 3100 s (waiting for a run blocks
-  a call for up to 50 minutes). Interactive tabs connect directly over HTTP with
-  zero stdio shim subprocesses per tab; `POST /mcp` issues `Mcp-Session-Id` on
-  `initialize`, `GET /mcp` opens an SSE stream for server-initiated MCP
-  notifications, and `DELETE /mcp` closes the session.
+  (`aideMcpServers`, `src/main/aideMcp/launch.ts`), split into two scoped
+  Streamable HTTP MCP endpoints on the single `PipelineServer`:
+  - **`aide`** (`http://127.0.0.1:<port>/mcp/core`, eager): everyday editor and
+    workspace tools (`view_show`, `web_view`, `filetree_highlight`, `agent_*`,
+    `subagent_*`, `app_*`, `aide_guide`, plus the hidden `aide_session_context`
+    hook tool).
+  - **`aide_orchestration`** (`http://127.0.0.1:<port>/mcp/orchestration`,
+    deferred/lazy): multi-step orchestration tools (`pipeline_*`, `plan_*`,
+    `memory_*`). Omitted completely when both `pipelines` and `plans` features
+    are turned off for the project.
+  Both carry project auth headers (`x-aide-token`, UTF-8 base64
+  `x-aide-project-b64`), per-tab `x-aide-tab` (`tabHeaders`), and a tool timeout
+  of 3100 s (waiting for a run blocks a call for up to 50 minutes). Interactive
+  tabs connect directly over HTTP with zero stdio shim subprocesses per tab;
+  `POST` issues `Mcp-Session-Id` on `initialize`, `GET` opens an SSE stream
+  (tab-scoped `notifications/message` events go only to `aide`/core streams so
+  they are never duplicated), and `DELETE` closes the session. The legacy
+  unscoped `/mcp` endpoint stays mounted for the stdio shim used by external
+  sessions outside AIDE.
 - **Module.** `CliTool.prepareLaunch(ctx)` (it replaced `hookLaunchArgs`)
   returns what to add to the launch, `{ args?, env? }`, for the hook wiring
   (`ctx.hook`) and for the servers (`ctx.mcpServers`). The module knows only how
@@ -139,7 +150,7 @@ Verified live over Streamable HTTP MCP (zero stdio shim subprocesses per tab).
 |---|---|---|
 | Claude Code | per-tab JSON file, `--mcp-config "<file>"` (`type: "http"`, `url`, `headers`) | print and interactive: loaded without an approval prompt, `x-aide-tab` arrives, `GET /mcp` SSE connects |
 | Codex | `-c mcp_servers.aide.url=…`, `.http_headers={…}`, `.tool_timeout_sec` + constant `-c hooks.SessionStart=…` MCP-tool hook | `codex exec` (`0.180.0`) with base64 project header (safe for single quotes and UTF-8 paths); overrides a same-named `[mcp_servers.aide]` of the user's config |
-| OpenCode | `OPENCODE_CONFIG_CONTENT` in the tab's environment (`type: "remote"`, `url`, `headers`, `oauth: false`, merged over an existing value) | `opencode run --standalone` (`v2.1.4`) |
+| OpenCode | `OPENCODE_CONFIG_CONTENT` in the tab's environment (native v2 `mcp.servers` entries: `type: "remote"`, `url`, `headers`, `oauth: false`, `codemode: false` on `aide`, `codemode: true` on `aide_orchestration`, merged over an existing value) | `opencode run --standalone` (`v2.1.4`) |
 | Cursor Agent | a per-tab plugin directory (`.cursor-plugin/plugin.json` with `mcpServers` `{ url, headers }`), `--plugin-dir "<dir>"` | Cursor plugin loader registers `url` entries as `type: "streamableHttp"` with `headers` |
 | Devin | the project's `.devin/mcp_config.local.json` (`transport: "http"`, `url`, `headers` with `'x-aide-tab': '${AIDE_TAB_ID}'`) | `devin -p` (`3000.11.92`): expands `${AIDE_TAB_ID}` per tab from the tab's environment |
 | Google Antigravity | the project's `.agents/mcp_config.json` (`url`, `headers`, `timeoutSeconds`, `tools.<name>.eager`) + per-tab `--settings` allowing `mcp(aide/*)` | `agy -p` (`1.6.4`): connects over Streamable HTTP and sends `antigravity.google/conversation_id` in `tools/call` `_meta`, which `PipelineServer` maps back to the owning tab |
@@ -174,17 +185,18 @@ Notes:
 - **Google Antigravity**: Antigravity loads MCP servers from
   `~/.gemini/config/mcp_config.json`, `<workspace>/.agents/mcp_config.json`, or
   plugins; it has no per-launch `--mcp-config` flag. Before each Antigravity
-  launch, AIDE keeps its `aide` entry (`url`, `headers`, `timeoutSeconds: 3100`,
-  and `tools.<name>.eager: true` for every tool enabled in the project, so tools
-  load into the cached prefix instead of lazily) in `.agents/mcp_config.json`,
-  keeping the user's other servers there, adds `/.agents/mcp_config.json` to
-  `.git/info/exclude`, and removes `aide` when the setting is off. The file is
-  shared by the project's Antigravity tabs, so it carries no `tabHeaders`;
-  Antigravity sends `antigravity.google/conversation_id` in `tools/call`
-  `_meta`, which `PipelineServer` resolves back to the owning tab and binds to
-  the session's SSE stream. Because Antigravity defaults MCP tools to Ask, the
-  per-tab `--settings` file merges `mcp(aide/*)` into `permissions.allow` so
-  AIDE's tools run without prompting.
+  launch, AIDE keeps its managed entries in `.agents/mcp_config.json` — `aide`
+  with `tools.<name>.eager: true` for every enabled core tool, and
+  `aide_orchestration` without eager overrides so orchestration tools stay lazy
+  until called — keeping the user's other servers there, adds
+  `/.agents/mcp_config.json` to `.git/info/exclude`, and removes AIDE's entries
+  when turned off. The file is shared by the project's Antigravity tabs, so it
+  carries no `tabHeaders`; Antigravity sends
+  `antigravity.google/conversation_id` in `tools/call` `_meta`, which
+  `PipelineServer` resolves back to the owning tab and binds to the session's
+  SSE stream. Because Antigravity defaults MCP tools to Ask, the per-tab
+  `--settings` file merges `mcp(<server>/*)` into `permissions.allow` for every
+  wired server so AIDE's tools run without prompting.
 
 ## Existing entries
 
@@ -335,34 +347,25 @@ Verified against Codex `0.175.0` source (`codex-rs`) and isolated local runs
   Codex tab also confirmed full developer context arrival (re-trust once in
   `/hooks` after the `additionalContextLimit=10000` hash update).
 
-## Technical debt: Codex deferred MCP & domain split
+## Two-server MCP split & Codex deferred namespaces
 
-Codex CLI (`0.171.0+`) always defers MCP tools behind `tool_search`
-(`tool_search_always_defer_mcp_tools` was removed and fixed to `true`; setting
-`features.deferred_tool_world_state=false` removes the `Deferred tool
-namespaces` listing from the prompt altogether instead of making tools eager).
-In the `Deferred tool namespaces` section, Codex truncates each MCP server's
-`instructions` string to ~250 characters.
+Codex CLI (`0.171.0+`) always defers MCP tools behind `tool_search` and
+truncates each MCP server's `instructions` string to ~250 characters in the
+`Deferred tool namespaces` section; OpenCode 2.1+ defaults MCP servers to Code
+Mode (`codemode: true`) with a 2,000-token preview budget sorted by shortest
+signature; Antigravity supports per-tool eager vs lazy loading.
 
-- **Current mitigations**:
-  1. `serverInstructions()` in `src/main/pipeline/mcp/tools.ts` opens with a
-     compact summary line (≤240 chars) listing every enabled domain so even
-     untrusted/unhooked Codex launches see every domain before truncation.
-  2. Interactive Codex launches also pass the constant `SessionStart` MCP-tool
-     hook described above so trusted sessions receive the full feature-aware
-     instructions and `mcp__aide` discovery cue without truncation.
-- **Planned refactor (debt)**: Split AIDE's MCP server into separate
-  domain-scoped servers/namespaces (e.g. `aide-tasks`, `aide-plans`,
-  `aide-pipelines`, `aide-editor`) so that:
-  1. Each domain gets its own ~250-char instruction budget in Codex's deferred
-     namespace list and acts as a clear namespace-level trigger for
-     `tool_search`.
-  2. Loading one domain via `tool_search` pulls only that domain's tools instead
-     of the entire 40+ tool catalog.
-  3. **Transport prerequisite**: Spawning 4 stdio `electron.exe`
-     (`ELECTRON_RUN_AS_NODE=1`) shim processes per CLI tab would multiply
-     per-tab startup cost and process count. The split should either sit on top
-     of a local HTTP / Streamable-HTTP MCP endpoint hosted directly by AIDE
-     (zero extra processes per namespace) or be enabled selectively for Codex,
-     while preserving backwards compatibility for existing tool names, guides,
-     and permission rules (`mcp(aide/*)` in Antigravity) in other CLIs.
+Splitting AIDE's local Streamable HTTP MCP endpoint into two servers on the
+single `PipelineServer` (zero extra processes per tab) addresses all three:
+
+1. **`aide` (`/mcp/core`, eager)** exposes everyday editor, viewer, app, agent,
+   and subagent tools natively (`codemode: false` in OpenCode, `eager: true` in
+   Antigravity, dedicated ~250-char namespace in Codex).
+2. **`aide_orchestration` (`/mcp/orchestration`, deferred)** holds the 26
+   multi-step `pipeline_*`, `plan_*`, and `memory_*` tools (`codemode: true` in
+   OpenCode, lazy in Antigravity, dedicated ~250-char namespace in Codex) and is
+   omitted entirely when both `pipelines` and `plans` features are off.
+3. Interactive Codex launches still attach the constant `SessionStart` hook on
+   `aide` (`aide_session_context`) so the one-time `/hooks` trust hash is
+   preserved and trusted sessions receive the combined instructions and dual
+   namespace cue (`mcp__aide` and `mcp__aide_orchestration`).

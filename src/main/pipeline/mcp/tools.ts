@@ -113,49 +113,86 @@ export function workInstructionFor(text: string, features: FeatureSet): string {
 }
 
 /**
- * The server's instructions, shown by clients that read them: what AIDE's MCP
- * server is and when to turn to it. The server carries pipeline orchestration
- * today; other AIDE tools may join it.
+ * MCP tool scopes:
+ * - `core` (`aide`): everyday editor/workspace tools (viewer, web view, file tree, apps, agents, subagents, guides)
+ * - `orchestration` (`aide_orchestration`): multi-step pipeline, plan, and pipeline memory tools
+ * - `all`: combined set (used by the legacy `/mcp` stdio-shim endpoint and Codex SessionStart hook)
  */
-export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTION, features: FeatureSet = ALL_FEATURES_ON): string {
+export type McpScope = 'all' | 'core' | 'orchestration'
+
+export function isOrchestrationTool(toolName: string): boolean {
+  return toolName.startsWith('pipeline_') || toolName.startsWith('plan_') || toolName.startsWith('memory_')
+}
+
+export function filterToolsByScope(tools: ToolDefinition[], scope: McpScope): ToolDefinition[] {
+  if (scope === 'all') return tools
+  if (scope === 'orchestration') return tools.filter((t) => isOrchestrationTool(t.name))
+  return tools.filter((t) => !isOrchestrationTool(t.name))
+}
+
+/**
+ * The server's instructions, shown by clients that read them: what AIDE's MCP
+ * server is and when to turn to it. Scoped to `'core'`, `'orchestration'`, or
+ * `'all'` (default).
+ */
+export function serverInstructions(
+  workInstruction: string = AIDE_WORK_INSTRUCTION,
+  features: FeatureSet = ALL_FEATURES_ON,
+  scope: McpScope = 'all'
+): string {
+  const includeCore = scope !== 'orchestration'
+  const includeOrch = scope !== 'core'
+
   // A feature turned off in Settings leaves its sentences out.
   // Start with a compact index (<= 240 chars) so clients that truncate server instructions in
   // deferred tool listings (e.g. Codex CLI at ~250 chars) still expose every enabled domain;
   // full per-domain details follow for clients that read the entire instructions string.
   const summaryParts = [
-    ...(features.plans ? ['plans (plan_*)'] : []),
-    ...(features.pipelines ? ['pipelines (pipeline_*, memory_*)'] : []),
-    'viewer (view_show)',
-    ...(features.webView ? ['web view (web_view)'] : []),
-    'file tree (filetree_highlight)',
-    'apps (app_*)',
-    ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (subagent_*)'] : []),
-    'guides (aide_guide)'
+    ...(includeOrch && features.plans ? ['plans (plan_*)'] : []),
+    ...(includeOrch && features.pipelines ? ['pipelines (pipeline_*, memory_*)'] : []),
+    ...(includeCore ? [
+      'viewer (view_show)',
+      ...(features.webView ? ['web view (web_view)'] : []),
+      'file tree (filetree_highlight)',
+      'apps (app_*)',
+      ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (subagent_*)'] : []),
+      'guides (aide_guide)'
+    ] : [])
   ]
+  const summaryPrefix = scope === 'orchestration' ? 'AIDE orchestration tools' : 'AIDE tools'
   const intro = [
-    `AIDE tools: ${summaryParts.join(', ')}.`,
-    ...(features.pipelines ? ['Pipeline orchestration (pipeline_* tools): AIDE runs pipeline machines — multi-step agent work with checks, review loops and commits — deterministically, and you orchestrate them.'] : []),
-    ...(features.pipelines ? ['Project lessons (memory_list, memory_proposals, memory_apply): inspect approved pipeline lessons and Curator proposals, and approve, update, revalidate, or dismiss them.'] : []),
-    ...(features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; aide_guide(topic: "plan") says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
-    ...(features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
-    ...(features.agents ? ['Subagents (subagent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use subagent_wait for results.'] : []),
-    'File viewer (view_show): when the user should read or review a file you wrote, show it — AIDE marks your changes since the last show, and comments of the user come back as a message.',
-    ...(features.webView ? ['Web view (web_view): open or close AIDE\'s built-in browser panel/window for local web apps or web pages (full web context with WebSockets, localStorage, WebAudio, autoplay, and media permissions).'] : []),
-    'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
-    'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
+    ...(summaryParts.length > 0 ? [`${summaryPrefix}: ${summaryParts.join(', ')}.`] : []),
+    ...(includeOrch && features.pipelines ? ['Pipeline orchestration (pipeline_* tools): AIDE runs pipeline machines — multi-step agent work with checks, review loops and commits — deterministically, and you orchestrate them.'] : []),
+    ...(includeOrch && features.pipelines ? ['Project lessons (memory_list, memory_proposals, memory_apply): inspect approved pipeline lessons and Curator proposals, and approve, update, revalidate, or dismiss them.'] : []),
+    ...(includeOrch && features.plans ? [`Plans (plan_* tools): when the user asks for a plan, or work needs several tasks tracked over sessions, make it an AIDE plan, whatever way of planning your client has; aide_guide(topic: "plan") says how. AIDE shows its progress${features.pipelines ? ' and can walk it task by task' : ''}.`] : []),
+    ...(includeCore && features.agents ? ['Agent messaging (agent_list, agent_send): list other running agent tabs in this project or across open AIDE windows and send them messages.'] : []),
+    ...(includeCore && features.agents ? ['Subagents (subagent_spawn): delegate a task to an installed CLI without opening a tab. Pass permissions: "write" when it needs to make changes. Use subagent_wait for results.'] : []),
+    ...(includeCore ? [
+      'File viewer (view_show): whenever the user asks to see, inspect, or review any project file — including existing images, textures, HTML pages, Markdown, or files you wrote — show it with view_show instead of reading it into context; AIDE marks changes since the last show and returns user comments as a message.',
+      ...(features.webView ? ['Web view (web_view): open or close AIDE\'s built-in browser panel/window for local web apps or web pages (full web context with WebSockets, localStorage, WebAudio, autoplay, and media permissions).'] : []),
+      'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
+      'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
+    ] : [])
   ].join(' ')
+
   const guideTopics = [
-    'aide (questions about AIDE itself — GitHub source & docs)',
+    ...(includeCore ? ['aide (questions about AIDE itself — GitHub source & docs)'] : []),
     ...(features.pipelines ? ['pipeline (writing machines)'] : []),
     ...(features.plans ? ['plan (writing plans)'] : []),
-    'toolbar (toolbar buttons in aide/toolbar.json)',
-    'viewer (view_show ranges, image marks, HTML sandbox)'
+    ...(includeCore ? [
+      'toolbar (toolbar buttons in aide/toolbar.json)',
+      'viewer (view_show ranges, image marks, HTML sandbox)'
+    ] : [])
   ]
   const rest = [
     // The work instruction sends agents to pipeline runs: it goes with pipelines.
-    features.pipelines ? workInstructionFor(workInstruction, features).trim() : '',
-    features.pipelines ? 'Start with pipeline_hello: it returns the rules and how to receive pipeline events.' : '',
-    `Guides via aide_guide(topic), read when the task calls for them: ${guideTopics.join(', ')}.`
+    includeOrch && features.pipelines ? workInstructionFor(workInstruction, features).trim() : '',
+    includeOrch && features.pipelines ? 'Start with pipeline_hello: it returns the rules and how to receive pipeline events.' : '',
+    guideTopics.length > 0
+      ? (scope === 'orchestration'
+        ? `Guides via aide_guide(topic) on the \`aide\` server, read when the task calls for them: ${guideTopics.join(', ')}.`
+        : `Guides via aide_guide(topic), read when the task calls for them: ${guideTopics.join(', ')}.`)
+      : ''
   ].filter(Boolean).join(' ')
   return [intro, rest].filter(Boolean).join('\n\n')
 }
@@ -163,10 +200,9 @@ export function serverInstructions(workInstruction: string = AIDE_WORK_INSTRUCTI
 /** Internal read-only MCP tool invoked by Codex's SessionStart MCP-tool hook (hidden from tools/list). */
 export const CODEX_SESSION_CONTEXT_TOOL = 'aide_session_context'
 
-/** Short Codex-specific cue directing the agent to discover deferred `mcp__aide` tools. */
+/** Short Codex-specific cue directing the agent to discover deferred AIDE MCP tools. */
 export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): string {
-  const examples = [
-    ...(features.pipelines ? ['`pipeline_hello`'] : []),
+  const coreExamples = [
     '`aide_guide`',
     '`view_show`',
     ...(features.webView ? ['`web_view`'] : []),
@@ -174,7 +210,14 @@ export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): strin
     ...(features.agents ? ['`agent_list`', '`subagent_spawn`'] : []),
     '`app_list`'
   ]
-  return `AIDE MCP tools are deferred under the \`mcp__aide\` namespace. When a task calls for any AIDE tool or guide named above, discover \`mcp__aide\` and the relevant named tool (such as ${examples.join(', ')}) through your tool-discovery interface before calling it.`
+  const orchExamples = [
+    ...(features.pipelines ? ['`pipeline_hello`'] : []),
+    ...(features.plans ? ['`plan_list`'] : [])
+  ]
+  if (orchExamples.length === 0) {
+    return `AIDE MCP tools are deferred under the \`mcp__aide\` namespace. When a task calls for any AIDE tool or guide named above, discover \`mcp__aide\` and the relevant named tool (such as ${coreExamples.join(', ')}) through your tool-discovery interface before calling it.`
+  }
+  return `AIDE MCP tools are deferred across two namespaces: core editor/agent tools under \`mcp__aide\` (such as ${coreExamples.join(', ')}) and orchestration tools under \`mcp__aide_orchestration\` (such as ${orchExamples.join(', ')}). When a task calls for any tool or guide named above, discover the relevant namespace and named tool through your tool-discovery interface before calling it.`
 }
 
 /** Full AIDE discovery text for Codex SessionStart: single-source serverInstructions plus Codex cue. */
