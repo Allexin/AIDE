@@ -12,16 +12,15 @@ export interface CliSession {
   lastModified: Date
 }
 
-/** A stdio MCP server AIDE gives a CLI for one launch. */
+/** A local Streamable HTTP MCP server AIDE gives a CLI for one launch. */
 export interface LaunchMcpServer {
   name: string
-  command: string
-  args: string[]
-  env: Record<string, string>
-  /** Which tab and project the server serves. A CLI that writes the server into a
-   *  file shared by its tabs leaves these out; the tab's own environment carries
-   *  AIDE_TAB_ID to CLIs that pass their environment on to MCP servers. */
-  tabEnv: Record<string, string>
+  url: string
+  /** Project-scoped auth headers (`x-aide-token`, `x-aide-project-b64`). Safe for project-shared config files. */
+  headers: Record<string, string>
+  /** Tab-scoped headers (`x-aide-tab`). Sent directly by per-tab CLI configs; shared-file CLIs either
+   *  expand `${AIDE_TAB_ID}` (Devin) or identify the tab from request `_meta` (Antigravity). */
+  tabHeaders: Record<string, string>
   /** How long one tool call may take, for CLIs that cut long calls by default. */
   toolTimeoutSec?: number
   /** Tool names that CLIs with lazy MCP loading (e.g. Antigravity) should register eagerly upfront. */

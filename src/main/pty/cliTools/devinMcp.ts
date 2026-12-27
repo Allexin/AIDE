@@ -7,10 +7,10 @@ import type { LaunchMcpServer } from './types'
  * --config file ignores `mcpServers`, and DEVIN_CONFIG_HOME also moves its
  * sessions and state. AIDE keeps its servers in the project's local Devin config,
  * `.devin/mcp_config.local.json` (Devin's own not-committed file), before every
- * Devin launch, with the paths of the running AIDE; the user's own servers there
- * are kept. The file is shared by the project's Devin tabs, so it has no
- * per-tab environment: the tab's AIDE_TAB_ID reaches the server through Devin's
- * environment.
+ * Devin launch, pointing at the running AIDE's local HTTP MCP endpoint; the
+ * user's own servers there are kept. The file is shared by the project's Devin
+ * tabs, so `x-aide-tab` uses `${AIDE_TAB_ID}`, which Devin expands from each
+ * tab's environment.
  */
 
 export const DEVIN_LOCAL_MCP_CONFIG = join('.devin', 'mcp_config.local.json')
@@ -29,7 +29,13 @@ export function syncDevinMcpConfig(projectPath: string, servers: LaunchMcpServer
   }
   const mcpServers = { ...((root.mcpServers ?? {}) as Record<string, unknown>) }
   for (const name of managed) delete mcpServers[name]
-  for (const server of servers) mcpServers[server.name] = { command: server.command, args: server.args, env: server.env, transport: 'stdio' }
+  for (const server of servers) {
+    mcpServers[server.name] = {
+      url: server.url,
+      transport: 'http',
+      headers: { ...server.headers, 'x-aide-tab': '${AIDE_TAB_ID}' }
+    }
+  }
   if (before === null && servers.length === 0) return false
   const after = JSON.stringify({ ...root, mcpServers }, null, 2) + '\n'
   if (after === before) return false

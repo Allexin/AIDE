@@ -185,7 +185,7 @@ export function claudeMcpEnv(servers: LaunchMcpServer[], parentEnv: NodeJS.Proce
 /** A config for `--mcp-config`. */
 export function claudeMcpConfig(servers: LaunchMcpServer[]): string {
   const mcpServers = Object.fromEntries(servers.map((server) => [server.name, {
-    type: 'stdio', command: server.command, args: server.args, env: { ...server.env, ...server.tabEnv }
+    type: 'http', url: server.url, headers: { ...server.headers, ...server.tabHeaders }
   }]))
   return JSON.stringify({ mcpServers }, null, 2)
 }

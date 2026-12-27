@@ -47,10 +47,9 @@ describe('openCodeHooks', () => {
   it('merges MCP servers and plugin paths over existing OPENCODE_CONFIG_CONTENT without dropping user plugins', () => {
     const server: LaunchMcpServer = {
       name: 'aide',
-      command: 'node',
-      args: ['shim.js'],
-      env: { AIDE_URL: 'http://127.0.0.1:1234' },
-      tabEnv: { AIDE_TAB_ID: 'tab-7' }
+      url: 'http://127.0.0.1:1234/mcp',
+      headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==' },
+      tabHeaders: { 'x-aide-tab': 'tab-7' }
     }
     const existing = JSON.stringify({
       theme: 'dark',
@@ -78,9 +77,10 @@ describe('openCodeHooks', () => {
     expect(merged.mcp).toEqual({
       mine: { type: 'remote', url: 'http://x' },
       aide: {
-        type: 'local',
-        command: ['node', 'shim.js'],
-        environment: { AIDE_URL: 'http://127.0.0.1:1234', AIDE_TAB_ID: 'tab-7' },
+        type: 'remote',
+        url: 'http://127.0.0.1:1234/mcp',
+        headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==', 'x-aide-tab': 'tab-7' },
+        oauth: false,
         enabled: true
       }
     })

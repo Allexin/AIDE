@@ -15,11 +15,14 @@ the server in its own config.
 - **Spec.** When AIDE's server is up, `startPipelineServer` registers a
   provider with the PTY manager (`setLaunchMcpProvider`). Before every spawn
   `PtyManager.prepareLaunch` asks it for the tab's servers
-  (`aideMcpServers`, `src/main/aideMcp/launch.ts`): AIDE's executable running
-  the shim (`resources/mcp/aide-mcp.cjs mcp`) with `ELECTRON_RUN_AS_NODE` and
-  `AIDE_RUNTIME_DIR` in `env`, the tab and project in `tabEnv`
-  (`AIDE_TAB_ID`, `AIDE_PROJECT`), and a tool timeout of 3100 s (waiting for a
-  run blocks a call for up to 50 minutes).
+  (`aideMcpServers`, `src/main/aideMcp/launch.ts`): AIDE's local Streamable HTTP
+  MCP endpoint (`http://127.0.0.1:<port>/mcp`) with project auth headers
+  (`x-aide-token`, UTF-8 base64 `x-aide-project-b64`), per-tab `x-aide-tab`
+  header (`tabHeaders`), and a tool timeout of 3100 s (waiting for a run blocks
+  a call for up to 50 minutes). Interactive tabs connect directly over HTTP with
+  zero stdio shim subprocesses per tab; `POST /mcp` issues `Mcp-Session-Id` on
+  `initialize`, `GET /mcp` opens an SSE stream for server-initiated MCP
+  notifications, and `DELETE /mcp` closes the session.
 - **Module.** `CliTool.prepareLaunch(ctx)` (it replaced `hookLaunchArgs`)
   returns what to add to the launch, `{ args?, env? }`, for the hook wiring
   (`ctx.hook`) and for the servers (`ctx.mcpServers`). The module knows only how
@@ -130,16 +133,16 @@ AIDE installation and goes stale when AIDE moves.
 
 ## Per CLI
 
-Verified live on 2026-10-29 with a probe server that reports its environment.
+Verified live over Streamable HTTP MCP (zero stdio shim subprocesses per tab).
 
 | CLI | How the server is added | Verified |
 |---|---|---|
-| Claude Code | per-tab JSON file, `--mcp-config "<file>"` | print and interactive: loaded without an approval prompt, `AIDE_TAB_ID` arrives |
-| Codex | `-c mcp_servers.aide.command=…`, `.args`, `.env`, `.tool_timeout_sec` + constant `-c hooks.SessionStart=…` MCP-tool hook | `codex exec` and `codex app-server` (`0.175.0`) through Windows PowerShell (`-EncodedCommand`, as AIDE launches), paths with spaces and UTF-8; overrides a same-named `[mcp_servers.aide]` of the user's config |
-| OpenCode | `OPENCODE_CONFIG_CONTENT` in the tab's environment (merged over an existing value) | `opencode run --standalone` |
-| Cursor Agent | a per-tab plugin directory (`.cursor-plugin/plugin.json` with `mcpServers`), `--plugin-dir "<dir>"` | print and interactive: loaded without an approval prompt, nothing stored in `~/.cursor` |
-| Devin | the project's `.devin/mcp_config.local.json` | print and interactive: loaded without an approval prompt; `AIDE_TAB_ID` arrives from Devin's own environment |
-| Google Antigravity | the project's `.agents/mcp_config.json` + per-tab `--settings` allowing `mcp(aide/*)` | print (`--input-format stream-json`): loaded and called without an approval prompt; `AIDE_TAB_ID` arrives from Antigravity's own environment |
+| Claude Code | per-tab JSON file, `--mcp-config "<file>"` (`type: "http"`, `url`, `headers`) | print and interactive: loaded without an approval prompt, `x-aide-tab` arrives, `GET /mcp` SSE connects |
+| Codex | `-c mcp_servers.aide.url=…`, `.http_headers={…}`, `.tool_timeout_sec` + constant `-c hooks.SessionStart=…` MCP-tool hook | `codex exec` (`0.180.0`) with base64 project header (safe for single quotes and UTF-8 paths); overrides a same-named `[mcp_servers.aide]` of the user's config |
+| OpenCode | `OPENCODE_CONFIG_CONTENT` in the tab's environment (`type: "remote"`, `url`, `headers`, `oauth: false`, merged over an existing value) | `opencode run --standalone` (`v2.1.4`) |
+| Cursor Agent | a per-tab plugin directory (`.cursor-plugin/plugin.json` with `mcpServers` `{ url, headers }`), `--plugin-dir "<dir>"` | Cursor plugin loader registers `url` entries as `type: "streamableHttp"` with `headers` |
+| Devin | the project's `.devin/mcp_config.local.json` (`transport: "http"`, `url`, `headers` with `'x-aide-tab': '${AIDE_TAB_ID}'`) | `devin -p` (`3000.11.92`): expands `${AIDE_TAB_ID}` per tab from the tab's environment |
+| Google Antigravity | the project's `.agents/mcp_config.json` (`url`, `headers`, `timeoutSeconds`, `tools.<name>.eager`) + per-tab `--settings` allowing `mcp(aide/*)` | `agy -p` (`1.6.4`): connects over Streamable HTTP and sends `antigravity.google/conversation_id` in `tools/call` `_meta`, which `PipelineServer` maps back to the owning tab |
 | Qwen Code | not supported (legacy) | — |
 
 Notes:
@@ -149,11 +152,10 @@ Notes:
   appended). AIDE also sets `ENABLE_TOOL_SEARCH=false` in the tab environment
   (unless already set by the user) so Claude Code loads AIDE's MCP tools eagerly
   into the cached prompt prefix instead of hiding them behind deferred `ToolSearch`.
-- **Codex**: values are TOML literal strings, so paths need no escaping; a
-  value with a single quote cannot be passed and the server (along with its
-  `SessionStart` hook) is left out (logged). The arguments contain no double
-  quotes, which Windows PowerShell 5.1 would mangle on the way to the program.
-  When the `aide` MCP server is wired, AIDE also passes a constant
+- **Codex**: values are TOML literal strings (`url` and base64/hex `http_headers`
+  contain no single quotes or double quotes, so even project paths containing
+  apostrophes or UTF-8 characters pass cleanly through PowerShell 5.1). When
+  the `aide` MCP server is wired, AIDE also passes a constant
   `-c hooks.SessionStart=…` MCP-tool hook so Codex receives the full AIDE
   guidance despite the ~250-char deferred namespace preview cap (see
   [Codex SessionStart discovery context](#codex-sessionstart-discovery-context)).
@@ -166,23 +168,23 @@ Notes:
   moves its sessions and state. So AIDE keeps its entry in Devin's local, not
   committed project config before each Devin launch, keeping the user's other
   servers there, and removes it when the setting is off. The file is shared by
-  the project's Devin tabs, so it carries no `tabEnv`; Devin passes its own
-  environment, with the tab's `AIDE_TAB_ID`, to MCP servers. In a git repository
-  rooted at the project, AIDE adds the file to `.git/info/exclude`. The setting
-  says so.
+  the project's Devin tabs, so `x-aide-tab` uses `${AIDE_TAB_ID}`, which Devin
+  expands from each tab's environment. In a git repository rooted at the
+  project, AIDE adds the file to `.git/info/exclude`. The setting says so.
 - **Google Antigravity**: Antigravity loads MCP servers from
   `~/.gemini/config/mcp_config.json`, `<workspace>/.agents/mcp_config.json`, or
   plugins; it has no per-launch `--mcp-config` flag. Before each Antigravity
-  launch, AIDE keeps its `aide` entry (with `timeoutSeconds: 3100` and
-  `tools.<name>.eager: true` for every tool enabled in the project, so tools
-  load into the cached prefix instead of lazily) in
-  `.agents/mcp_config.json`, keeping the user's other servers there, adds
-  `/.agents/mcp_config.json` to `.git/info/exclude`, and removes `aide` when the
-  setting is off. The file is shared by the project's Antigravity tabs, so it
-  carries no `tabEnv`; Antigravity passes its own environment (`AIDE_TAB_ID`,
-  `AIDE_PROJECT`) to stdio MCP servers. Because Antigravity defaults MCP tools
-  to Ask, the per-tab `--settings` file merges `mcp(aide/*)` into
-  `permissions.allow` so AIDE's tools run without prompting.
+  launch, AIDE keeps its `aide` entry (`url`, `headers`, `timeoutSeconds: 3100`,
+  and `tools.<name>.eager: true` for every tool enabled in the project, so tools
+  load into the cached prefix instead of lazily) in `.agents/mcp_config.json`,
+  keeping the user's other servers there, adds `/.agents/mcp_config.json` to
+  `.git/info/exclude`, and removes `aide` when the setting is off. The file is
+  shared by the project's Antigravity tabs, so it carries no `tabHeaders`;
+  Antigravity sends `antigravity.google/conversation_id` in `tools/call`
+  `_meta`, which `PipelineServer` resolves back to the owning tab and binds to
+  the session's SSE stream. Because Antigravity defaults MCP tools to Ask, the
+  per-tab `--settings` file merges `mcp(aide/*)` into `permissions.allow` so
+  AIDE's tools run without prompting.
 
 ## Existing entries
 

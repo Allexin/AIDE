@@ -740,7 +740,7 @@ function mcpPluginDir(tabId: string): string {
 
 export function cursorMcpPlugin(servers: LaunchMcpServer[]): string {
   const mcpServers = Object.fromEntries(servers.map((server) => [server.name, {
-    command: server.command, args: server.args, env: { ...server.env, ...server.tabEnv }
+    url: server.url, headers: { ...server.headers, ...server.tabHeaders }
   }]))
   return JSON.stringify({ name: 'aide', version: '1.0.0', description: "AIDE's MCP server for this tab", mcpServers }, null, 2)
 }

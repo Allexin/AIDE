@@ -14,14 +14,19 @@ import type { AppIncomingCommandResult, AppIncomingSendResult } from '../../apps
 import { pruneStaleRuntimes, removeAllProjectRuntimes, removeProjectRuntime, writeProjectRuntime } from './runtimeFiles'
 
 /**
- * App-wide localhost server through which agents reach AIDE's pipeline API.
- * Agents never talk to it directly: the stdio shim (resources/mcp/aide-mcp.cjs)
- * finds it via a per-project discovery file and forwards requests.
+ * App-wide localhost server through which agents reach AIDE's MCP and pipeline API.
+ * Interactive CLI tabs connect directly to `/mcp` over Streamable HTTP MCP (zero
+ * shim subprocesses per tab). Sessions started outside AIDE and the shell event
+ * feeds (`events`, `wait`) still use the stdio shim (resources/mcp/aide-mcp.cjs),
+ * which locates this server via a per-project discovery file.
  *
- *   POST /mcp     one JSON-RPC message (or batch) → JSON-RPC response, 202 for notifications
- *   GET  /events  NDJSON stream of a run's significant events (?run=&since=; &all=1 for every event)
- *   GET  /wait    the next significant event of a run as one JSON line (?run=&since=&timeout=)
- *   POST /step    MCP of one step visit (header x-aide-step): its submit_result tool (see openResultChannel)
+ *   POST   /mcp               one JSON-RPC message (or batch) → JSON-RPC response, 202 for notifications; issues `Mcp-Session-Id` on `initialize`
+ *   GET    /mcp               Streamable HTTP SSE stream for server-initiated MCP notifications
+ *   DELETE /mcp               terminate an HTTP MCP session (`Mcp-Session-Id`)
+ *   GET    /mcp/notifications legacy NDJSON notification stream for the stdio shim
+ *   GET    /events            NDJSON stream of a run's significant events (?run=&since=; &all=1 for every event)
+ *   GET    /wait              the next significant event of a run as one JSON line (?run=&since=&timeout=)
+ *   POST   /step              MCP of one step visit (header x-aide-step): its submit_result tool (see openResultChannel)
  *
  * Every request must carry the token and a registered project path. Same
  * guarantees as the hook server: localhost only, permanent 'error' listeners.
@@ -36,6 +41,8 @@ export interface PipelineServerOptions {
   tools: (context: RequestContext) => ToolDefinition[]
   /** Why a tool missing from that list cannot be called (see ServerInfo.unavailableTool). */
   unavailableTool?: (name: string, context: RequestContext) => string | null
+  /** Fallback tab resolution from request `_meta` session/conversation ids when a shared-config CLI cannot send `x-aide-tab` (e.g. Antigravity). */
+  resolveTabBySession?: (projectPath: string, sessionId: string) => string | null
   /** Peer-to-peer inter-agent endpoints (GET /agents, POST /agents/message). */
   agentHandlers?: {
     list: () => AgentInfo[]
@@ -45,6 +52,19 @@ export interface PipelineServerOptions {
   appSendHandler?: (authHeader: string | undefined, rawBody: string) => Promise<AppIncomingSendResult>
   /** Whitelisted control command channel for attached external apps (POST /apps/command with Bearer sendToken). */
   appCommandHandler?: (authHeader: string | undefined, rawBody: string) => Promise<AppIncomingCommandResult>
+}
+
+export interface McpHttpEndpoint {
+  url: string
+  headers: Record<string, string>
+  tabHeaders: Record<string, string>
+}
+
+interface HttpMcpSession {
+  id: string
+  projectPath: string
+  tabIds: Set<string>
+  sseStreams: Set<http.ServerResponse>
 }
 
 /** MCP server name of a step's result channel. */
@@ -91,6 +111,37 @@ function hasToolCall(payload: unknown): boolean {
   )
 }
 
+function isInitializeRequest(payload: unknown): boolean {
+  return (Array.isArray(payload) ? payload : [payload]).some(
+    (m) => !!m && typeof m === 'object' && (m as { method?: unknown }).method === 'initialize'
+  )
+}
+
+/** Extract a raw `x-aide-tab` header value, ignoring unexpanded template placeholders such as `${AIDE_TAB_ID}`. */
+function headerTabId(req: http.IncomingMessage): string | null {
+  const raw = typeof req.headers['x-aide-tab'] === 'string' ? req.headers['x-aide-tab'].trim() : ''
+  if (!raw || /^\$\{[^}]+\}$/.test(raw)) return null
+  return raw
+}
+
+/** Extract a CLI conversation/session id from JSON-RPC `params._meta` (e.g. Antigravity's `antigravity.google/conversation_id`). */
+function extractMetaSessionId(payload: unknown): string | null {
+  const messages = Array.isArray(payload) ? payload : [payload]
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue
+    const params = (m as { params?: unknown }).params
+    if (!params || typeof params !== 'object') continue
+    const meta = (params as { _meta?: unknown })._meta
+    if (!meta || typeof meta !== 'object') continue
+    const record = meta as Record<string, unknown>
+    for (const key of ['antigravity.google/conversation_id', 'ai.opencode/sessionID']) {
+      const value = record[key]
+      if (typeof value === 'string' && value.trim()) return value.trim()
+    }
+  }
+  return null
+}
+
 export class PipelineServer {
   private server: http.Server | null = null
   private port = 0
@@ -98,6 +149,8 @@ export class PipelineServer {
   private readonly projects = new Set<string>()
   private readonly openStreams = new Set<http.ServerResponse>()
   private readonly mcpNotificationStreams = new Map<string, Set<http.ServerResponse>>()
+  private readonly httpSessions = new Map<string, HttpMcpSession>()
+  private readonly httpSseByTab = new Map<string, Set<http.ServerResponse>>()
   private mcp: McpServer | null = null
   private options: PipelineServerOptions | null = null
   private readonly channels = new Map<string, OpenChannel>()
@@ -134,6 +187,19 @@ export class PipelineServer {
 
   isRunning(): boolean { return this.server !== null }
 
+  /** Direct Streamable HTTP MCP connection details for a project (and optionally a tab). */
+  mcpEndpoint(projectPath: string, tabId?: string | null): McpHttpEndpoint | null {
+    if (!this.server || !this.port || !this.token) return null
+    return {
+      url: `http://127.0.0.1:${this.port}/mcp`,
+      headers: {
+        'x-aide-token': this.token,
+        'x-aide-project-b64': Buffer.from(projectPath, 'utf8').toString('base64')
+      },
+      tabHeaders: tabId ? { 'x-aide-tab': tabId } : {}
+    }
+  }
+
   /** Publish a discovery file so agents working in `projectPath` can reach this instance. */
   registerProject(projectPath: string): void {
     this.projects.add(projectPath)
@@ -143,6 +209,14 @@ export class PipelineServer {
   unregisterProject(projectPath: string): void {
     this.projects.delete(projectPath)
     if (this.options) removeProjectRuntime(this.options.runtimeDir, projectPath)
+    for (const [id, session] of this.httpSessions) {
+      if (session.projectPath !== projectPath) continue
+      for (const res of session.sseStreams) {
+        if (!res.destroyed && !res.writableEnded) res.end()
+      }
+      this.httpSessions.delete(id)
+      this.mcp?.forgetConnection(id)
+    }
   }
 
   /**
@@ -171,6 +245,9 @@ export class PipelineServer {
     for (const res of this.openStreams) res.end()
     this.openStreams.clear()
     this.mcpNotificationStreams.clear()
+    for (const id of this.httpSessions.keys()) this.mcp?.forgetConnection(id)
+    this.httpSessions.clear()
+    this.httpSseByTab.clear()
     const srv = this.server
     this.server = null
     if (srv) {
@@ -194,17 +271,39 @@ export class PipelineServer {
     return this.projects.has(project) ? project : null
   }
 
-  /** Push a JSON-RPC server-initiated MCP notification to all open shim streams for a tab. */
+  /** Push a JSON-RPC server-initiated MCP notification to all open shim and Streamable HTTP SSE streams for a tab. */
   sendMcpNotification(projectPath: string, tabId: string, method: string, params: Record<string, unknown>): boolean {
     const key = `${projectPath}\n${tabId}`
-    const streams = this.mcpNotificationStreams.get(key)
-    if (!streams || streams.size === 0) return false
-    const line = JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n'
+    const payload = JSON.stringify({ jsonrpc: '2.0', method, params })
     let delivered = false
-    for (const res of streams) {
-      if (res.destroyed || res.writableEnded) continue
-      res.write(line)
-      delivered = true
+
+    const shimStreams = this.mcpNotificationStreams.get(key)
+    if (shimStreams && shimStreams.size > 0) {
+      const line = payload + '\n'
+      for (const res of shimStreams) {
+        if (res.destroyed || res.writableEnded) continue
+        res.write(line)
+        delivered = true
+      }
+    }
+
+    const sseTargets = new Set<http.ServerResponse>()
+    const tabStreams = this.httpSseByTab.get(key)
+    if (tabStreams) {
+      for (const res of tabStreams) sseTargets.add(res)
+    }
+    for (const session of this.httpSessions.values()) {
+      if (session.projectPath === projectPath && session.tabIds.has(tabId)) {
+        for (const res of session.sseStreams) sseTargets.add(res)
+      }
+    }
+    if (sseTargets.size > 0) {
+      const frame = `event: message\ndata: ${payload}\n\n`
+      for (const res of sseTargets) {
+        if (res.destroyed || res.writableEnded) continue
+        res.write(frame)
+        delivered = true
+      }
     }
     return delivered
   }
@@ -225,18 +324,20 @@ export class PipelineServer {
         res.writeHead(403, { 'content-type': 'text/plain' }).end('Forbidden')
         return
       }
-      const tabId = req.headers['x-aide-tab'] ? String(req.headers['x-aide-tab']) : null
+      const tabId = headerTabId(req)
       if (tabId) {
         orchestrators.touch(projectPath, tabId)
         // An agent calling the pipeline is working, whatever its PTY shows. Messages on /mcp are read first:
         // a notification (notifications/cancelled) means the agent stopped, not that it works.
         if (url.pathname !== '/mcp' && url.pathname !== '/mcp/notifications') tabActivity.markBusy(tabId)
       }
-      if (req.method === 'POST' && url.pathname === '/mcp') await this.handleMcp(req, res, projectPath, this.mcp!)
+      if (req.method === 'POST' && url.pathname === '/mcp') await this.handleMcp(req, res, projectPath, this.mcp!, true)
+      else if (req.method === 'GET' && url.pathname === '/mcp') this.handleMcpSse(req, res, projectPath, tabId)
+      else if (req.method === 'DELETE' && url.pathname === '/mcp') this.handleMcpDelete(req, res, projectPath)
       else if (req.method === 'GET' && url.pathname === '/mcp/notifications') this.handleMcpNotifications(res, projectPath, tabId)
       else if (req.method === 'POST' && url.pathname === '/step') {
         const channel = this.channels.get(String(req.headers['x-aide-step'] ?? ''))
-        if (channel && channel.projectPath === projectPath) await this.handleMcp(req, res, projectPath, channel.mcp)
+        if (channel && channel.projectPath === projectPath) await this.handleMcp(req, res, projectPath, channel.mcp, false)
         else res.writeHead(404, { 'content-type': 'text/plain' }).end('No such step')
       }
       else if (req.method === 'GET' && url.pathname === '/events') this.handleEvents(url, res, projectPath)
@@ -251,7 +352,14 @@ export class PipelineServer {
     }
   }
 
-  private async handleMcp(req: http.IncomingMessage, res: http.ServerResponse, projectPath: string, mcp: McpServer): Promise<void> {
+  private async handleMcp(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    projectPath: string,
+    mcp: McpServer,
+    enableSessions: boolean
+  ): Promise<void> {
+    res.setTimeout(0)
     const connection = new AbortController()
     const handed: PipelineEvent[] = []
     const notDelivered = (): void => { for (const event of handed.splice(0)) pipelineEvents.undelivered(projectPath, event) }
@@ -278,11 +386,49 @@ export class PipelineServer {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }))
       return
     }
-    const tabId = req.headers['x-aide-tab'] ? String(req.headers['x-aide-tab']) : null
-    if (tabId && hasToolCall(payload)) tabActivity.markBusy(tabId)
+
+    const explicitTabId = headerTabId(req)
+    let tabId = explicitTabId
+    if (!tabId && this.options?.resolveTabBySession) {
+      const metaSessionId = extractMetaSessionId(payload)
+      if (metaSessionId) tabId = this.options.resolveTabBySession(projectPath, metaSessionId)
+    }
+
+    const shimConnId = typeof req.headers['x-aide-conn'] === 'string' ? req.headers['x-aide-conn'].trim() : ''
+    let connectionId = shimConnId
+    let issuedSessionId: string | null = null
+
+    if (enableSessions && !shimConnId) {
+      const requestedSessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : ''
+      if (isInitializeRequest(payload)) {
+        const session: HttpMcpSession = {
+          id: randomUUID(),
+          projectPath,
+          tabIds: new Set(tabId ? [tabId] : []),
+          sseStreams: new Set()
+        }
+        this.httpSessions.set(session.id, session)
+        connectionId = session.id
+        issuedSessionId = session.id
+      } else if (requestedSessionId) {
+        const existing = this.httpSessions.get(requestedSessionId)
+        if (existing && existing.projectPath === projectPath) {
+          connectionId = existing.id
+          if (tabId) existing.tabIds.add(tabId)
+        } else {
+          connectionId = requestedSessionId
+        }
+      }
+    }
+
+    if (tabId) {
+      if (!explicitTabId) orchestrators.touch(projectPath, tabId)
+      if (hasToolCall(payload)) tabActivity.markBusy(tabId)
+    }
+
     const response = await mcp.handle(payload, {
       projectPath,
-      connectionId: String(req.headers['x-aide-conn'] ?? ''),
+      connectionId,
       tabId,
       signal: connection.signal,
       onEventHandedOut: (event) => { handed.push(event) }
@@ -290,7 +436,76 @@ export class PipelineServer {
     if (response === null) {
       notDelivered() // a cancelled call has no response to carry its event
       res.writeHead(202).end()
-    } else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response))
+    } else {
+      const responseHeaders: http.OutgoingHttpHeaders = { 'content-type': 'application/json' }
+      if (issuedSessionId) responseHeaders['mcp-session-id'] = issuedSessionId
+      res.writeHead(200, responseHeaders).end(JSON.stringify(response))
+    }
+  }
+
+  private handleMcpSse(req: http.IncomingMessage, res: http.ServerResponse, projectPath: string, tabId: string | null): void {
+    res.setTimeout(0)
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive'
+    })
+    res.write(': connected\n\n')
+    this.openStreams.add(res)
+
+    const sessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : ''
+    const session = sessionId ? this.httpSessions.get(sessionId) : undefined
+    const boundSession = session && session.projectPath === projectPath ? session : null
+    if (boundSession) {
+      boundSession.sseStreams.add(res)
+      if (tabId) boundSession.tabIds.add(tabId)
+    }
+
+    const tabKey = tabId ? `${projectPath}\n${tabId}` : null
+    if (tabKey) {
+      let set = this.httpSseByTab.get(tabKey)
+      if (!set) {
+        set = new Set()
+        this.httpSseByTab.set(tabKey, set)
+      }
+      set.add(res)
+    }
+
+    const heartbeat = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write(': ping\n\n')
+    }, HEARTBEAT_MS)
+    heartbeat.unref()
+
+    const cleanup = (): void => {
+      clearInterval(heartbeat)
+      this.openStreams.delete(res)
+      boundSession?.sseStreams.delete(res)
+      if (tabKey) {
+        const current = this.httpSseByTab.get(tabKey)
+        if (current) {
+          current.delete(res)
+          if (current.size === 0) this.httpSseByTab.delete(tabKey)
+        }
+      }
+    }
+    res.on('close', cleanup)
+    res.on('finish', cleanup)
+    res.on('error', cleanup)
+  }
+
+  private handleMcpDelete(req: http.IncomingMessage, res: http.ServerResponse, projectPath: string): void {
+    const sessionId = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : ''
+    if (sessionId) {
+      const session = this.httpSessions.get(sessionId)
+      if (session && session.projectPath === projectPath) {
+        for (const stream of session.sseStreams) {
+          if (!stream.destroyed && !stream.writableEnded) stream.end()
+        }
+        this.httpSessions.delete(sessionId)
+        this.mcp?.forgetConnection(sessionId)
+      }
+    }
+    res.writeHead(200).end()
   }
 
   private handleEvents(url: URL, res: http.ServerResponse, projectPath: string): void {

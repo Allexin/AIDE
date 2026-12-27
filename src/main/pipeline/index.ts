@@ -5,7 +5,7 @@ import { readFileSync } from 'fs'
 import { join, relative, sep } from 'path'
 import { logEvent } from '../diagnostics'
 import { pipelineServer } from './server/pipelineServer'
-import { shimLaunch, writeLauncher } from './server/runtimeFiles'
+import { writeLauncher } from './server/runtimeFiles'
 import { AIDE_WORK_INSTRUCTION, buildPipelineTools, serverInstructions } from './mcp/tools'
 import { getAppConfig } from '../config/appConfig'
 import { getActivatedTools } from '../config/appState'
@@ -229,6 +229,11 @@ export async function startPipelineServer(): Promise<void> {
         list: () => agentMessaging.listLocal(),
         send: (req) => agentMessaging.deliverLocal(req)
       },
+      resolveTabBySession: (projectPath, sessionId) => {
+        const mgr = findPtyManager(projectPath)
+        const tab = mgr?.getTabs().find((t) => t.sessionId === sessionId)
+        return tab?.tabId ?? null
+      },
       appSendHandler: (authHeader, rawBody) => appEndpoints.handleIncomingSend(authHeader, rawBody),
       appCommandHandler: (authHeader, rawBody) => appEndpoints.handleIncomingCommand(authHeader, rawBody),
       // A feature switched off in Settings leaves its part out.
@@ -305,16 +310,16 @@ export async function startPipelineServer(): Promise<void> {
     tabActivity.on('draft-changed', onSubagentTabActivity)
     tabActivity.on('idle', onSubagentTabActivity)
     logEvent('pipeline-server-started', { port: pipelineServer.getPort() })
-    // CLI tabs get AIDE's MCP server at launch, with the paths of this AIDE.
-    const launch = shimLaunch(process.execPath, shimPath(), runtimeDir())
+    // CLI tabs connect directly to AIDE's local Streamable HTTP MCP endpoint.
     setLaunchMcpProvider((tool, tabId, projectPath) => {
-      if (!pipelineServer.isRunning()) return []
+      const endpoint = pipelineServer.mcpEndpoint(projectPath, tabId)
+      if (!endpoint) return []
       const eagerTools = buildPipelineTools(() => ({
         aideVersion: app.getVersion(),
         launcherPath,
         features: projectFeatures(projectPath)
       })).filter((t) => !t.hidden).map((t) => t.name)
-      return aideMcpServers(tool, tabId, projectPath, launch, eagerTools)
+      return aideMcpServers(tool, endpoint, eagerTools)
     })
   } catch (err) {
     // Orchestration becomes unavailable; the editor itself is unaffected.

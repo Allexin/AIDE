@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync } from 'fs'
-import { join, resolve } from 'path'
+import { join } from 'path'
 import { tmpdir } from 'os'
 import { PipelineServer } from './pipelineServer'
 import { buildPipelineTools } from '../mcp/tools'
@@ -8,14 +8,17 @@ import { orchestrators, type OrchestratorConnection } from '../orchestrators'
 import { runProcess } from '../processRunner'
 import { resolveExecutable } from '../headless/common'
 import { getSessionsDir } from '../../pty/cliTools/claudeCodeScanner'
+import { claudeMcpConfig } from '../../pty/cliTools/claudeCode'
+import { openCodeMcpConfigContent } from '../../pty/cliTools/openCode'
+import { resolveOpenCodeExecutable } from '../headless/openCodeHeadless'
+import type { LaunchMcpServer } from '../../pty/cliTools/types'
 
-// Real agent CLIs connect to the pipeline server through the stdio shim and call
-// pipeline_hello — the Phase 0 acceptance check for §5.4/§5.5.
+// Real agent CLIs connect directly to the pipeline server's local Streamable HTTP
+// MCP endpoint and call pipeline_hello — zero stdio shim subprocesses.
 // Opt in: AIDE_LIVE_MCP=1 npx vitest run mcp.live
 const live = process.env.AIDE_LIVE_MCP === '1'
 if (live) vi.setConfig({ testTimeout: 300_000 })
 
-const SHIM = resolve(__dirname, '../../../../resources/mcp/aide-mcp.cjs')
 const PROMPT = 'Call the pipeline_hello tool of the "aide" MCP server and reply with the AIDE version it reports. Do nothing else.'
 
 describe.skipIf(!live)('pipeline MCP with real agent CLIs (live)', () => {
@@ -23,12 +26,16 @@ describe.skipIf(!live)('pipeline MCP with real agent CLIs (live)', () => {
   let runtimeDir = ''
   let project = ''
   const server = new PipelineServer()
-  const launch = (): { command: string; args: string[]; env: Record<string, string> } => ({
-    // Node stands in for the AIDE executable; ELECTRON_RUN_AS_NODE is what makes AIDE.exe behave like it.
-    command: process.execPath,
-    args: [SHIM, 'mcp'],
-    env: { ELECTRON_RUN_AS_NODE: '1', AIDE_RUNTIME_DIR: runtimeDir }
-  })
+  const launchServer = (tabId: string): LaunchMcpServer => {
+    const endpoint = server.mcpEndpoint(project, tabId)!
+    return {
+      name: 'aide',
+      url: endpoint.url,
+      headers: endpoint.headers,
+      tabHeaders: endpoint.tabHeaders,
+      toolTimeoutSec: 3100
+    }
+  }
 
   beforeAll(async () => {
     root = mkdtempSync(join(tmpdir(), 'aide-live-mcp-'))
@@ -55,11 +62,11 @@ describe.skipIf(!live)('pipeline MCP with real agent CLIs (live)', () => {
     return new Promise((resolveConnection) => orchestrators.once('connected', resolveConnection))
   }
 
-  it('Claude Code connects and completes pipeline_hello', async () => {
+  it('Claude Code connects over HTTP MCP and completes pipeline_hello', async () => {
     const claude = resolveExecutable('claude')
     expect(claude).toBeTruthy()
     const connected = nextConnection()
-    const mcpConfig = JSON.stringify({ mcpServers: { aide: { type: 'stdio', ...launch() } } })
+    const mcpConfig = claudeMcpConfig([launchServer('tab-live-claude')])
     let output = ''
     const run = runProcess({
       command: claude!,
@@ -75,25 +82,29 @@ describe.skipIf(!live)('pipeline MCP with real agent CLIs (live)', () => {
     expect(result.exitCode).toBe(0)
     const connection = await connected
     expect(connection.projectPath).toBe(project)
+    expect(connection.tabId).toBe('tab-live-claude')
     expect(connection.client?.name).toBeTruthy()
     expect(output).toContain('9.9.9-live')
   })
 
-  it('Codex connects and completes pipeline_hello', async () => {
+  it('Codex connects over HTTP MCP and completes pipeline_hello', async () => {
     const codex = resolveExecutable('codex')
     expect(codex).toBeTruthy()
     const connected = nextConnection()
-    const { command, args, env } = launch()
-    const toml = (value: string): string => `'${value}'` // TOML literal string: no escaping of backslashes
+    const s = launchServer('tab-live-codex')
+    const toml = (value: string): string => `'${value}'`
+    const headers = Object.entries({ ...s.headers, ...s.tabHeaders })
+      .map(([k, v]) => `${toml(k)} = ${toml(v)}`)
+      .join(', ')
     let output = ''
     const run = runProcess({
       command: codex!,
       args: [
         'exec', '--skip-git-repo-check', '--ignore-user-config', '--color', 'never', '--cd', project,
         '--dangerously-bypass-approvals-and-sandbox',
-        '-c', `mcp_servers.aide.command=${toml(command)}`,
-        '-c', `mcp_servers.aide.args=[${args.map(toml).join(', ')}]`,
-        '-c', `mcp_servers.aide.env={ ${Object.entries(env).map(([k, v]) => `${k} = ${toml(v)}`).join(', ')} }`,
+        '-c', `mcp_servers.aide.url=${toml(s.url)}`,
+        '-c', `mcp_servers.aide.http_headers={ ${headers} }`,
+        '-c', `mcp_servers.aide.tool_timeout_sec=${s.toolTimeoutSec}`,
         '-'
       ],
       cwd: project,
@@ -107,6 +118,31 @@ describe.skipIf(!live)('pipeline MCP with real agent CLIs (live)', () => {
     expect(result.exitCode).toBe(0)
     const connection = await connected
     expect(connection.projectPath).toBe(project)
+    expect(connection.tabId).toBe('tab-live-codex')
+    expect(connection.client?.name).toBeTruthy()
+    expect(output).toContain('9.9.9-live')
+  })
+
+  it('OpenCode 2 connects over HTTP MCP and completes pipeline_hello', async () => {
+    const opencode = resolveOpenCodeExecutable()
+    expect(opencode).toBeTruthy()
+    const connected = nextConnection()
+    const configContent = openCodeMcpConfigContent([launchServer('tab-live-opencode')])
+    let output = ''
+    const run = runProcess({
+      command: opencode!,
+      args: ['run', '--standalone', '--format', 'json', '--auto', PROMPT],
+      cwd: project,
+      env: { ...process.env, OPENCODE_CONFIG_CONTENT: configContent },
+      timeoutMs: 240_000,
+      label: 'live-mcp-opencode',
+      onStdoutLine: (line) => { output += line + '\n' }
+    })
+    const result = await run.done
+    expect(result.exitCode).toBe(0)
+    const connection = await connected
+    expect(connection.projectPath).toBe(project)
+    expect(connection.tabId).toBe('tab-live-opencode')
     expect(connection.client?.name).toBeTruthy()
     expect(output).toContain('9.9.9-live')
   })

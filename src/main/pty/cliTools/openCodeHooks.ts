@@ -186,9 +186,10 @@ export function openCodeLaunchConfigContent(input: OpenCodeLaunchConfigInput): s
     const mcp = { ...((config.mcp && typeof config.mcp === 'object' && !Array.isArray(config.mcp) ? config.mcp : {}) as Record<string, unknown>) }
     for (const server of input.mcpServers) {
       mcp[server.name] = {
-        type: 'local',
-        command: [server.command, ...server.args],
-        environment: { ...server.env, ...server.tabEnv },
+        type: 'remote',
+        url: server.url,
+        headers: { ...server.headers, ...server.tabHeaders },
+        oauth: false,
         enabled: true
       }
     }

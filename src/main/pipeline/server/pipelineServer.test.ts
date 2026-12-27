@@ -76,6 +76,7 @@ describe('pipeline server + stdio shim', () => {
       serverName: 'aide',
       serverVersion: '0.0.0-test',
       instructions: 'test instructions',
+      resolveTabBySession: (proj, sid) => (proj === project && sid === 'conv-agy-42' ? 'tab-agy-42' : null),
       tools: (context) => buildPipelineTools(() => ({
         aideVersion: '0.0.0-test',
         launcherPath: 'aide-pipeline',
@@ -554,6 +555,167 @@ describe('pipeline server + stdio shim', () => {
       await fetch(`${base}/mcp`, { method: 'POST', headers: tabHeaders, body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'pipeline_hello', arguments: {} } }) })
       expect(tabActivity.isIdle('tab-cancel')).toBe(false)
       tabActivity.forget('tab-cancel')
+    })
+  })
+
+  describe('direct Streamable HTTP MCP', () => {
+    it('supports Mcp-Session-Id handshake, GET /mcp SSE notifications, and DELETE /mcp cleanup', async () => {
+      const endpoint = server.mcpEndpoint(project, 'tab-http-1')!
+      expect(endpoint).not.toBeNull()
+      expect(endpoint.url).toBe(`http://127.0.0.1:${server.getPort()}/mcp`)
+      const baseHeaders = { ...endpoint.headers, ...endpoint.tabHeaders, 'content-type': 'application/json' }
+
+      // Unknown method probe (e.g. server/discover before initialize) gets -32601.
+      const discover = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'server/discover', params: {} })
+      })
+      expect(discover.status).toBe(200)
+      expect(await discover.json()).toMatchObject({ error: { code: -32601 } })
+
+      // initialize issues an Mcp-Session-Id header and records clientInfo for the session.
+      const initRes = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'http-client', version: '2.0.0' } }
+        })
+      })
+      expect(initRes.status).toBe(200)
+      const sessionId = initRes.headers.get('mcp-session-id')
+      expect(sessionId).toBeTruthy()
+      const sessionHeaders = { ...baseHeaders, 'mcp-session-id': sessionId! }
+
+      // notifications/initialized returns 202.
+      const initNotif = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })
+      })
+      expect(initNotif.status).toBe(202)
+
+      // Open GET /mcp SSE stream and verify notifications/message arrives exactly once.
+      const sseController = new AbortController()
+      const sseRes = await fetch(endpoint.url, {
+        method: 'GET',
+        headers: { ...endpoint.headers, ...endpoint.tabHeaders, 'mcp-session-id': sessionId!, accept: 'text/event-stream' },
+        signal: sseController.signal
+      })
+      expect(sseRes.status).toBe(200)
+      expect(sseRes.headers.get('content-type')).toContain('text/event-stream')
+      const reader = sseRes.body!.getReader()
+      const decoder = new TextDecoder()
+      let sseBuf = ''
+      const readUntil = async (needle: string): Promise<string> => {
+        while (!sseBuf.includes(needle)) {
+          const { value, done } = await reader.read()
+          if (done) break
+          sseBuf += decoder.decode(value, { stream: true })
+        }
+        return sseBuf
+      }
+      await readUntil(': connected')
+
+      // tools/call carries clientInfo from initialize via Mcp-Session-Id.
+      const connected = new Promise<unknown>((resolveConnected) => orchestrators.once('connected', resolveConnected))
+      const callRes = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: sessionHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'pipeline_hello', arguments: {} } })
+      })
+      expect(callRes.status).toBe(200)
+      expect(await connected).toMatchObject({ projectPath: project, tabId: 'tab-http-1', client: { name: 'http-client', version: '2.0.0' } })
+
+      // Server-initiated notification arrives as one SSE frame.
+      expect(server.sendMcpNotification(project, 'tab-http-1', 'notifications/message', {
+        level: 'notice',
+        logger: 'aide.subagents',
+        data: { id: 'sub-http' }
+      })).toBe(true)
+      const received = await readUntil('sub-http')
+      const frames = received.split('event: message\n').slice(1)
+      expect(frames).toHaveLength(1)
+      expect(frames[0]).toContain('"method":"notifications/message"')
+
+      // DELETE /mcp terminates the session and closes the SSE stream.
+      const delRes = await fetch(endpoint.url, { method: 'DELETE', headers: sessionHeaders })
+      expect(delRes.status).toBe(200)
+      const endChunk = await reader.read()
+      expect(endChunk.done).toBe(true)
+      sseController.abort()
+      tabActivity.forget('tab-http-1')
+    })
+
+    it('resolves tabId from _meta conversation_id when x-aide-tab is absent (Antigravity shared config) and routes SSE notifications to it', async () => {
+      const endpoint = server.mcpEndpoint(project)!
+      const sharedHeaders = { ...endpoint.headers, 'x-aide-tab': '${AIDE_TAB_ID}', 'content-type': 'application/json' }
+
+      const initRes = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: sharedHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'antigravity-client', version: '1.0.0' } }
+        })
+      })
+      const sessionId = initRes.headers.get('mcp-session-id')!
+      expect(sessionId).toBeTruthy()
+
+      const sseRes = await fetch(endpoint.url, {
+        method: 'GET',
+        headers: { ...endpoint.headers, 'mcp-session-id': sessionId, accept: 'text/event-stream' }
+      })
+      const reader = sseRes.body!.getReader()
+      const decoder = new TextDecoder()
+      let sseBuf = ''
+      const readUntil = async (needle: string): Promise<string> => {
+        while (!sseBuf.includes(needle)) {
+          const { value, done } = await reader.read()
+          if (done) break
+          sseBuf += decoder.decode(value, { stream: true })
+        }
+        return sseBuf
+      }
+      await readUntil(': connected')
+
+      tabActivity.markIdle('tab-agy-42')
+      const connected = new Promise<unknown>((resolveConnected) => orchestrators.once('connected', resolveConnected))
+      const callRes = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: { ...sharedHeaders, 'mcp-session-id': sessionId },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'pipeline_hello',
+            arguments: {},
+            _meta: { 'antigravity.google/conversation_id': 'conv-agy-42' }
+          }
+        })
+      })
+      expect(callRes.status).toBe(200)
+      expect(await connected).toMatchObject({ projectPath: project, tabId: 'tab-agy-42', client: { name: 'antigravity-client', version: '1.0.0' } })
+      expect(tabActivity.isIdle('tab-agy-42')).toBe(false)
+
+      // Session is now bound to tab-agy-42, so SSE notifications reach it.
+      expect(server.sendMcpNotification(project, 'tab-agy-42', 'notifications/message', {
+        level: 'notice',
+        logger: 'aide.subagents',
+        data: { id: 'sub-agy' }
+      })).toBe(true)
+      const received = await readUntil('sub-agy')
+      expect(received).toContain('"id":"sub-agy"')
+
+      await fetch(endpoint.url, { method: 'DELETE', headers: { ...endpoint.headers, 'mcp-session-id': sessionId } })
+      await reader.read()
+      tabActivity.forget('tab-agy-42')
     })
   })
 })

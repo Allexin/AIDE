@@ -20,12 +20,13 @@ function tempDir(): string {
   return dir
 }
 
+const projectB64 = Buffer.from(String.raw`D:\Games\Re Engine`, 'utf8').toString('base64')
+
 const server: LaunchMcpServer = {
   name: 'aide',
-  command: String.raw`C:\Program Files\AIDE\AIDE.exe`,
-  args: [String.raw`C:\Program Files\AIDE\resources\app.asar.unpacked\resources\mcp\aide-mcp.cjs`, 'mcp'],
-  env: { ELECTRON_RUN_AS_NODE: '1', AIDE_RUNTIME_DIR: String.raw`C:\Users\me\AppData\Roaming\aide\runtime` },
-  tabEnv: { AIDE_TAB_ID: 'tab-3', AIDE_PROJECT: String.raw`D:\Games\Re Engine` },
+  url: 'http://127.0.0.1:45678/mcp',
+  headers: { 'x-aide-token': 'tok-123', 'x-aide-project-b64': projectB64 },
+  tabHeaders: { 'x-aide-tab': 'tab-3' },
   toolTimeoutSec: 3100
 }
 
@@ -39,15 +40,14 @@ describe('AIDE MCP server at launch', () => {
     expect(() => shellLiteral('say "hi"', 'win32')).toThrow(/double quote/)
   })
 
-  it('gives Codex the server as -c overrides with TOML literal strings', () => {
+  it('gives Codex the HTTP server as -c overrides with TOML literal strings', () => {
     const args = codexMcpArgs([server], 'win32')
     expect(args).toBe(
-      String.raw` -c 'mcp_servers.aide.command=''C:\Program Files\AIDE\AIDE.exe'''` +
-      String.raw` -c 'mcp_servers.aide.args=[''C:\Program Files\AIDE\resources\app.asar.unpacked\resources\mcp\aide-mcp.cjs'',''mcp'']'` +
-      String.raw` -c 'mcp_servers.aide.env={ELECTRON_RUN_AS_NODE=''1'',AIDE_RUNTIME_DIR=''C:\Users\me\AppData\Roaming\aide\runtime'',AIDE_TAB_ID=''tab-3'',AIDE_PROJECT=''D:\Games\Re Engine''}'` +
-      " -c 'mcp_servers.aide.tool_timeout_sec=3100'"
+      ` -c 'mcp_servers.aide.url=''http://127.0.0.1:45678/mcp'''` +
+      ` -c 'mcp_servers.aide.http_headers={''x-aide-token''=''tok-123'',''x-aide-project-b64''=''${projectB64}'',''x-aide-tab''=''tab-3''}'` +
+      ` -c 'mcp_servers.aide.tool_timeout_sec=3100'`
     )
-    expect(() => codexMcpArgs([{ ...server, command: String.raw`C:\O'Brien\AIDE.exe` }], 'win32')).toThrow(/single quote/)
+    expect(() => codexMcpArgs([{ ...server, url: "http://127.0.0.1:1/o'brien" }], 'win32')).toThrow(/single quote/)
   })
 
   it('adds a constant SessionStart MCP-tool hook to Codex only when aide MCP is wired', () => {
@@ -59,11 +59,11 @@ describe('AIDE MCP server at launch', () => {
       "hooks.SessionStart=[{hooks=[{type='mcp_tool',server='aide',tool='aide_session_context',timeout=15,statusMessage='Load AIDE MCP guidance',additionalContextLimit=10000}]}]"
     )
 
-    // Trust identity stays byte-for-byte identical across different tabs, projects, and AIDE install paths.
+    // Trust identity stays byte-for-byte identical across different tabs, ports, and projects.
     const otherServer: LaunchMcpServer = {
       ...server,
-      command: String.raw`D:\Other\AIDE.exe`,
-      tabEnv: { AIDE_TAB_ID: 'tab-99', AIDE_PROJECT: String.raw`E:\Another Project` }
+      url: 'http://127.0.0.1:59999/mcp',
+      tabHeaders: { 'x-aide-tab': 'tab-99' }
     }
     const otherWinArgs = codexLaunchArgs([otherServer], 'win32')
     expect(otherWinArgs.slice(codexMcpArgs([otherServer], 'win32').length)).toBe(hookWin)
@@ -77,37 +77,38 @@ describe('AIDE MCP server at launch', () => {
     const foreignServer: LaunchMcpServer = { ...server, name: 'other' }
     expect(codexLaunchArgs([foreignServer], 'win32')).toBe(codexMcpArgs([foreignServer], 'win32'))
     expect(codexLaunchArgs([foreignServer], 'win32')).not.toContain('hooks.SessionStart')
-    expect(() => codexLaunchArgs([{ ...server, command: String.raw`C:\O'Brien\AIDE.exe` }], 'win32')).toThrow(/single quote/)
+    expect(() => codexLaunchArgs([{ ...server, url: "http://127.0.0.1:1/o'brien" }], 'win32')).toThrow(/single quote/)
 
     // Interactive prepareLaunch gates on wired MCP servers and catches quoting failures cleanly.
     expect(codexTool.prepareLaunch?.({ tabId: 'tab-1', projectPath: 'D:\\P', hook: null, mcpServers: [] })).toEqual({})
     const withAide = codexTool.prepareLaunch?.({ tabId: 'tab-3', projectPath: 'D:\\Games\\Re Engine', hook: null, mcpServers: [server] })
-    expect(withAide?.args).toContain('mcp_servers.aide.command=')
+    expect(withAide?.args).toContain('mcp_servers.aide.url=')
+    expect(withAide?.args).toContain('mcp_servers.aide.http_headers=')
     expect(withAide?.args).toContain('hooks.SessionStart=')
     const failedMcp = codexTool.prepareLaunch?.({
       tabId: 'tab-3',
       projectPath: "D:\\O'Brien\\proj",
       hook: null,
-      mcpServers: [{ ...server, tabEnv: { AIDE_TAB_ID: 'tab-3', AIDE_PROJECT: "D:\\O'Brien\\proj" } }]
+      mcpServers: [{ ...server, tabHeaders: { 'x-aide-tab': "tab'3" } }]
     })
     expect(failedMcp).toEqual({})
   })
 
-  it('gives Claude Code, Cursor and OpenCode the server with the tab identity', () => {
-    const env = { ...server.env, ...server.tabEnv }
-    expect(JSON.parse(claudeMcpConfig([server]))).toEqual({ mcpServers: { aide: { type: 'stdio', command: server.command, args: server.args, env } } })
+  it('gives Claude Code, Cursor and OpenCode the HTTP server with the tab identity', () => {
+    const headers = { ...server.headers, ...server.tabHeaders }
+    expect(JSON.parse(claudeMcpConfig([server]))).toEqual({ mcpServers: { aide: { type: 'http', url: server.url, headers } } })
     expect(claudeMcpEnv([server], {})).toBeUndefined()
     expect(claudeMcpEnv([{ ...server, eagerTools: ['pipeline_hello'] }], {})).toEqual({ ENABLE_TOOL_SEARCH: 'false' })
     expect(claudeMcpEnv([{ ...server, eagerTools: ['pipeline_hello'] }], { ENABLE_TOOL_SEARCH: 'auto:5' })).toBeUndefined()
-    expect(JSON.parse(cursorMcpPlugin([server]))).toMatchObject({ name: 'aide', mcpServers: { aide: { command: server.command, args: server.args, env } } })
+    expect(JSON.parse(cursorMcpPlugin([server]))).toMatchObject({ name: 'aide', mcpServers: { aide: { url: server.url, headers } } })
     const content = JSON.parse(openCodeMcpConfigContent([server], JSON.stringify({ theme: 'dark', mcp: { mine: { type: 'remote', url: 'http://x' } } })))
     expect(content).toEqual({
       theme: 'dark',
-      mcp: { mine: { type: 'remote', url: 'http://x' }, aide: { type: 'local', command: [server.command, ...server.args], environment: env, enabled: true } }
+      mcp: { mine: { type: 'remote', url: 'http://x' }, aide: { type: 'remote', url: server.url, headers, oauth: false, enabled: true } }
     })
   })
 
-  it("keeps Devin's local project config: AIDE's entry without the tab identity, the user's servers kept", () => {
+  it("keeps Devin's local project config: HTTP server with ${AIDE_TAB_ID} header, the user's servers kept", () => {
     const project = tempDir()
     mkdirSync(join(project, '.git', 'info'), { recursive: true })
     writeFileSync(join(project, '.git', 'info', 'exclude'), '# local\n')
@@ -118,7 +119,7 @@ describe('AIDE MCP server at launch', () => {
     expect(syncDevinMcpConfig(project, [server], ['aide'])).toBe(true)
     expect(JSON.parse(readFileSync(path, 'utf-8')).mcpServers).toEqual({
       mine: { command: 'node', args: ['x.js'], transport: 'stdio' },
-      aide: { command: server.command, args: server.args, env: server.env, transport: 'stdio' }
+      aide: { url: server.url, transport: 'http', headers: { ...server.headers, 'x-aide-tab': '${AIDE_TAB_ID}' } }
     })
     expect(readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8')).toBe('# local\n/.devin/mcp_config.local.json\n')
     expect(syncDevinMcpConfig(project, [server], ['aide'])).toBe(false)
@@ -138,7 +139,7 @@ describe('AIDE MCP server at launch', () => {
     expect(readFileSync(join(project, '.devin', 'mcp_config.local.json'), 'utf-8')).toBe('{ broken')
   })
 
-  it("keeps Antigravity's .agents/mcp_config.json with timeoutSeconds, excludes it from git, and builds per-tab settings", () => {
+  it("keeps Antigravity's .agents/mcp_config.json with HTTP url/headers and timeoutSeconds, excludes it from git, and builds per-tab settings", () => {
     const project = tempDir()
     mkdirSync(join(project, '.git', 'info'), { recursive: true })
     writeFileSync(join(project, '.git', 'info', 'exclude'), '# local\n')
@@ -151,9 +152,8 @@ describe('AIDE MCP server at launch', () => {
     expect(JSON.parse(readFileSync(path, 'utf-8')).mcpServers).toEqual({
       mine: { command: 'node', args: ['x.js'] },
       aide: {
-        command: server.command,
-        args: server.args,
-        env: server.env,
+        url: server.url,
+        headers: server.headers,
         timeoutSeconds: 3100,
         tools: {
           pipeline_hello: { eager: true },

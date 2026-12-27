@@ -5,13 +5,13 @@ import type { LaunchMcpServer } from './types'
 /**
  * Antigravity CLI loads workspace MCP servers from `.agents/mcp_config.json`
  * (it has no per-launch `--mcp-config` flag). Before each Antigravity launch,
- * AIDE keeps its managed entries in `.agents/mcp_config.json` with the paths of
- * the running AIDE while preserving the user's own servers there, and removes
- * AIDE's entry when the setting is turned off.
+ * AIDE keeps its managed entries in `.agents/mcp_config.json` pointing directly
+ * at the running AIDE's local Streamable HTTP MCP endpoint while preserving the
+ * user's own servers there, and removes AIDE's entry when the setting is turned off.
  *
  * The file is shared by all Antigravity tabs open in the project, so it carries
- * no `tabEnv`; Antigravity forwards its own environment (including `AIDE_TAB_ID`
- * and `AIDE_PROJECT`) to stdio MCP servers it spawns.
+ * no `tabHeaders`; Antigravity sends `antigravity.google/conversation_id` in
+ * `tools/call` `_meta`, which AIDE's PipelineServer maps back to the owning tab.
  */
 
 export const ANTIGRAVITY_MCP_CONFIG = join('.agents', 'mcp_config.json')
@@ -37,9 +37,8 @@ export function syncAntigravityMcpConfig(projectPath: string, servers: LaunchMcp
   for (const name of managed) delete mcpServers[name]
   for (const server of servers) {
     const entry: Record<string, unknown> = {
-      command: server.command,
-      args: server.args,
-      env: server.env
+      url: server.url,
+      headers: server.headers
     }
     if (server.toolTimeoutSec) entry.timeoutSeconds = server.toolTimeoutSec
     if (server.eagerTools && server.eagerTools.length > 0) {

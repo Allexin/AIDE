@@ -82,6 +82,19 @@ export class McpServer {
     return this.clients.get(connectionId) ?? null
   }
 
+  /** Drop client state and abort any in-flight calls belonging to a closed connection/session. */
+  forgetConnection(connectionId: string): void {
+    if (!connectionId) return
+    this.clients.delete(connectionId)
+    const prefix = `${connectionId}\n`
+    for (const [key, controller] of this.inFlight) {
+      if (key.startsWith(prefix)) {
+        controller.abort('session-closed')
+        this.inFlight.delete(key)
+      }
+    }
+  }
+
   /** Handle one JSON-RPC message (or batch). Returns null when there is nothing to send back. */
   async handle(payload: unknown, context: RequestContext): Promise<unknown> {
     if (Array.isArray(payload)) {

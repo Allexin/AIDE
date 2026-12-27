@@ -220,7 +220,7 @@ export function codexSessionStartHookArgs(platform: NodeJS.Platform = process.pl
 }
 
 /**
- * `-c` overrides that add MCP servers to one Codex launch (over a same-named
+ * `-c` overrides that add HTTP MCP servers to one Codex launch (over a same-named
  * server of the user's config). Values are TOML literal strings, so they need
  * no escaping, but cannot contain a single quote.
  */
@@ -232,8 +232,10 @@ export function codexMcpArgs(servers: LaunchMcpServer[], platform: NodeJS.Platfo
   const overrides: string[] = []
   for (const server of servers) {
     const key = `mcp_servers.${server.name}`
-    const env = Object.entries({ ...server.env, ...server.tabEnv }).map(([name, value]) => `${name}=${literal(value)}`)
-    overrides.push(`${key}.command=${literal(server.command)}`, `${key}.args=[${server.args.map(literal).join(',')}]`, `${key}.env={${env.join(',')}}`)
+    const headers = Object.entries({ ...server.headers, ...server.tabHeaders })
+      .map(([name, value]) => `${literal(name)}=${literal(value)}`)
+    overrides.push(`${key}.url=${literal(server.url)}`)
+    if (headers.length > 0) overrides.push(`${key}.http_headers={${headers.join(',')}}`)
     // Codex stops MCP calls after 60 s by default.
     if (server.toolTimeoutSec) overrides.push(`${key}.tool_timeout_sec=${server.toolTimeoutSec}`)
   }

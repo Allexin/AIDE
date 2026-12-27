@@ -32,10 +32,9 @@ afterAll(() => {
 
 const sampleServer: LaunchMcpServer = {
   name: 'aide',
-  command: '/usr/bin/node',
-  args: ['/opt/aide-mcp.cjs'],
-  env: { AIDE_RUNTIME_DIR: fakeUserData },
-  tabEnv: { AIDE_TAB_ID: 'tab-q' },
+  url: 'http://127.0.0.1:45678/mcp',
+  headers: { 'x-aide-token': 'tok', 'x-aide-project-b64': 'cHJvag==' },
+  tabHeaders: { 'x-aide-tab': 'tab-q' },
   toolTimeoutSec: 3100
 }
 

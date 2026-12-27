@@ -176,9 +176,9 @@ export const openCodeTool: CliTool = {
   // ── Commands ──────────────────────────────────────────────────────────────
 
   // --standalone: by default the TUI attaches to a shared background service
-  // (`opencode serve --service`), which spawns the MCP servers itself — with the
-  // environment of whichever tab started the service. AIDE's pipeline shim would
-  // then report another tab's AIDE_TAB_ID. A private server inherits this tab's.
+  // (`opencode serve --service`), which ignores each tab's OPENCODE_CONFIG_CONTENT
+  // (per-tab `x-aide-tab` MCP headers and `AIDE_OPENCODE_HOOK_URL` plugin).
+  // A private server inherits this tab's config and environment.
 
   aideMcp: { supported: true },
 
