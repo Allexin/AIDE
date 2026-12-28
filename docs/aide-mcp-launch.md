@@ -140,7 +140,7 @@ AIDE installation and goes stale when AIDE moves.
 | command | the AIDE executable (absolute path) |
 | args | `["<path to aide-mcp.cjs>", "mcp"]` |
 | env | `ELECTRON_RUN_AS_NODE=1`, `AIDE_RUNTIME_DIR=<AIDE runtime directory>` |
-| server name | `aide` |
+| server name | `aide` (for Codex alongside AIDE tabs, use another name such as `aide_external` — see [Existing entries](#existing-entries)) |
 
 ## Per CLI
 
@@ -149,7 +149,7 @@ Verified live over Streamable HTTP MCP (zero stdio shim subprocesses per tab).
 | CLI | How the server is added | Verified |
 |---|---|---|
 | Claude Code | per-tab JSON file, `--mcp-config "<file>"` (`type: "http"`, `url`, `headers`) | print and interactive: loaded without an approval prompt, `x-aide-tab` arrives, `GET /mcp` SSE connects |
-| Codex | `-c mcp_servers.aide.url=…`, `.http_headers={…}`, `.tool_timeout_sec` + constant `-c hooks.SessionStart=…` MCP-tool hook | `codex exec` (`0.180.0`) with base64 project header (safe for single quotes and UTF-8 paths); overrides a same-named `[mcp_servers.aide]` of the user's config |
+| Codex | `-c mcp_servers.aide.url=…`, `.http_headers={…}`, `.tool_timeout_sec` + constant `-c hooks.SessionStart=…` MCP-tool hook | `codex exec` (`0.180.0`) with base64 project header (safe for single quotes and UTF-8 paths); removes legacy AIDE stdio `[mcp_servers.aide]` from `CODEX_HOME/config.toml` before launch |
 | OpenCode | `OPENCODE_CONFIG_CONTENT` in the tab's environment (native v2 `mcp.servers` entries: `type: "remote"`, `url`, `headers`, `oauth: false`, `codemode: false` on `aide`, `codemode: true` on `aide_orchestration`, merged over an existing value) | `opencode run --standalone` (`v2.1.4`) |
 | Cursor Agent | a per-tab plugin directory (`.cursor-plugin/plugin.json` with `mcpServers` `{ url, headers }`), `--plugin-dir "<dir>"` | Cursor plugin loader registers `url` entries as `type: "streamableHttp"` with `headers` |
 | Devin | the project's `.devin/mcp_config.local.json` (`transport: "http"`, `url`, `headers` with `'x-aide-tab': '${AIDE_TAB_ID}'`) | `devin -p` (`3000.11.92`): expands `${AIDE_TAB_ID}` per tab from the tab's environment |
@@ -200,12 +200,24 @@ Notes:
 
 ## Existing entries
 
-Entries named `aide` that an agent registered earlier (through the old wizard)
-are left alone. Codex's `-c` overrides a same-named entry for AIDE's launches.
-Claude Code used the `--mcp-config` server over a same-named entry in the
-project's `.mcp.json` (an unapproved one, so this may only show that unapproved
-project servers do not load); a same-named user-scope entry was not tested. If
-one wins over `--mcp-config`, AIDE's server needs another name.
+Codex deep-merges `-c mcp_servers.<name>.*` overrides onto any existing
+`[mcp_servers.<name>]` table in `config.toml` (and project `.codex/config.toml`),
+and rejects the merged table at bootstrap (`url is not supported for stdio`) if
+it carries both `command` and `url`. When AIDE MCP is enabled for Codex,
+`prepareProject` therefore strips legacy AIDE stdio entries (tables defining
+`command` and referencing `aide-mcp.cjs` or `AIDE_RUNTIME_DIR`) for `aide` /
+`aide_orchestration` from `CODEX_HOME/config.toml` while leaving unrelated
+servers untouched. If a non-AIDE or project-scoped stdio `[mcp_servers.<name>]`
+still exists, `prepareLaunch` skips the colliding HTTP override and logs the
+conflicting file path so Codex still starts cleanly. Users who also want a
+standalone stdio shim in `~/.codex/config.toml` for Codex sessions started
+outside AIDE should register it under a different name (e.g. `aide_external`).
+
+Other CLIs' earlier entries named `aide` (registered through the old wizard)
+are left alone. Claude Code used the `--mcp-config` server over a same-named
+entry in the project's `.mcp.json` (an unapproved one, so this may only show
+that unapproved project servers do not load); a same-named user-scope entry was
+not tested. If one wins over `--mcp-config`, AIDE's server needs another name.
 
 ## Codex SessionStart discovery context
 

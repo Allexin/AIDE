@@ -15,7 +15,8 @@ import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import { dirname, join } from 'path'
 import type { CliTool, CliSession, CompactionSource, SettingsField, HistoryEntry, UsageInfo, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
 import { shellLiteral } from './launchFiles'
-import { AIDE_MCP_SERVER_NAME } from '../../aideMcp/launch'
+import { AIDE_MCP_SERVER_NAME, aideMcpEnabled } from '../../aideMcp/launch'
+import { cleanupLegacyCodexAideMcpFile, findConflictingCodexStdioMcp } from './codexMcpConfig'
 import { CODEX_SESSION_CONTEXT_TOOL } from '../../pipeline/mcp/tools'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import {
@@ -39,7 +40,14 @@ const TOOL_NAME = 'Codex'
 const LOG_CH = 'Codex'
 const CODEX_HOME = join(homedir(), '.codex')
 const AUTH_JSON = join(CODEX_HOME, 'auth.json')
-const CONFIG_TOML = join(CODEX_HOME, 'config.toml')
+
+function codexHomeDir(): string {
+  return process.env.CODEX_HOME?.trim() || CODEX_HOME
+}
+
+function codexConfigPath(): string {
+  return join(codexHomeDir(), 'config.toml')
+}
 
 const signalByTab = new Map<string, (event: string) => void>()
 
@@ -52,13 +60,14 @@ function escapeTomlLiteral(value: string): string {
 }
 
 async function ensureProjectTrusted(projectPath: string): Promise<void> {
+  const configPath = codexConfigPath()
   const key = normalizeProjectKey(projectPath)
   const header = `[projects.'${escapeTomlLiteral(key)}']`
   let content = ''
 
-  if (existsSync(CONFIG_TOML)) {
+  if (existsSync(configPath)) {
     try {
-      content = readFileSync(CONFIG_TOML, 'utf-8')
+      content = readFileSync(configPath, 'utf-8')
     } catch {
       content = ''
     }
@@ -70,8 +79,8 @@ async function ensureProjectTrusted(projectPath: string): Promise<void> {
   if (!match) {
     const prefix = content.trimEnd()
     const next = `${prefix}${prefix ? '\n\n' : ''}${header}\ntrust_level = "trusted"\n`
-    mkdirSync(dirname(CONFIG_TOML), { recursive: true })
-    writeFileSync(CONFIG_TOML, next, 'utf-8')
+    mkdirSync(dirname(configPath), { recursive: true })
+    writeFileSync(configPath, next, 'utf-8')
     return
   }
 
@@ -88,8 +97,8 @@ async function ensureProjectTrusted(projectPath: string): Promise<void> {
     ? block.replace(/^\s*trust_level\s*=.*$/mi, 'trust_level = "trusted"')
     : `${block.trimEnd()}\ntrust_level = "trusted"\n`
 
-  mkdirSync(dirname(CONFIG_TOML), { recursive: true })
-  writeFileSync(CONFIG_TOML, content.slice(0, blockStart) + updatedBlock + content.slice(blockEnd), 'utf-8')
+  mkdirSync(dirname(configPath), { recursive: true })
+  writeFileSync(configPath, content.slice(0, blockStart) + updatedBlock + content.slice(blockEnd), 'utf-8')
 }
 
 function loadAuthJson(): Record<string, unknown> | null {
@@ -220,9 +229,14 @@ export function codexSessionStartHookArgs(platform: NodeJS.Platform = process.pl
 }
 
 /**
- * `-c` overrides that add HTTP MCP servers to one Codex launch (over a same-named
- * server of the user's config). Values are TOML literal strings, so they need
- * no escaping, but cannot contain a single quote.
+ * `-c` overrides that add HTTP MCP servers to one Codex launch. Values are TOML
+ * literal strings, so they need no escaping, but cannot contain a single quote.
+ *
+ * Note: Codex deep-merges `-c mcp_servers.<name>.*` onto any existing
+ * `[mcp_servers.<name>]` table in `config.toml` and fails at bootstrap with
+ * `url is not supported for stdio` if that table still has a `command` key.
+ * Legacy AIDE stdio entries in `CODEX_HOME/config.toml` are removed during
+ * `prepareProject`, and `prepareLaunch` skips any remaining stdio conflict.
  */
 export function codexMcpArgs(servers: LaunchMcpServer[], platform: NodeJS.Platform = process.platform): string {
   const literal = (value: string): string => {
@@ -289,8 +303,21 @@ export const codexTool: CliTool = {
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
     if (ctx.mcpServers.length === 0) return {}
+    let servers = ctx.mcpServers
+    const conflicts = findConflictingCodexStdioMcp(codexConfigPath(), ctx.projectPath, servers.map((s) => s.name))
+    if (conflicts.length > 0) {
+      const blocked = new Set(conflicts.map((c) => c.serverName))
+      for (const conflict of conflicts) {
+        cliLog(
+          LOG_CH,
+          `[mcp] skipped HTTP override for mcp_servers.${conflict.serverName}: ${conflict.configPath} defines a stdio "command" entry with the same name (Codex rejects mixing command and url)`
+        )
+      }
+      servers = servers.filter((s) => !blocked.has(s.name))
+      if (servers.length === 0) return {}
+    }
     try {
-      return { args: codexLaunchArgs(ctx.mcpServers) }
+      return { args: codexLaunchArgs(servers) }
     } catch (err) {
       cliLog(LOG_CH, `[mcp] ${err instanceof Error ? err.message : String(err)}`)
       return {}
@@ -331,6 +358,20 @@ export const codexTool: CliTool = {
 
   async prepareProject(projectPath: string): Promise<void> {
     await ensureProjectTrusted(projectPath)
+    if (aideMcpEnabled(codexTool)) {
+      const configPath = codexConfigPath()
+      try {
+        const removed = cleanupLegacyCodexAideMcpFile(configPath)
+        if (removed.length > 0) {
+          cliLog(
+            LOG_CH,
+            `[mcp] removed legacy stdio ${removed.map((n) => `mcp_servers.${n}`).join(', ')} from ${configPath} (replaced by per-launch HTTP MCP)`
+          )
+        }
+      } catch (err) {
+        cliLog(LOG_CH, `[mcp] failed to remove legacy stdio entry from ${configPath}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
   },
 
   // ── Sessions ──────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@ import { syncDevinMcpConfig } from './devinMcp'
 import { syncAntigravityMcpConfig } from './antigravityMcp'
 import { buildAntigravityTabSettings } from './antigravityHooks'
 import { codexLaunchArgs, codexMcpArgs, codexSessionStartHookArgs, codexSessionStartHookOverride, codexTool } from './codex'
+import { cleanupLegacyCodexAideMcpFile, findCodexStdioMcpServers, findConflictingCodexStdioMcp, stripLegacyCodexAideMcp } from './codexMcpConfig'
 import { claudeMcpConfig, claudeMcpEnv } from './claudeCode'
 import { cursorMcpPlugin } from './cursorAgent'
 import { openCodeMcpConfigContent } from './openCode'
@@ -80,18 +81,151 @@ describe('AIDE MCP server at launch', () => {
     expect(() => codexLaunchArgs([{ ...server, url: "http://127.0.0.1:1/o'brien" }], 'win32')).toThrow(/single quote/)
 
     // Interactive prepareLaunch gates on wired MCP servers and catches quoting failures cleanly.
-    expect(codexTool.prepareLaunch?.({ tabId: 'tab-1', projectPath: 'D:\\P', hook: null, mcpServers: [] })).toEqual({})
-    const withAide = codexTool.prepareLaunch?.({ tabId: 'tab-3', projectPath: 'D:\\Games\\Re Engine', hook: null, mcpServers: [server] })
-    expect(withAide?.args).toContain('mcp_servers.aide.url=')
-    expect(withAide?.args).toContain('mcp_servers.aide.http_headers=')
-    expect(withAide?.args).toContain('hooks.SessionStart=')
-    const failedMcp = codexTool.prepareLaunch?.({
-      tabId: 'tab-3',
-      projectPath: "D:\\O'Brien\\proj",
-      hook: null,
-      mcpServers: [{ ...server, tabHeaders: { 'x-aide-tab': "tab'3" } }]
-    })
-    expect(failedMcp).toEqual({})
+    const prevCodexHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = tempDir()
+    try {
+      expect(codexTool.prepareLaunch?.({ tabId: 'tab-1', projectPath: 'D:\\P', hook: null, mcpServers: [] })).toEqual({})
+      const withAide = codexTool.prepareLaunch?.({ tabId: 'tab-3', projectPath: 'D:\\Games\\Re Engine', hook: null, mcpServers: [server] })
+      expect(withAide?.args).toContain('mcp_servers.aide.url=')
+      expect(withAide?.args).toContain('mcp_servers.aide.http_headers=')
+      expect(withAide?.args).toContain('hooks.SessionStart=')
+      const failedMcp = codexTool.prepareLaunch?.({
+        tabId: 'tab-3',
+        projectPath: "D:\\O'Brien\\proj",
+        hook: null,
+        mcpServers: [{ ...server, tabHeaders: { 'x-aide-tab': "tab'3" } }]
+      })
+      expect(failedMcp).toEqual({})
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = prevCodexHome
+    }
+  })
+
+  it('strips legacy AIDE stdio mcp_servers.aide from Codex config.toml while keeping other entries intact', () => {
+    const legacyToml = [
+      'model = "gpt-6.3-astra"',
+      '',
+      '[mcp_servers.rutracker_metadata]',
+      'command = "python"',
+      'args = ["G:/rutracker/metadata_mcp_server.py"]',
+      '',
+      '[mcp_servers.aide]',
+      'tool_timeout_sec = 1900',
+      "command = 'E:\\Projects\\AIDE\\AIDE_Stable\\node_modules\\electron\\dist\\electron.exe'",
+      `args = ['E:\\Projects\\AIDE\\AIDE_Stable\\resources\\mcp\\aide-mcp.cjs', "mcp"]`,
+      '',
+      '[mcp_servers.aide.env]',
+      "AIDE_RUNTIME_DIR = 'C:\\Users\\Allex\\AppData\\Roaming\\aide\\runtime'",
+      'ELECTRON_RUN_AS_NODE = "1"',
+      '',
+      "[projects.'e:\\projects\\aide\\aide']",
+      'trust_level = "trusted"',
+      ''
+    ].join('\r\n')
+
+    expect(findCodexStdioMcpServers(legacyToml, ['aide', 'aide_orchestration'])).toEqual(['aide'])
+    const stripped = stripLegacyCodexAideMcp(legacyToml)
+    expect(stripped.removed).toEqual(['aide'])
+    expect(stripped.content).toBe([
+      'model = "gpt-6.3-astra"',
+      '',
+      '[mcp_servers.rutracker_metadata]',
+      'command = "python"',
+      'args = ["G:/rutracker/metadata_mcp_server.py"]',
+      '',
+      "[projects.'e:\\projects\\aide\\aide']",
+      'trust_level = "trusted"',
+      ''
+    ].join('\r\n'))
+    expect(findCodexStdioMcpServers(stripped.content, ['aide', 'aide_orchestration'])).toEqual([])
+
+    // Leaves custom non-AIDE stdio servers, HTTP entries, and similarly named servers untouched.
+    const customToml = [
+      '[mcp_servers.aide]',
+      'command = "python"',
+      'args = ["my-custom-aide.py"]',
+      '',
+      '[mcp_servers.aide_external]',
+      'command = "electron.exe"',
+      'args = ["aide-mcp.cjs", "mcp"]',
+      '',
+      '[mcp_servers.aide_orchestration]',
+      'url = "http://127.0.0.1:9999/mcp"',
+      ''
+    ].join('\n')
+    expect(findCodexStdioMcpServers(customToml, ['aide', 'aide_orchestration'])).toEqual(['aide'])
+    expect(stripLegacyCodexAideMcp(customToml)).toEqual({ content: customToml, removed: [] })
+
+    // Handles quoted headers, inline tables under [mcp_servers], and ignores headers inside multiline strings.
+    const quotedAndInline = [
+      'note = """',
+      '[mcp_servers.aide]',
+      'command = "fake"',
+      'args = ["aide-mcp.cjs"]',
+      '"""',
+      '',
+      '[mcp_servers."aide"]',
+      'command = "aide.exe"',
+      'args = ["C:/AIDE/resources/mcp/aide-mcp.cjs", "mcp"]',
+      '',
+      '[mcp_servers]',
+      'aide_orchestration = { command = "aide.exe", args = ["aide-mcp.cjs"] }',
+      'other = { command = "node", args = ["x.js"] }',
+      ''
+    ].join('\n')
+    const cleanedQuoted = stripLegacyCodexAideMcp(quotedAndInline)
+    expect(cleanedQuoted.removed).toEqual(['aide', 'aide_orchestration'])
+    expect(cleanedQuoted.content).toContain('note = """')
+    expect(cleanedQuoted.content).toContain('other = { command = "node", args = ["x.js"] }')
+    expect(findCodexStdioMcpServers(cleanedQuoted.content, ['aide', 'aide_orchestration'])).toEqual([])
+  })
+
+  it('skips colliding Codex HTTP overrides when a non-AIDE or project stdio mcp_servers.aide remains', () => {
+    const codexHome = tempDir()
+    const project = tempDir()
+    const userConfig = join(codexHome, 'config.toml')
+    writeFileSync(userConfig, '[mcp_servers.aide]\ncommand = "python"\nargs = ["custom.py"]\n')
+
+    expect(cleanupLegacyCodexAideMcpFile(userConfig)).toEqual([])
+    expect(findConflictingCodexStdioMcp(userConfig, project, ['aide', 'aide_orchestration'])).toEqual([
+      { serverName: 'aide', configPath: userConfig }
+    ])
+
+    const prevCodexHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    try {
+      const orchServer: LaunchMcpServer = {
+        ...server,
+        name: 'aide_orchestration',
+        url: 'http://127.0.0.1:45678/mcp/orchestration'
+      }
+      // `aide` conflicts so it (and the SessionStart hook referencing it) is omitted; `aide_orchestration` stays.
+      const res = codexTool.prepareLaunch?.({
+        tabId: 'tab-3',
+        projectPath: project,
+        hook: null,
+        mcpServers: [server, orchServer]
+      })
+      expect(res?.args).not.toContain('mcp_servers.aide.')
+      expect(res?.args).not.toContain('hooks.SessionStart=')
+      expect(res?.args).toContain('mcp_servers.aide_orchestration.url=')
+
+      // Project-scoped `.codex/config.toml` conflict is also caught even when user config is clean.
+      writeFileSync(userConfig, '')
+      mkdirSync(join(project, '.codex'), { recursive: true })
+      writeFileSync(join(project, '.codex', 'config.toml'), '[mcp_servers.aide]\ncommand = "node"\nargs = ["aide-mcp.cjs"]\n')
+      const projRes = codexTool.prepareLaunch?.({
+        tabId: 'tab-3',
+        projectPath: project,
+        hook: null,
+        mcpServers: [server]
+      })
+      expect(projRes).toEqual({})
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = prevCodexHome
+    }
   })
 
   it('gives Claude Code, Cursor and OpenCode the HTTP servers with tab identity and OpenCode codemode hints', () => {
