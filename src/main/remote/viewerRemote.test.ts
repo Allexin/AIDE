@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { join } from 'path'
+import { tmpdir } from 'os'
+import { join, resolve } from 'path'
 import {
   buildPreviewCspOrigins,
   buildRemoteViewerHtml,
@@ -57,7 +58,7 @@ describe('buildPreviewCspOrigins', () => {
 })
 
 describe('resolveRendererAssetPath', () => {
-  const rendererDir = join('E:', 'Projects', 'AIDE', 'out', 'renderer')
+  const rendererDir = resolve(tmpdir(), 'aide-renderer')
 
   it('resolves valid files inside assets/', () => {
     const res = resolveRendererAssetPath(rendererDir, '/assets/FileViewerApp-abc123.js')
