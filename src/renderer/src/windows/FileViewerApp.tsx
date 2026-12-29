@@ -37,7 +37,7 @@ export default function FileViewerApp(): React.ReactElement {
   const [freeText, setFreeText] = useState('')
   const [sending, setSending] = useState(false)
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null)
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth <= 768)
   const [selection, setSelection] = useState<SelectionInfo | null>(null)
   const [stops, setStops] = useState(0)
   const [stop, setStop] = useState(0)
@@ -266,6 +266,16 @@ export default function FileViewerApp(): React.ReactElement {
     const root = docRef.current
     if (root) setSelection(readSelection(root))
   }
+  // Touch selection on mobile fires selectionchange rather than mouseup.
+  useEffect(() => {
+    const onSelectionChange = (): void => {
+      const root = docRef.current
+      if (!root) return
+      setSelection(readSelection(root))
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => document.removeEventListener('selectionchange', onSelectionChange)
+  }, [])
   const addComment = (): void => {
     if (!show || !selection) return
     const comment: ViewerComment = { id: newId(), path: show.relPath, shownAt: show.shownAt, quote: selection.quote, lines: selection.lines, text: '' }
@@ -348,6 +358,11 @@ export default function FileViewerApp(): React.ReactElement {
     <div className={`vw-root${showRemoved ? '' : ' vw-hide-removed'}`}>
       <div className="vw-main">
         <div className="vw-header">
+          {api.remote && (
+            <a className="vw-back" href={api.remote.backUrl} title={`Back to ${api.remote.backLabel}`}>
+              ← {api.remote.backLabel}
+            </a>
+          )}
           <div className="vw-history" ref={historyRef}>
             <button
               className="vw-hist-btn"
@@ -445,7 +460,7 @@ export default function FileViewerApp(): React.ReactElement {
               <button className={view === 'source' ? 'on' : ''} onClick={() => setView('source')}>Source</button>
             </span>
           )}
-          {show && <button className="vw-open" onClick={() => api.openInEditor(show.relPath)}>Open in editor</button>}
+          {show && !api.remote && <button className="vw-open" onClick={() => api.openInEditor(show.relPath)}>Open in editor</button>}
         </div>
         {spec && marks !== null && (
           <div className="vm-tools">
@@ -475,7 +490,10 @@ export default function FileViewerApp(): React.ReactElement {
         {selection && show && (
           <button
             className="vw-comment-btn"
-            style={{ left: Math.min(selection.rect.right + 6, window.innerWidth - 120), top: selection.rect.bottom + 4 }}
+            style={{
+              left: Math.max(8, Math.min(selection.rect.right + 6, window.innerWidth - 110)),
+              top: Math.max(8, Math.min(selection.rect.bottom + 4, window.innerHeight - 40))
+            }}
             onMouseDown={(e) => e.preventDefault()}
             onClick={addComment}
           >

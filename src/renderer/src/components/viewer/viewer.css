@@ -2,6 +2,7 @@
 
 .vw-root {
   height: 100vh;
+  height: 100dvh;
   display: flex;
   background: #1e1e1e;
   color: #d4d4d4;
@@ -23,6 +24,19 @@
   white-space: nowrap;
   min-height: 32px;
 }
+.vw-back {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  color: #4fc3f7;
+  background: #3c3c3c;
+  border: 1px solid #4fc3f7;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.2;
+  text-decoration: none;
+  touch-action: manipulation;
+}
+.vw-back:hover { background: #4a4a4a; }
 .vw-path { font-weight: 600; color: #e0e0e0; overflow: hidden; text-overflow: ellipsis; min-width: 60px; }
 .vw-history { display: inline-flex; align-items: center; gap: 4px; position: relative; min-width: 0; max-width: 55%; }
 .vw-header button.vw-hist-btn { padding: 2px 6px; flex-shrink: 0; }
@@ -313,3 +327,41 @@ ins.vd-ins { background: rgba(63, 166, 107, 0.3); color: #b5e8c7; text-decoratio
 .vc-mark.by-user { border-left: 3px solid #ff9f1a; }
 .vc-mark.by-agent { border-left: 3px solid #4fc1ff; }
 .vc-mark.selected { border-color: #d7ba7d; }
+
+/* ── Narrow screens (phones / tablets via Remote Control) ── */
+@media (max-width: 768px) {
+  .vw-header {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  .vw-history { max-width: 100%; flex: 1 1 180px; }
+  .vw-spacer { display: none; }
+  .vw-range { max-width: 100%; }
+  .md.vd-doc { padding: 14px 14px 68px; }
+  .vm-tools { flex-wrap: wrap; padding: 5px 8px; }
+  .vm-hint { display: none; }
+  .vc-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    width: 100%;
+    border-left: none;
+  }
+  .vc-panel.collapsed {
+    inset: auto 12px 12px auto;
+    width: auto;
+    height: auto;
+    padding: 8px 12px;
+    border: 1px solid #4fc3f7;
+    border-radius: 18px;
+    background: rgba(37, 37, 38, 0.95);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.5);
+  }
+  .vc-panel.collapsed .vc-strip {
+    writing-mode: horizontal-tb;
+    margin-top: 0;
+    color: #4fc3f7;
+    font-weight: 600;
+  }
+}

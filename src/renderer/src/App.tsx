@@ -21,7 +21,7 @@ function getWindowType(): 'picker' | 'editor' | 'session-picker' | 'startup-pick
   if (w === 'settings') return 'settings'
   if (w === 'cli-tools') return 'cli-tools'
   if (w === 'history-viewer') return 'history-viewer'
-  if (w === 'file-viewer') return 'file-viewer'
+  if (w === 'file-viewer' || window.location.pathname === '/viewer') return 'file-viewer'
   if (w === 'web-view') return 'web-view'
   return 'picker'
 }

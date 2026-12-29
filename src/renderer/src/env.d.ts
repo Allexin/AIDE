@@ -470,6 +470,7 @@ interface HistoryViewerData {
 }
 
 interface FileViewerAPI {
+  remote?: { backUrl: string; backLabel: string }
   getState: () => Promise<import('../../shared/viewer/types').ViewerShowPayload | null>
   onShow: (cb: (payload: import('../../shared/viewer/types').ViewerShowPayload) => void) => () => void
   onLive: (cb: (payload: import('../../shared/viewer/types').ViewerLivePayload) => void) => () => void

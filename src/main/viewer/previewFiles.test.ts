@@ -2,7 +2,7 @@ import { describe, expect, it, afterAll } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { contentType, pageCsp, parseRange, resolvePreviewPath } from './previewFiles'
+import { contentType, pageCsp, parseRange, remotePageCsp, resolvePreviewPath } from './previewFiles'
 
 const base = mkdtempSync(join(tmpdir(), 'aide-preview-'))
 const project = join(base, 'Project')
@@ -95,5 +95,20 @@ describe('content types and CSP', () => {
     expect(pageCsp(false)).not.toContain('https:')
     expect(pageCsp(true)).toContain('https:')
     expect(pageCsp(false)).toContain('aide-preview:')
+  })
+
+  it('builds remote page CSP scoped to the preview prefix and filters unsafe prefixes', () => {
+    const prefixes = [
+      'http://192.168.1.5:3847/preview/51234/abcdef0123456789/',
+      'https://192.168.1.5:3847/preview/51234/abcdef0123456789/',
+      'http://bad;script-src */'
+    ]
+    const offline = remotePageCsp(false, prefixes)
+    expect(offline).toContain('http://192.168.1.5:3847/preview/51234/abcdef0123456789/')
+    expect(offline).not.toContain('bad;script-src')
+    expect(offline).not.toContain(' wss:')
+    const online = remotePageCsp(true, prefixes)
+    expect(online).toContain(' https: wss:')
+    expect(remotePageCsp(false, [])).toContain("default-src 'self'")
   })
 })

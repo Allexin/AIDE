@@ -31,6 +31,22 @@ export interface ShowArgs {
   marks?: true | Mark[]
 }
 
+export interface ViewerBrief {
+  seq: number
+  relPath: string
+  kind: ViewerKind
+  shownAt: number
+  historyCount: number
+}
+
+export interface ViewerObserver {
+  onShow?: (payload: ViewerShowPayload) => void
+  onLive?: (payload: ViewerLivePayload) => void
+  onReply?: (reply: ViewerReplyTab) => void
+  onPageChanged?: (payload: ViewerPageChanged) => void
+  onHistory?: (history: ViewerHistoryState) => void
+}
+
 interface Displayed {
   relPath: string
   absolute: string
@@ -73,14 +89,93 @@ const fold = (p: string): string => (process.platform === 'win32' ? p.replace(/\
 
 class ViewerService {
   private readonly projects = new Map<string, ProjectViewer>()
+  private readonly observers = new Map<string, Set<ViewerObserver>>()
   private seq = 0
   private installed = false
   /** Whether a remote client has taken a tab (src/main/remote); none until the remote server is up. */
   private remoteLocked: (tabId: string) => boolean = () => false
 
-  /** A tab taken by a remote client gets no viewer: the user there cannot see the window. Temporary, until the remote page shows files. */
+  /** Used so a remote-locked tab updates remote viewers without popping up the desktop viewer window. */
   setRemoteLockCheck(check: (tabId: string) => boolean): void {
     this.remoteLocked = check
+  }
+
+  /** Subscribe to viewer events for a project (used by Remote Control). */
+  subscribe(projectPath: string, observer: ViewerObserver): () => void {
+    const key = fold(projectPath)
+    let set = this.observers.get(key)
+    if (!set) {
+      set = new Set()
+      this.observers.set(key, set)
+    }
+    set.add(observer)
+    return () => {
+      const current = this.observers.get(key)
+      if (!current) return
+      current.delete(observer)
+      if (current.size === 0) this.observers.delete(key)
+    }
+  }
+
+  /** Lightweight summary for the remote terminal button. */
+  getBrief(projectPath: string): ViewerBrief | null {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return null
+    if (p.lastShow) {
+      return {
+        seq: p.lastShow.seq,
+        relPath: p.lastShow.relPath,
+        kind: p.lastShow.kind,
+        shownAt: p.lastShow.shownAt,
+        historyCount: p.history.length
+      }
+    }
+    if (p.history.length > 0) {
+      const latest = p.history[p.history.length - 1]
+      return {
+        seq: 0,
+        relPath: latest,
+        kind: viewerKind(latest),
+        shownAt: 0,
+        historyCount: p.history.length
+      }
+    }
+    return null
+  }
+
+  /** Current viewer payload for a project; optionally restores the latest history item if nothing is shown yet. */
+  getState(projectPath: string, restoreFromHistory = false): ViewerShowPayload | null {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return null
+    if (restoreFromHistory && !p.lastShow && p.history.length > 0) {
+      this.navigateHistory(p, -1)
+    }
+    return p.lastShow ? { ...p.lastShow, reply: this.replyState(p), history: this.historyState(p) } : null
+  }
+
+  navigate(projectPath: string, direction: -1 | 1): ViewerNavigateResult {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return { ok: false, error: 'The project is closed.' }
+    return this.navigateHistory(p, direction)
+  }
+
+  openHistory(projectPath: string, relPath: string): ViewerNavigateResult {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return { ok: false, error: 'The project is closed.' }
+    if (!relPath.trim()) return { ok: false, error: 'Invalid path.' }
+    return this.openHistoryEntry(p, relPath)
+  }
+
+  async sendComments(projectPath: string, text: string): Promise<ViewerSendResult> {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return { ok: false, error: 'The project is closed.' }
+    return this.sendCommentsForProject(p, text)
+  }
+
+  saveMarksImage(projectPath: string, dataUrl: string): string | null {
+    const p = this.projects.get(fold(projectPath))
+    if (!p) return null
+    return this.saveMarksImageForProject(p, dataUrl)
   }
 
   /** IPC handlers and the FS observer; once, at startup. */
@@ -118,27 +213,13 @@ class ViewerService {
       const p = byWindow(event)
       if (!p) return { ok: false, error: 'The project is closed.' }
       if (typeof text !== 'string' || !text.trim()) return { ok: false, error: 'Nothing to send.' }
-      const tabId = p.replyTabId
-      if (!tabId || !p.pty.getTabs().some((t) => t.tabId === tabId)) return { ok: false, error: 'Agent tab closed' }
-      const sent = await p.pty.submitText(tabId, text)
-      return sent ? { ok: true } : { ok: false, error: 'Agent tab closed' }
+      return this.sendCommentsForProject(p, text)
     })
     // The image with the marks drawn on it, for an agent with vision (raster images).
     ipcMain.handle('viewer:save-marks-image', (event, dataUrl: unknown): string | null => {
       const p = byWindow(event)
       if (!p || typeof dataUrl !== 'string') return null
-      const m = /^data:image\/png;base64,(.+)$/.exec(dataUrl)
-      if (!m) return null
-      try {
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-        const file = getProjectUserPath(p.projectPath, 'viewer', `marks-${stamp}.png`)
-        mkdirSync(dirname(file), { recursive: true })
-        writeFileSync(file, Buffer.from(m[1], 'base64'))
-        return relative(p.projectPath, file).split(sep).join('/')
-      } catch (err) {
-        logEvent('viewer-marks-image-failed', { message: err instanceof Error ? err.message : String(err) }, 'warn')
-        return null
-      }
+      return this.saveMarksImageForProject(p, dataUrl)
     })
     ipcMain.on('viewer:pending', (event, count: unknown) => {
       const p = byWindow(event)
@@ -219,9 +300,7 @@ class ViewerService {
   async show(projectPath: string, tabId: string | null, args: ShowArgs): Promise<string> {
     const p = this.projects.get(fold(projectPath))
     if (!p) throw new Error('The project is not open in this AIDE.')
-    if (tabId && this.remoteLocked(tabId)) {
-      throw new Error('view_show is not available in a remote session: the user works with this tab from the remote page and cannot see the viewer window. Show nothing; describe the file or its changes in your answer instead.')
-    }
+    const isRemote = Boolean(tabId && this.remoteLocked(tabId))
     const { absolute, relPath } = resolveProjectFile(p.projectPath, args.path)
     const kind = viewerKind(relPath)
     if (args.marks !== undefined && kind !== 'image') throw new Error('"marks" works on images only.')
@@ -266,7 +345,13 @@ class ViewerService {
     }
     delete (payload as { note?: string }).note
     p.lastShow = payload
-    this.present(p, payload)
+    if (isRemote) {
+      // Remote session: push to remote viewers (and keep desktop viewer in sync if already open)
+      // without popping up or flashing the desktop window.
+      this.send(p, 'viewer:show', payload)
+    } else {
+      this.present(p, payload)
+    }
 
     const changes = countChanges(kind, prepared)
     const what = prepared.base === null
@@ -381,7 +466,31 @@ class ViewerService {
     return tab ? { available: true, title: tab.title } : { available: false }
   }
 
+  private async sendCommentsForProject(p: ProjectViewer, text: string): Promise<ViewerSendResult> {
+    if (!text.trim()) return { ok: false, error: 'Nothing to send.' }
+    const tabId = p.replyTabId
+    if (!tabId || !p.pty.getTabs().some((t) => t.tabId === tabId)) return { ok: false, error: 'Agent tab closed' }
+    const sent = await p.pty.submitText(tabId, text)
+    return sent ? { ok: true } : { ok: false, error: 'Agent tab closed' }
+  }
+
+  private saveMarksImageForProject(p: ProjectViewer, dataUrl: string): string | null {
+    const m = /^data:image\/png;base64,(.+)$/.exec(dataUrl)
+    if (!m) return null
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const file = getProjectUserPath(p.projectPath, 'viewer', `marks-${stamp}.png`)
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, Buffer.from(m[1], 'base64'))
+      return relative(p.projectPath, file).split(sep).join('/')
+    } catch (err) {
+      logEvent('viewer-marks-image-failed', { message: err instanceof Error ? err.message : String(err) }, 'warn')
+      return null
+    }
+  }
+
   private present(p: ProjectViewer, payload: ViewerShowPayload): void {
+    this.notifyObservers(p.projectPath, 'viewer:show', payload)
     if (!p.win || p.win.isDestroyed()) {
       p.win = createFileViewerWindow(p.editorWin, p.projectPath)
       const win = p.win
@@ -391,7 +500,7 @@ class ViewerService {
       win.once('ready-to-show', () => this.reveal(p))
       return
     }
-    this.send(p, 'viewer:show', payload)
+    if (p.win && !p.win.isDestroyed()) p.win.webContents.send('viewer:show', payload)
     this.reveal(p)
   }
 
@@ -406,6 +515,21 @@ class ViewerService {
 
   private send(p: ProjectViewer, channel: string, payload: unknown): void {
     if (p.win && !p.win.isDestroyed()) p.win.webContents.send(channel, payload)
+    this.notifyObservers(p.projectPath, channel, payload)
+  }
+
+  private notifyObservers(projectPath: string, channel: string, payload: unknown): void {
+    const set = this.observers.get(fold(projectPath))
+    if (!set || set.size === 0) return
+    for (const obs of set) {
+      try {
+        if (channel === 'viewer:show') obs.onShow?.(payload as ViewerShowPayload)
+        else if (channel === 'viewer:live') obs.onLive?.(payload as ViewerLivePayload)
+        else if (channel === 'viewer:reply') obs.onReply?.(payload as ViewerReplyTab)
+        else if (channel === 'viewer:page-changed') obs.onPageChanged?.(payload as ViewerPageChanged)
+        else if (channel === 'viewer:history') obs.onHistory?.(payload as ViewerHistoryState)
+      } catch { /* an observer never breaks viewer updates */ }
+    }
   }
 
   private schedulePageReload(p: ProjectViewer): void {
@@ -419,7 +543,9 @@ class ViewerService {
   private onFsChange(projectPath: string, fullPath: string): void {
     const p = this.projects.get(fold(projectPath))
     const d = p?.displayed
-    if (!p || !d || !p.win || p.win.isDestroyed() || !p.lastShow) return
+    const hasDesktop = Boolean(p?.win && !p.win.isDestroyed())
+    const hasRemote = (this.observers.get(fold(projectPath))?.size ?? 0) > 0
+    if (!p || !d || (!hasDesktop && !hasRemote) || !p.lastShow) return
     // A page reloads on any file it loaded, itself included; Markdown re-renders on its own
     // text through viewer:live and reloads only the images.
     const changed = fold(fullPath)

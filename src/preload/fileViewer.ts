@@ -3,6 +3,8 @@ import type { ViewerHistoryState, ViewerLivePayload, ViewerNavigateResult, Viewe
 
 /** Bridge of the file viewer window (docs/file-viewer-spec.md). */
 interface FileViewerAPI {
+  /** Present only when FileViewerApp runs in the Remote Control web page. */
+  remote?: { backUrl: string; backLabel: string }
   getState: () => Promise<ViewerShowPayload | null>
   onShow: (cb: (payload: ViewerShowPayload) => void) => () => void
   onLive: (cb: (payload: ViewerLivePayload) => void) => () => void

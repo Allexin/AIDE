@@ -54,6 +54,19 @@ export function addPreviewServedObserver(observer: (projectPath: string, absolut
   servedObservers.push(observer)
 }
 
+/** Look up an active project preview root by its capability token (shared with Remote Control HTTP preview). */
+export function resolvePreviewToken(token: string): { projectPath: string; network: boolean } | null {
+  const root = roots.get(token)
+  return root ? { projectPath: root.projectPath, network: root.network } : null
+}
+
+/** Notify live-reload observers that a project file was served to a viewer (desktop or remote). */
+export function notifyPreviewServed(projectPath: string, absolute: string): void {
+  for (const observer of servedObservers) {
+    try { observer(projectPath, absolute) } catch { /* an observer never breaks serving */ }
+  }
+}
+
 function plain(status: number, text: string): Response {
   return new Response(text, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
 }
@@ -67,9 +80,7 @@ function serve(request: Request): Response {
     if (resolved.status === 403) logEvent('preview-denied', { path: url.pathname }, 'warn')
     return plain(resolved.status, resolved.status === 403 ? 'Forbidden' : 'Not found')
   }
-  for (const observer of servedObservers) {
-    try { observer(root.projectPath, resolved.absolute) } catch { /* an observer never breaks serving */ }
-  }
+  notifyPreviewServed(root.projectPath, resolved.absolute)
 
   const size = statSync(resolved.absolute).size
   const headers: Record<string, string> = {

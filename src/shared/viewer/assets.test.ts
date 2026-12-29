@@ -21,6 +21,14 @@ describe('resolveAsset', () => {
   it('leaves URLs with a scheme alone', () => {
     for (const src of ['https://x.org/a.png', 'data:image/png;base64,AA', '//cdn.x/a.png']) expect(resolveAsset(src, base, 2)).toBe(src)
   })
+
+  it('preserves the /preview/<port>/<token> root for Remote Control HTTP preview URLs', () => {
+    const httpBase = 'http://192.168.1.5:3847/preview/51234/abcdef0123456789/docs/guide/'
+    expect(resolveAsset('img/a.png', httpBase, 0)).toBe('http://192.168.1.5:3847/preview/51234/abcdef0123456789/docs/guide/img/a.png')
+    expect(resolveAsset('../a b.png', httpBase, 0)).toBe('http://192.168.1.5:3847/preview/51234/abcdef0123456789/docs/a%20b.png')
+    expect(resolveAsset('/assets/logo.svg', httpBase, 0)).toBe('http://192.168.1.5:3847/preview/51234/abcdef0123456789/assets/logo.svg')
+    expect(resolveAsset('/assets/logo.svg', httpBase, 4)).toBe('http://192.168.1.5:3847/preview/51234/abcdef0123456789/assets/logo.svg?v=4')
+  })
 })
 
 describe('Mermaid blocks', () => {

@@ -74,6 +74,18 @@ export function pageCsp(network: boolean): string {
   return `default-src ${sources}; form-action 'none'`
 }
 
+/**
+ * CSP for an HTML page served through Remote Control's HTTP preview endpoint inside a
+ * sandboxed iframe (opaque `null` origin, where `'self'` would not match the host).
+ * Explicit preview prefix URLs restrict offline pages to their own project files only.
+ */
+export function remotePageCsp(network: boolean, previewPrefixes: string[]): string {
+  const safePrefixes = previewPrefixes.filter((p) => /^https?:\/\/[^\s;'"]+\/$/.test(p))
+  const projectSrc = safePrefixes.length > 0 ? safePrefixes.join(' ') : "'self'"
+  const sources = `${projectSrc} data: blob: 'unsafe-inline' 'unsafe-eval'${network ? ' https: wss:' : ''}`
+  return `default-src ${sources}; form-action 'none'`
+}
+
 export type Resolved =
   | { ok: true; absolute: string; relPath: string }
   | { ok: false; status: 403 | 404; reason: string }

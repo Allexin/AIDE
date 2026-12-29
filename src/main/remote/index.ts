@@ -1,12 +1,23 @@
 import http from 'http'
-import { copyFileSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from 'fs'
+import { copyFileSync, createReadStream, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from 'fs'
 import { spawn } from 'child_process'
 import { join, basename, dirname, resolve, relative } from 'path'
 import { randomUUID } from 'crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { networkInterfaces } from 'os'
 import { app, BrowserWindow } from 'electron'
+import { is } from '@electron-toolkit/utils'
 import QRCode from 'qrcode'
+import { rendererDevUrl } from '../devEnv'
+import { viewerService } from '../viewer/viewerService'
+import {
+  buildPreviewCspOrigins,
+  buildRemoteViewerHtml,
+  parseInstancePreviewRoute,
+  parsePreviewRoute,
+  resolveRendererAssetPath,
+  serveRemotePreviewFile
+} from './viewerRemote'
 import type { PtyManager } from '../pty/ptyManager'
 import { loadOrGeneratePin, regeneratePin, validatePin } from './auth'
 import { PtyBridge, type RemoteTab } from './ptyBridge'
@@ -761,6 +772,13 @@ export class RemoteServer {
     }
   }
 
+  private isRegisteredPort(port: number): boolean {
+    for (const entry of this.registry.values()) {
+      if (entry.port === port) return true
+    }
+    return false
+  }
+
   private proxyToInstance(port: number, path: string, res: http.ServerResponse): void {
     const proxyReq = http.request(
       { hostname: '127.0.0.1', port, path, method: 'GET', timeout: 3000 },
@@ -768,6 +786,216 @@ export class RemoteServer {
         res.writeHead(proxyRes.statusCode ?? 200, {
           'Content-Type': proxyRes.headers['content-type'] ?? 'application/octet-stream'
         })
+        proxyRes.pipe(res)
+      }
+    )
+    proxyReq.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end() } })
+    proxyReq.on('timeout', () => { proxyReq.destroy() })
+    proxyReq.end()
+  }
+
+  private proxyPreviewToInstance(
+    port: number,
+    token: string,
+    relUrlPath: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): void {
+    const headers: http.OutgoingHttpHeaders = {
+      'x-preview-host': typeof req.headers.host === 'string' ? req.headers.host : '',
+      'x-preview-port': String(port)
+    }
+    if (typeof req.headers.range === 'string') headers.range = req.headers.range
+    const proxyReq = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: `/api/viewer/preview/${token}${relUrlPath}`,
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        timeout: 15000,
+        headers
+      },
+      (proxyRes) => {
+        const outHeaders: http.OutgoingHttpHeaders = {}
+        const pass = [
+          'content-type',
+          'content-length',
+          'content-range',
+          'accept-ranges',
+          'access-control-allow-origin',
+          'cache-control',
+          'content-security-policy'
+        ]
+        for (const key of pass) {
+          const val = proxyRes.headers[key]
+          if (val !== undefined) outHeaders[key] = val
+        }
+        res.writeHead(proxyRes.statusCode ?? 200, outHeaders)
+        proxyRes.pipe(res)
+      }
+    )
+    proxyReq.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end() } })
+    proxyReq.on('timeout', () => { proxyReq.destroy() })
+    res.on('close', () => { if (!proxyReq.destroyed) proxyReq.destroy() })
+    proxyReq.end()
+  }
+
+  private proxyRawJsonToInstance(
+    port: number,
+    path: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    maxBytes = 1024 * 1024
+  ): void {
+    const chunks: Buffer[] = []
+    let total = 0
+    let aborted = false
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return
+      total += chunk.length
+      if (total > maxBytes) {
+        aborted = true
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Payload too large.' }))
+        }
+        req.resume()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (aborted) return
+      const body = Buffer.concat(chunks)
+      const proxyReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path,
+          method: 'POST',
+          timeout: 15000,
+          headers: { 'Content-Type': 'application/json', 'Content-Length': body.length }
+        },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode ?? 200, {
+            'Content-Type': proxyRes.headers['content-type'] ?? 'application/json'
+          })
+          proxyRes.pipe(res)
+        }
+      )
+      proxyReq.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end() } })
+      proxyReq.on('timeout', () => { proxyReq.destroy() })
+      proxyReq.end(body)
+    })
+  }
+
+  private readJsonBody(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    maxBytes: number,
+    onBody: (data: Record<string, unknown>) => void
+  ): void {
+    const chunks: Buffer[] = []
+    let total = 0
+    let aborted = false
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return
+      total += chunk.length
+      if (total > maxBytes) {
+        aborted = true
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Payload too large.' }))
+        }
+        req.resume()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (aborted) return
+      let data: Record<string, unknown> = {}
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}')
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed as Record<string, unknown>
+      } catch {}
+      onBody(data)
+    })
+  }
+
+  private serveRemoteViewerPage(
+    port: number,
+    projectId: string,
+    projectName: string,
+    tabId: string,
+    res: http.ServerResponse
+  ): void {
+    const respond = (baseHtml: string): void => {
+      const html = buildRemoteViewerHtml({ port, projectId, projectName, tabId, baseHtml })
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end(html)
+    }
+
+    if (is.dev && rendererDevUrl) {
+      const devUrl = new URL('/index.html', rendererDevUrl)
+      const devReq = http.get(devUrl, (devRes) => {
+        const chunks: Buffer[] = []
+        devRes.on('data', (c: Buffer) => chunks.push(c))
+        devRes.on('end', () => respond(Buffer.concat(chunks).toString('utf-8')))
+      })
+      devReq.on('error', () => {
+        if (!res.headersSent) { res.writeHead(502); res.end('Renderer dev server unavailable') }
+      })
+      return
+    }
+
+    try {
+      const baseHtml = readFileSync(join(__dirname, '../renderer/index.html'), 'utf-8')
+      respond(baseHtml)
+    } catch {
+      res.writeHead(500)
+      res.end('Viewer bundle not available')
+    }
+  }
+
+  private serveRendererAsset(pathname: string, res: http.ServerResponse): void {
+    const resolved = resolveRendererAssetPath(join(__dirname, '../renderer'), pathname)
+    if (!resolved) { res.writeHead(404); res.end(); return }
+    let size: number
+    try {
+      const st = statSync(resolved.filePath)
+      if (!st.isFile()) { res.writeHead(404); res.end(); return }
+      size = st.size
+    } catch {
+      res.writeHead(404); res.end(); return
+    }
+    res.writeHead(200, {
+      'Content-Type': resolved.type,
+      'Content-Length': String(size),
+      'Cache-Control': 'public, max-age=86400'
+    })
+    const stream = createReadStream(resolved.filePath)
+    stream.on('error', () => { if (!res.headersSent) { res.writeHead(500); res.end() } else res.destroy() })
+    res.on('close', () => { if (!stream.destroyed) stream.destroy() })
+    stream.pipe(res)
+  }
+
+  private proxyDevRenderer(req: http.IncomingMessage, res: http.ServerResponse): void {
+    if (!rendererDevUrl) { res.writeHead(404); res.end(); return }
+    const target = new URL(req.url ?? '/', rendererDevUrl)
+    const proxyReq = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port || 80,
+        path: target.pathname + target.search,
+        method: req.method ?? 'GET',
+        timeout: 10000
+      },
+      (proxyRes) => {
+        const headers: http.OutgoingHttpHeaders = {}
+        if (proxyRes.headers['content-type']) headers['content-type'] = proxyRes.headers['content-type']
+        if (proxyRes.headers['cache-control']) headers['cache-control'] = proxyRes.headers['cache-control']
+        res.writeHead(proxyRes.statusCode ?? 200, headers)
         proxyRes.pipe(res)
       }
     )
@@ -882,6 +1110,18 @@ export class RemoteServer {
         pickerHtml: PICKER_HTML
       })
     ) {
+      return
+    }
+
+    // Capability-token preview assets for view_show HTML pages, Markdown images, and 3D models.
+    // Sandboxed iframes run in an opaque `null` origin and do not send cookies on subresource
+    // fetches; the 128-bit per-project token (handed out only over authenticated WS/HTTP) gates access.
+    const previewRoute = parsePreviewRoute(path)
+    if (previewRoute) {
+      if (!this.isRegisteredPort(previewRoute.port)) {
+        res.writeHead(404); res.end('Not found'); return
+      }
+      this.proxyPreviewToInstance(previewRoute.port, previewRoute.token, previewRoute.relUrlPath, req, res)
       return
     }
 
@@ -1076,6 +1316,67 @@ export class RemoteServer {
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
       res.end(makePipelineHtml(port, projectId, entry.projectName))
+      return
+    }
+
+    // File viewer page — reuses FileViewerApp with a browser fileViewerApi shim over WS + HTTP.
+    if (path === '/viewer') {
+      const port = Number(urlObj.searchParams.get('port'))
+      const projectId = urlObj.searchParams.get('project') ?? ''
+      const tabId = urlObj.searchParams.get('tab') ?? ''
+      const entry = port ? this.registry.get(this.registryKey(port, projectId)) : undefined
+      if (!entry) {
+        res.writeHead(404); res.end('Project not found'); return
+      }
+      this.serveRemoteViewerPage(port, projectId, entry.projectName, tabId, res)
+      return
+    }
+
+    // Built renderer assets for /viewer (chunks, CSS, fonts).
+    if (path.startsWith('/assets/') && req.method === 'GET') {
+      this.serveRendererAsset(path, res)
+      return
+    }
+
+    // Vite dev server proxy for /viewer during `electron-vite dev`.
+    if (
+      is.dev &&
+      rendererDevUrl &&
+      (path.startsWith('/@vite/') ||
+        path === '/@react-refresh' ||
+        path.startsWith('/src/') ||
+        path.startsWith('/node_modules/') ||
+        path.startsWith('/@fs/') ||
+        path.startsWith('/@id/'))
+    ) {
+      this.proxyDevRenderer(req, res)
+      return
+    }
+
+    if (path === '/api/viewer/state' && req.method === 'GET') {
+      const port = Number(urlObj.searchParams.get('port'))
+      const projectId = urlObj.searchParams.get('project') ?? ''
+      if (!port || !this.registry.has(this.registryKey(port, projectId))) {
+        res.writeHead(404); res.end('Project not found'); return
+      }
+      this.proxyToInstance(port, `/api/viewer/state?project=${encodeURIComponent(projectId)}`, res)
+      return
+    }
+
+    if (
+      (path === '/api/viewer/navigate' ||
+        path === '/api/viewer/open-history' ||
+        path === '/api/viewer/send' ||
+        path === '/api/viewer/save-marks-image') &&
+      req.method === 'POST'
+    ) {
+      const port = Number(urlObj.searchParams.get('port'))
+      const projectId = urlObj.searchParams.get('project') ?? ''
+      if (!port || !this.registry.has(this.registryKey(port, projectId))) {
+        res.writeHead(404); res.end('Project not found'); return
+      }
+      const maxBytes = path === '/api/viewer/save-marks-image' ? 20 * 1024 * 1024 : 1024 * 1024
+      this.proxyRawJsonToInstance(port, `${path}?project=${encodeURIComponent(projectId)}`, req, res, maxBytes)
       return
     }
 
@@ -1409,6 +1710,81 @@ export class RemoteServer {
       return
     }
 
+    const instancePreview = parseInstancePreviewRoute(path)
+    if (instancePreview) {
+      const forwardedHost = typeof req.headers['x-preview-host'] === 'string' ? req.headers['x-preview-host'] : undefined
+      const forwardedPort = Number(req.headers['x-preview-port'])
+      const cspOrigins = buildPreviewCspOrigins(forwardedHost, forwardedPort, instancePreview.token)
+      serveRemotePreviewFile(instancePreview.token, instancePreview.relUrlPath, req, res, cspOrigins)
+      return
+    }
+
+    if (path === '/api/viewer/state' && req.method === 'GET') {
+      const projectPath = urlObj.searchParams.get('project') ?? ''
+      if (!this.findProjectWindow(projectPath)) { res.writeHead(404); res.end('Project not found'); return }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(viewerService.getState(projectPath, true)))
+      return
+    }
+
+    if (path === '/api/viewer/navigate' && req.method === 'POST') {
+      const projectPath = urlObj.searchParams.get('project') ?? ''
+      if (!this.findProjectWindow(projectPath)) { res.writeHead(404); res.end('Project not found'); return }
+      this.readJsonBody(req, res, 64 * 1024, (data) => {
+        const direction = data.direction
+        const result = direction === -1 || direction === 1
+          ? viewerService.navigate(projectPath, direction)
+          : { ok: false, error: 'Invalid direction.' }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(result))
+      })
+      return
+    }
+
+    if (path === '/api/viewer/open-history' && req.method === 'POST') {
+      const projectPath = urlObj.searchParams.get('project') ?? ''
+      if (!this.findProjectWindow(projectPath)) { res.writeHead(404); res.end('Project not found'); return }
+      this.readJsonBody(req, res, 64 * 1024, (data) => {
+        const relPath = typeof data.relPath === 'string' ? data.relPath : ''
+        const result = relPath.trim()
+          ? viewerService.openHistory(projectPath, relPath)
+          : { ok: false, error: 'Invalid path.' }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(result))
+      })
+      return
+    }
+
+    if (path === '/api/viewer/send' && req.method === 'POST') {
+      const projectPath = urlObj.searchParams.get('project') ?? ''
+      if (!this.findProjectWindow(projectPath)) { res.writeHead(404); res.end('Project not found'); return }
+      this.readJsonBody(req, res, 1024 * 1024, (data) => {
+        const text = typeof data.text === 'string' ? data.text : ''
+        void viewerService.sendComments(projectPath, text).then((result) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(result))
+        }).catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'Failed to send comments.' }))
+          }
+        })
+      })
+      return
+    }
+
+    if (path === '/api/viewer/save-marks-image' && req.method === 'POST') {
+      const projectPath = urlObj.searchParams.get('project') ?? ''
+      if (!this.findProjectWindow(projectPath)) { res.writeHead(404); res.end('Project not found'); return }
+      this.readJsonBody(req, res, 20 * 1024 * 1024, (data) => {
+        const dataUrl = typeof data.dataUrl === 'string' ? data.dataUrl : ''
+        const savedPath = dataUrl ? viewerService.saveMarksImage(projectPath, dataUrl) : null
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ path: savedPath }))
+      })
+      return
+    }
+
     if (url.startsWith('/api/usage')) {
       const tabId = new URL(url, 'http://x').searchParams.get('tab') ?? ''
       const tabs = this.bridge.getAllTabs()
@@ -1447,6 +1823,7 @@ export class RemoteServer {
     let historyCleanup: (() => void) | null = null
     let pipelineCleanup: (() => void) | null = null
     let visitCleanup: (() => void) | null = null
+    let viewerCleanup: (() => void) | null = null
     const projectPath = new URL(req.url ?? '/', 'http://x').searchParams.get('project') ?? ''
 
     const send = (data: object): void => {
@@ -1688,6 +2065,32 @@ export class RemoteServer {
             send({ type: 'pipeline-agent-input', runId, node, visit, records })
             break
           }
+          case 'viewer-subscribe': {
+            viewerCleanup?.()
+            viewerCleanup = null
+            if (!projectPath) break
+            const brief = msg.brief === true
+            if (brief) {
+              send({ type: 'viewer-brief', brief: viewerService.getBrief(projectPath) })
+              viewerCleanup = viewerService.subscribe(projectPath, {
+                onShow: () => send({ type: 'viewer-brief', brief: viewerService.getBrief(projectPath), fresh: true }),
+                onHistory: () => send({ type: 'viewer-brief', brief: viewerService.getBrief(projectPath) })
+              })
+            } else {
+              viewerCleanup = viewerService.subscribe(projectPath, {
+                onShow: (payload) => send({ type: 'viewer-show', payload }),
+                onLive: (payload) => send({ type: 'viewer-live', payload }),
+                onReply: (reply) => send({ type: 'viewer-reply', reply }),
+                onPageChanged: (payload) => send({ type: 'viewer-page-changed', payload }),
+                onHistory: (history) => send({ type: 'viewer-history', history })
+              })
+            }
+            break
+          }
+          case 'viewer-unsubscribe':
+            viewerCleanup?.()
+            viewerCleanup = null
+            break
         }
       } catch {}
     })
@@ -1703,6 +2106,8 @@ export class RemoteServer {
       pipelineCleanup = null
       visitCleanup?.()
       visitCleanup = null
+      viewerCleanup?.()
+      viewerCleanup = null
     })
   }
 }
@@ -2029,6 +2434,7 @@ function makeTabPickerHtml(port: number, projectId: string, projectName: string)
   <div class="top">
     <a class="back" href="/">&larr; Projects</a>
     <div class="title"><h2 id="heading"></h2></div>
+    <a class="pipeline-link" id="viewer-link" style="color:#4fc3f7;border-color:#4fc3f7">Viewer</a>
     <a class="pipeline-link" id="pipeline-link">Pipeline</a>
   </div>
   <div class="new-row">
@@ -2046,6 +2452,7 @@ function makeTabPickerHtml(port: number, projectId: string, projectName: string)
     var port = ${port}
     var projectId = ${projectIdJson}
     var projectName = ${projectNameJson}
+    document.getElementById('viewer-link').href = '/viewer?port=' + port + '&project=' + encodeURIComponent(projectId)
     document.getElementById('pipeline-link').href = '/pipeline?port=' + port + '&project=' + encodeURIComponent(projectId)
     var tools = []
     var defaultToolId = null
@@ -2394,6 +2801,10 @@ ${HISTORY_STYLE}
     .viewer-placeholder { color: #858585; padding: 14px; font: 12px/1.5 monospace; }
     #file-toast { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 3; padding: 8px 10px; color: #d4d4d4; background: rgba(45,45,45,0.96); border: 1px solid #555; border-radius: 6px; font: 12px/1.35 monospace; opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity 0.18s ease, transform 0.18s ease; box-shadow: 0 2px 10px rgba(0,0,0,0.35); }
     #file-toast.show { opacity: 1; transform: translateY(0); }
+    #viewer-toast { position: fixed; left: 12px; right: 12px; bottom: 54px; z-index: 40; max-width: 440px; margin: 0 auto; padding: 8px 10px; color: #e0e0e0; background: rgba(37,37,38,0.97); border: 1px solid #4fc3f7; border-radius: 6px; font: 12px/1.35 system-ui, sans-serif; display: flex; align-items: center; gap: 8px; opacity: 0; transform: translateY(10px); pointer-events: none; transition: opacity 0.18s ease, transform 0.18s ease; box-shadow: 0 4px 16px rgba(0,0,0,0.5); }
+    #viewer-toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
+    #viewer-toast-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #viewer-toast-open { flex-shrink: 0; padding: 4px 10px; color: #1e1e1e; background: #4fc3f7; border: 0; border-radius: 4px; font: 12px/1 system-ui, sans-serif; font-weight: 600; cursor: pointer; }
     .diff-row { display: flex; gap: 8px; padding: 0 10px; font: 12px/1.45 Consolas, monospace; white-space: pre-wrap; word-break: break-word; border-left: 3px solid transparent; }
     .diff-row.add { background: rgba(35, 134, 54, 0.18); border-left-color: #238636; }
     .diff-row.del { background: rgba(248, 81, 73, 0.18); border-left-color: #f85149; }
@@ -2438,6 +2849,7 @@ ${HISTORY_STYLE}
     <div id="files-backdrop"></div>
     <div id="file-context-menu"></div>
     <button id="files-fab" title="Files">Files</button>
+    <div id="viewer-toast"><span id="viewer-toast-text"></span><button id="viewer-toast-open">Open</button></div>
     <main id="terminal-pane">
       <div id="status"><span id="status-main">Connecting...</span><span id="status-usage"></span></div>
       <div id="terminal"></div>
@@ -2486,6 +2898,10 @@ ${HISTORY_STYLE}
     var historyRequest = 0
     var pipelineBrief = null
     var planBrief = null
+    var viewerBrief = null
+    var viewerUnread = false
+    var viewerSeenKey = 'aide.remote.viewerSeen.' + projectId
+    var viewerToastTimer = null
     // Status line once the tab is taken: its CLI and its title (the terminal title the CLI sets).
     var tabToolName = ''
     var tabTitle = ''
@@ -3353,6 +3769,12 @@ ${HISTORY_RENDER_SCRIPT}
       history.textContent = 'History'
       history.addEventListener('click', function() { historyOpen ? closeHistory() : openHistory() })
       ctrlBar.appendChild(history)
+      var viewer = document.createElement('button')
+      viewer.id = 'viewer-btn'
+      viewer.className = 'cbtn'
+      viewer.addEventListener('click', openViewerPage)
+      ctrlBar.appendChild(viewer)
+      updateViewerButton()
       var pipeline = document.createElement('button')
       pipeline.id = 'pipeline-btn'
       pipeline.className = 'cbtn'
@@ -3366,6 +3788,39 @@ ${HISTORY_RENDER_SCRIPT}
       var kb = makeKbBtn()
       kb.addEventListener('click', switchToInput)
       ctrlBar.appendChild(kb)
+    }
+
+    function openViewerPage() {
+      if (viewerBrief && viewerBrief.seq > 0) {
+        try { sessionStorage.setItem(viewerSeenKey, String(viewerBrief.seq)) } catch (e) {}
+      }
+      viewerUnread = false
+      updateViewerButton()
+      var url = '/viewer?port=' + port + '&project=' + encodeURIComponent(projectId) + '&tab=' + encodeURIComponent(activeTabId || '')
+      leaveTab()
+      location.href = url
+    }
+
+    function showViewerToast(relPath) {
+      var el = document.getElementById('viewer-toast')
+      var txt = document.getElementById('viewer-toast-text')
+      if (!el || !txt) return
+      txt.textContent = 'Viewer: ' + relPath
+      el.classList.add('show')
+      if (viewerToastTimer) clearTimeout(viewerToastTimer)
+      viewerToastTimer = setTimeout(function() { el.classList.remove('show') }, 8000)
+    }
+
+    function updateViewerButton() {
+      var button = document.getElementById('viewer-btn')
+      if (!button) return
+      button.style.display = viewerBrief ? '' : 'none'
+      if (!viewerBrief) return
+      button.textContent = viewerUnread ? 'Viewer !' : 'Viewer'
+      button.title = viewerBrief.relPath || 'Viewer'
+      button.classList.toggle('pipeline-attention', viewerUnread)
+      button.style.color = '#4fc3f7'
+      button.style.borderColor = '#4fc3f7'
     }
 
     // The project's pipeline run, if any: the button opens the pipeline page and blinks while a decision is pending.
@@ -3509,6 +3964,7 @@ ${HISTORY_RENDER_SCRIPT}
         }
         if (historyOpen) subscribeHistory()
         sendWs({ type: 'pipeline-subscribe', brief: true })
+        sendWs({ type: 'viewer-subscribe', brief: true })
       } else if (msg.type === 'auth-fail') {
         shouldReconnect = false
         setStatus('Auth failed — session expired, reload the page')
@@ -3520,6 +3976,15 @@ ${HISTORY_RENDER_SCRIPT}
       } else if (msg.type === 'pipeline-run') {
         pipelineBrief = msg.run
         updatePipelineButton()
+      } else if (msg.type === 'viewer-brief') {
+        viewerBrief = msg.brief || null
+        var seenSeq = 0
+        try { seenSeq = Number(sessionStorage.getItem(viewerSeenKey) || 0) } catch (e) {}
+        if (viewerBrief && viewerBrief.seq > 0 && (msg.fresh || viewerBrief.seq > seenSeq)) {
+          viewerUnread = true
+          if (msg.fresh && viewerBrief.relPath) showViewerToast(viewerBrief.relPath)
+        }
+        updateViewerButton()
       } else if (msg.type === 'tab-taken') {
         tabToolName = msg.toolName || msg.tabId
         tabTitle = msg.title || ''
@@ -3623,6 +4088,7 @@ ${HISTORY_RENDER_SCRIPT}
       openFileContextMenu(e.clientX, e.clientY, { name: 'Project', relativePath: '', type: 'directory' })
     })
     document.getElementById('files-fab').addEventListener('click', function() { filesOpen ? closeFiles() : openFiles() })
+    document.getElementById('viewer-toast-open').addEventListener('click', openViewerPage)
     document.getElementById('files-back').addEventListener('click', showFileTree)
     document.getElementById('files-close').addEventListener('click', closeFiles)
     document.getElementById('files-backdrop').addEventListener('click', function() { historyOpen ? closeHistory() : closeFiles() })
