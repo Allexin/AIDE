@@ -36,7 +36,7 @@ export default function PickerApp(): React.ReactElement {
     const result = await window.pickerApi.openProject(folderPath)
     setLoading(false)
 
-    if (!result.success) {
+    if (!result.success && !result.canceled && result.error) {
       setGlobalError(result.error)
     }
     // On success the main process closes this window
@@ -59,8 +59,8 @@ export default function PickerApp(): React.ReactElement {
     })
 
     const result = await window.pickerApi.openProject(project.path)
-    if (!result.success) {
-      setStaleErrors(prev => ({ ...prev, [project.path]: result.error }))
+    if (!result.success && !result.canceled && result.error) {
+      setStaleErrors(prev => ({ ...prev, [project.path]: result.error! }))
     }
   }
 

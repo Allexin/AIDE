@@ -20,12 +20,26 @@ import { accountText } from '../accounts/accountDisplay'
 import { viewerService } from '../viewer/viewerService'
 import { webViewService } from '../webView/webViewService'
 import { featureEnabled } from '../config/features'
+import { normalizePathForCompare } from '../platform'
+import type { OpenProjectOptions, OpenProjectResult } from '../windows/editor'
+import { resolveProjectTrust, type ConfirmedProjectMode } from '../windows/projectTrust'
 
 // Injected by setupMenu — avoids circular dep with windows/editor.ts
-type OpenProjectFn = (path: string) => { success: boolean; error?: string }
+type OpenProjectFn = (path: string, options?: OpenProjectOptions) => Promise<OpenProjectResult>
 let openProjectsRef: Map<string, BrowserWindow> | null = null
 let openProjectFn: OpenProjectFn | null = null
 let remoteServerRef: RemoteServer | null = null
+
+function findOpenWindow(projectPath: string): BrowserWindow | null {
+  if (!openProjectsRef) return null
+  const direct = openProjectsRef.get(projectPath)
+  if (direct) return direct
+  const normalized = normalizePathForCompare(projectPath)
+  for (const [openPath, win] of openProjectsRef) {
+    if (normalizePathForCompare(openPath) === normalized) return win
+  }
+  return null
+}
 
 export function setRemoteServer(server: RemoteServer): void {
   remoteServerRef = server
@@ -88,15 +102,29 @@ async function checkRunningAndProceed(
   }
 }
 
-function switchProject(newPath: string, currentWin: BrowserWindow): void {
+function switchProject(
+  newPath: string,
+  currentWin: BrowserWindow,
+  confirmedMode?: ConfirmedProjectMode
+): void {
   if (!openProjectFn || !openProjectsRef) return
   switchingProject = true
   currentWin.once('closed', () => {
     setImmediate(() => {
-      switchingProject = false
-      if (!openProjectFn || !openProjectsRef) return
-      const result = openProjectFn(newPath)
-      if (!result.success) createPickerWindow()
+      void (async () => {
+        try {
+          if (!openProjectFn || !openProjectsRef) return
+          const result = await openProjectFn(newPath, { confirmedMode })
+          if (!result.success) {
+            if (!result.canceled && result.error) {
+              dialog.showErrorBox('AIDE', result.error)
+            }
+            createPickerWindow()
+          }
+        } finally {
+          switchingProject = false
+        }
+      })()
     })
   })
   currentWin.destroy()
@@ -116,10 +144,22 @@ async function askWhereToOpen(parentWin: BrowserWindow): Promise<'current' | 'ne
   return null
 }
 
-function openInNewWindow(projectPath: string): void {
-  if (!openProjectFn) return
-  const result = openProjectFn(projectPath)
-  if (!result.success) createPickerWindow()
+async function openInNewWindow(
+  projectPath: string,
+  parentWindow?: BrowserWindow,
+  confirmedMode?: ConfirmedProjectMode
+): Promise<OpenProjectResult> {
+  if (!openProjectFn) return { success: false, error: 'Project opener unavailable.' }
+  const result = await openProjectFn(projectPath, { parentWindow, confirmedMode })
+  if (!result.success && !result.canceled) {
+    if (result.error) {
+      dialog.showErrorBox('AIDE', result.error)
+    }
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createPickerWindow()
+    }
+  }
+  return result
 }
 
 async function handleOpenFolder(): Promise<void> {
@@ -136,29 +176,43 @@ async function handleOpenFolder(): Promise<void> {
     if (result.canceled || !result.filePaths[0]) return
     const newPath = result.filePaths[0]
     // Already open → just focus
-    if (openProjectsRef?.has(newPath)) {
-      openProjectsRef.get(newPath)!.focus()
+    const existingWin = findOpenWindow(newPath)
+    if (existingWin) {
+      existingWin.focus()
       return
     }
     const choice = await askWhereToOpen(focusedEditorWin)
     if (!choice) return
     if (choice === 'new') {
-      openInNewWindow(newPath)
+      await openInNewWindow(newPath, focusedEditorWin)
     } else {
+      const trust = await resolveProjectTrust(newPath, { parentWindow: focusedEditorWin })
+      if (!trust.proceed) {
+        if (!trust.canceled) dialog.showErrorBox('AIDE', trust.error)
+        return
+      }
+      const confirmedMode: ConfirmedProjectMode | undefined = trust.isFirstOpen
+        ? trust.isolated
+          ? 'isolated'
+          : 'standard'
+        : undefined
       await checkRunningAndProceed(focusedEditorWin, async () => {
-        switchProject(newPath, focusedEditorWin)
+        switchProject(newPath, focusedEditorWin, confirmedMode)
       })
     }
   } else {
     const result = await dialog.showOpenDialog(focused, { properties: ['openDirectory'] })
     if (result.canceled || !result.filePaths[0]) return
     const newPath = result.filePaths[0]
-    if (openProjectsRef?.has(newPath)) {
-      openProjectsRef.get(newPath)!.focus()
+    const existingWin = findOpenWindow(newPath)
+    if (existingWin) {
+      existingWin.focus()
       return
     }
-    focused.close()
-    openInNewWindow(newPath)
+    const openResult = await openInNewWindow(newPath, focused)
+    if (openResult.success && !focused.isDestroyed()) {
+      focused.close()
+    }
   }
 }
 
@@ -169,8 +223,9 @@ async function handleOpenRecent(projectPath: string): Promise<void> {
   }
 
   // Already open → just focus
-  if (openProjectsRef?.has(projectPath)) {
-    openProjectsRef.get(projectPath)!.focus()
+  const existingWin = findOpenWindow(projectPath)
+  if (existingWin) {
+    existingWin.focus()
     return
   }
 
@@ -186,15 +241,27 @@ async function handleOpenRecent(projectPath: string): Promise<void> {
     const choice = await askWhereToOpen(focusedEditorWin)
     if (!choice) return
     if (choice === 'new') {
-      openInNewWindow(projectPath)
+      await openInNewWindow(projectPath, focusedEditorWin)
     } else {
+      const trust = await resolveProjectTrust(projectPath, { parentWindow: focusedEditorWin })
+      if (!trust.proceed) {
+        if (!trust.canceled) dialog.showErrorBox('AIDE', trust.error)
+        return
+      }
+      const confirmedMode: ConfirmedProjectMode | undefined = trust.isFirstOpen
+        ? trust.isolated
+          ? 'isolated'
+          : 'standard'
+        : undefined
       await checkRunningAndProceed(focusedEditorWin, async () => {
-        switchProject(projectPath, focusedEditorWin)
+        switchProject(projectPath, focusedEditorWin, confirmedMode)
       })
     }
   } else {
-    focused.close()
-    openInNewWindow(projectPath)
+    const openResult = await openInNewWindow(projectPath, focused)
+    if (openResult.success && !focused.isDestroyed()) {
+      focused.close()
+    }
   }
 }
 

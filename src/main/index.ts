@@ -12,6 +12,7 @@ import { initUpdater } from './updater/updater'
 import { releaseLock } from './lock'
 import { createPickerWindow } from './windows/picker'
 import { openProjectAndTrack } from './windows/editor'
+import { redactProjectPathForDiagnostics } from './config/projectIsolation'
 import { setupIpcHandlers } from './ipc'
 import { setupMenu, isSwitchingProject, setRemoteServer } from './menu'
 import { RemoteServer } from './remote'
@@ -125,16 +126,23 @@ if (hasCommandLineHelpArg(userArgs)) {
   viewerService.install()
   webViewService.install()
   initUpdater()
-  setupMenu(openProjects, (path) => openProjectAndTrack(path, openProjects, () => remoteServer.refreshProjects()))
+  setupMenu(openProjects, (path, options) =>
+    openProjectAndTrack(path, openProjects, () => remoteServer.refreshProjects(), options)
+  )
 
   if (startupArgs.projectPath) {
-    const result = openProjectAndTrack(startupArgs.projectPath, openProjects, () => remoteServer.refreshProjects(), {
+    const result = await openProjectAndTrack(startupArgs.projectPath, openProjects, () => remoteServer.refreshProjects(), {
       terminal: startupArgs.terminal,
       noGlobalState: startupArgs.noGlobalState
     })
-    logEvent('project-open', { path: startupArgs.projectPath, success: result.success })
+    if (!result.canceled) {
+      logEvent('project-open', {
+        path: redactProjectPathForDiagnostics(startupArgs.projectPath, Boolean(result.isolated)),
+        success: result.success
+      })
+    }
     if (!result.success) {
-      // Path exists but couldn't be opened (locked, etc.) — fall back to Picker
+      // Path exists but couldn't be opened (locked, cancelled, etc.) — fall back to Picker
       createPickerWindow()
     }
   } else {

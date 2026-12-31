@@ -1,7 +1,12 @@
 import { app } from 'electron'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
+import { isAbsolute, join, resolve } from 'path'
 import { randomBytes } from 'crypto'
+import {
+  hasAideProjectMarker,
+  readProjectIsolationFlag,
+  redactProjectPathForDiagnostics
+} from '../config/projectIsolation'
 
 /**
  * Append-only diagnostics recorder for the main process.
@@ -141,6 +146,129 @@ function readPreviousMarker(): SessionMarker | null {
   }
 }
 
+export interface SanitizeStartupPathOptions {
+  hasMarker?: (dir: string) => boolean
+  readIsolationFlag?: (dir: string) => boolean
+  hasInFlightMarker?: (dir: string) => boolean
+  platform?: NodeJS.Platform
+}
+
+const REDACTED_PATH = '[redacted]'
+
+function defaultHasInFlightMarker(candidate: string): boolean {
+  try {
+    const entries = readdirSync(join(candidate, '.aide'))
+    return entries.some((name) => name.startsWith('project.json.') && name.endsWith('.tmp'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Sanitizes a candidate project path for early startup diagnostics before any
+ * first-open trust decision has been made:
+ * - Folders without `.aide/` are redacted to `[redacted]` so declining trust on
+ *   a CLI launch never leaves the folder path in diagnostics (REQ-2).
+ * - Existing isolated projects are redacted to `[isolated:<8-char-sha256>]`.
+ * - Folders with an in-flight `project.json.*.tmp` marker are redacted to
+ *   `[redacted]` (enumerated BEFORE reading `project.json` so an atomic rename
+ *   between the two checks cannot miss both).
+ * - Existing standard projects are preserved as-is.
+ */
+export function sanitizeDiagnosticProjectPath(
+  rawPath: string,
+  cwd: string,
+  opts: SanitizeStartupPathOptions = {}
+): string {
+  if (!rawPath) return rawPath
+  const hasMarker = opts.hasMarker ?? hasAideProjectMarker
+  const readFlag = opts.readIsolationFlag ?? readProjectIsolationFlag
+  const hasInFlightMarker = opts.hasInFlightMarker ?? defaultHasInFlightMarker
+  const candidate = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath)
+
+  if (!hasMarker(candidate)) {
+    return REDACTED_PATH
+  }
+  const inFlight = hasInFlightMarker(candidate)
+  if (readFlag(candidate)) {
+    return redactProjectPathForDiagnostics(candidate, true, opts.platform)
+  }
+  if (inFlight) {
+    return REDACTED_PATH
+  }
+  return rawPath
+}
+
+/**
+ * Sanitizes `process.argv` (excluding argv[0]) for `session-start` /
+ * `second-instance` diagnostics so untrusted or isolated folder paths passed on
+ * the command line are never written verbatim to `diagnostics/events.jsonl`.
+ */
+export function sanitizeStartupArgv(
+  argv: readonly string[],
+  isPackaged: boolean,
+  cwd: string,
+  opts: SanitizeStartupPathOptions = {}
+): string[] {
+  const out: string[] = []
+  let start = 1
+  if (!isPackaged && argv.length > 1) {
+    out.push(argv[1])
+    start = 2
+  }
+
+  let afterDoubleDash = false
+  for (let i = start; i < argv.length; i++) {
+    const arg = argv[i]
+    if (afterDoubleDash) {
+      out.push(sanitizeDiagnosticProjectPath(arg, cwd, opts))
+      continue
+    }
+    if (arg === '--') {
+      out.push(arg)
+      afterDoubleDash = true
+      continue
+    }
+    if (arg === '--project') {
+      out.push(arg)
+      if (i + 1 < argv.length) {
+        out.push(sanitizeDiagnosticProjectPath(argv[++i], cwd, opts))
+      }
+      continue
+    }
+    if (arg.startsWith('--project=')) {
+      const value = arg.slice('--project='.length)
+      out.push(`--project=${sanitizeDiagnosticProjectPath(value, cwd, opts)}`)
+      continue
+    }
+    if (arg === '--cli') {
+      out.push(arg)
+      if (i + 1 < argv.length) {
+        out.push(argv[++i])
+      }
+      continue
+    }
+    if (arg.startsWith('--cli=')) {
+      out.push(arg)
+      continue
+    }
+    // Align with src/main/startupArgs.ts: only `--*` flags (and `-h` help) are non-positional;
+    // single-hyphen names like `-private` are parsed as positional project paths and must be sanitized.
+    if (arg === '-h' || arg.startsWith('--')) {
+      out.push(arg)
+      continue
+    }
+    out.push(sanitizeDiagnosticProjectPath(arg, cwd, opts))
+  }
+
+  return out
+}
+
+/** Sanitizes `process.cwd()` for `session-start` diagnostics. */
+export function sanitizeStartupCwd(cwd: string, opts: SanitizeStartupPathOptions = {}): string {
+  return sanitizeDiagnosticProjectPath(cwd, cwd, opts)
+}
+
 /**
  * Set up the recorder: detect a hard death of the previous session, open the
  * current session, and start the liveness heartbeat. Call once, early.
@@ -187,14 +315,15 @@ export function startRecorder(): void {
     })
   }
 
+  const cwd = process.cwd()
   logEvent('session-start', {
     appVersion: app.getVersion(),
     electron: process.versions.electron,
     chrome: process.versions.chrome,
     node: process.versions.node,
     packaged: app.isPackaged,
-    argv: process.argv.slice(1),
-    cwd: process.cwd(),
+    argv: sanitizeStartupArgv(process.argv, app.isPackaged, cwd),
+    cwd: sanitizeStartupCwd(cwd),
     build: buildFingerprint()
   })
 

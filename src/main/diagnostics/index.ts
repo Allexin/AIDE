@@ -7,7 +7,8 @@ import {
   startRecorder,
   getDiagnosticsDir,
   getSessionId,
-  drainCounters
+  drainCounters,
+  sanitizeStartupArgv
 } from './crashLog'
 
 export { logEvent, getDiagnosticsDir, getSessionId, countPtyData, countIpcSend } from './crashLog'
@@ -234,7 +235,11 @@ function installAppHandlers(): void {
 
   // A second instance being denied, or the OS asking us to close, both look like
   // spontaneous death from the outside.
-  app.on('second-instance', (_e, argv) => logEvent('second-instance', { argv }))
+  app.on('second-instance', (_e, argv, workingDirectory) =>
+    logEvent('second-instance', {
+      argv: sanitizeStartupArgv(argv, app.isPackaged, workingDirectory || process.cwd())
+    })
+  )
   app.on('window-all-closed', () => logEvent('window-all-closed'))
 }
 

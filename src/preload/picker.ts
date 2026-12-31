@@ -7,7 +7,9 @@ export interface RecentProject {
 
 export interface PickerAPI {
   selectFolder: () => Promise<string | null>
-  openProject: (path: string) => Promise<{ success: true } | { success: false; error: string }>
+  openProject: (
+    path: string
+  ) => Promise<{ success: true; isolated?: boolean } | { success: false; error?: string; canceled?: boolean }>
   getState: () => Promise<{ recentProjects: RecentProject[] }>
   validatePath: (path: string) => Promise<boolean>
   removeRecentProject: (path: string) => Promise<void>

@@ -112,6 +112,7 @@ export interface EditorAPI {
   onMenuEditCommand: (cb: (command: string) => void) => () => void
 
   getProjectPath: () => Promise<string | null>
+  getProjectIsolation: () => Promise<{ isolated: boolean }>
   getProjectSettings: () => Promise<ProjectSettings>
   getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
@@ -350,6 +351,7 @@ const editorApi: EditorAPI = {
   },
 
   getProjectPath: () => ipcRenderer.invoke('editor:get-project-path'),
+  getProjectIsolation: () => ipcRenderer.invoke('editor:get-project-isolation'),
   getProjectSettings: () => ipcRenderer.invoke('editor:get-project-settings'),
   getPreviewBaseUrl: () => ipcRenderer.invoke('editor:get-preview-base-url'),
   saveFileTreeWidth: (width: number) => ipcRenderer.invoke('editor:save-file-tree-width', width),

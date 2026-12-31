@@ -1,15 +1,15 @@
 import { BrowserWindow, shell, dialog } from 'electron'
 import { join, basename } from 'path'
-import { existsSync, appendFileSync } from 'fs'
+import { appendFileSync } from 'fs'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
-import { appIconPath } from '../platform'
+import { appIconPath, normalizePathForCompare } from '../platform'
 import { checkAndAcquireLock, releaseLock } from '../lock'
-import { ensureAideDirectory } from '../config/projectConfig'
 import { ensureDefaultToolbar } from '../config/toolbarConfig'
 import { removeLegacyProjectDocs } from '../config/legacyDocs'
 import { addRecentProject, saveOpenSessions } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
+import type { ProjectIsolationContext } from '../config/projectIsolation'
 import { startProjectWatcher, stopProjectWatcher } from '../filetree/watcher'
 import { logEvent } from '../diagnostics'
 import { startProjectFileIndex, stopProjectFileIndex } from '../filetree/fileIndex'
@@ -25,11 +25,40 @@ import { getProjectUserPath } from '../config/projectUserData'
 import { attachPipelineProject } from '../pipeline'
 import { viewerService } from '../viewer/viewerService'
 import { webViewService } from '../webView/webViewService'
+import { prepareProjectOpen, type ConfirmedProjectMode } from './projectTrust'
 
 
 export interface OpenProjectOptions {
   terminal?: StartupTerminalOptions
   noGlobalState?: boolean
+  confirmedMode?: ConfirmedProjectMode
+  parentWindow?: BrowserWindow
+}
+
+export interface OpenProjectResult {
+  success: boolean
+  error?: string
+  canceled?: boolean
+  isolated?: boolean
+}
+
+const windowIsolationMap = new Map<BrowserWindow, ProjectIsolationContext>()
+
+export function getWindowIsolationContext(win: BrowserWindow): ProjectIsolationContext | null {
+  return windowIsolationMap.get(win) ?? null
+}
+
+function findOpenProjectWindow(
+  openProjects: Map<string, BrowserWindow>,
+  projectPath: string
+): BrowserWindow | null {
+  const direct = openProjects.get(projectPath)
+  if (direct) return direct
+  const normalized = normalizePathForCompare(projectPath)
+  for (const [openPath, win] of openProjects) {
+    if (normalizePathForCompare(openPath) === normalized) return win
+  }
+  return null
 }
 
 export function createEditorWindow(projectPath: string): BrowserWindow {
@@ -72,51 +101,57 @@ export function createEditorWindow(projectPath: string): BrowserWindow {
   return win
 }
 
-export function openProjectAndTrack(
-  projectPath: string,
+export async function openProjectAndTrack(
+  rawProjectPath: string,
   openProjects: Map<string, BrowserWindow>,
   onProjectsChanged?: () => void,
   options: OpenProjectOptions = {}
-): { success: boolean; error?: string } {
-  if (!existsSync(projectPath)) {
-    return { success: false, error: `Path does not exist: ${projectPath}` }
-  }
+): Promise<OpenProjectResult> {
+  const prepared = await prepareProjectOpen(
+    rawProjectPath,
+    {
+      noGlobalState: options.noGlobalState,
+      confirmedMode: options.confirmedMode,
+      parentWindow: options.parentWindow
+    },
+    {
+      isAlreadyOpen: (p) => findOpenProjectWindow(openProjects, p) !== null,
+      logEvent: (kind, data) => logEvent(kind, data),
+      acquireLock: checkAndAcquireLock,
+      releaseLock,
+      ensureDefaultToolbar,
+      removeLegacyProjectDocs,
+      addRecentProject: (p) => addRecentProject(p, getAppConfig().sessions.maxRecentProjects),
+      rebuildMenu
+    }
+  )
 
-  if (openProjects.has(projectPath)) {
-    openProjects.get(projectPath)!.focus()
-    return { success: false, error: 'Project is already open in this AIDE instance.' }
-  }
-
-  // Logged here rather than at the call sites so that opening from the Picker,
-  // the menu and the command line all leave the same breadcrumb.
-  logEvent('project-opening', { path: projectPath })
-
-  ensureAideDirectory(projectPath)
-
-  const lockResult = checkAndAcquireLock(projectPath)
-  if (!lockResult.acquired) {
+  if (prepared.status === 'already-open') {
+    const existingWin = findOpenProjectWindow(openProjects, prepared.projectPath)
+    existingWin?.focus()
     return {
       success: false,
-      error: `This project is already open in another AIDE instance (PID ${lockResult.pid}).`
+      error: prepared.error,
+      isolated: existingWin ? Boolean(getWindowIsolationContext(existingWin)?.isolated) : false
     }
   }
-
-  ensureDefaultToolbar(projectPath)
-  removeLegacyProjectDocs(projectPath)
-
-  if (!options.noGlobalState) {
-    addRecentProject(projectPath, getAppConfig().sessions.maxRecentProjects)
-    // Rebuild menu so Open Recent submenu reflects the newly added project
-    rebuildMenu()
+  if (prepared.status === 'canceled') {
+    return { success: false, canceled: true }
   }
+  if (prepared.status === 'error') {
+    return { success: false, error: prepared.error, isolated: prepared.isolated }
+  }
+
+  const { projectPath, isolated, isolationCtx, skipGlobalState } = prepared
 
   const editorWin = createEditorWindow(projectPath)
   openProjects.set(projectPath, editorWin)
+  windowIsolationMap.set(editorWin, isolationCtx)
   const detachPipeline = attachPipelineProject(projectPath, editorWin)
   onProjectsChanged?.()
 
   // Create PTY manager for this window
-  const ptyMgr = new PtyManager(editorWin, projectPath, options.terminal ?? {}, !options.noGlobalState)
+  const ptyMgr = new PtyManager(editorWin, projectPath, options.terminal ?? {}, !skipGlobalState)
   ptyRegistry.set(editorWin, ptyMgr)
   viewerService.attachProject(projectPath, editorWin, ptyMgr)
   webViewService.attachProject(projectPath, editorWin)
@@ -216,7 +251,7 @@ export function openProjectAndTrack(
       appendFileSync(dbg, `\n=== SAVE ${new Date().toISOString()} ===\nall tabs: ${JSON.stringify(sessions, null, 2)}\ntoSave: ${JSON.stringify(toSave, null, 2)}\n`)
     } catch {}
 
-    if (!options.noGlobalState && toSave.length > 0) {
+    if (!skipGlobalState && toSave.length > 0) {
       saveOpenSessions(projectPath, {
         tabs: toSave
       })
@@ -231,10 +266,11 @@ export function openProjectAndTrack(
     stopProjectWatcher(projectPath)
     stopProjectFileIndex(projectPath)
     releaseLock(projectPath)
+    windowIsolationMap.delete(editorWin)
     openProjects.delete(projectPath)
     onProjectsChanged?.()
     removeEditorWindow(editorWin)
   })
 
-  return { success: true }
+  return { success: true, isolated }
 }

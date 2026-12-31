@@ -36,7 +36,8 @@ import {
   type ToolbarButton,
   type ToolbarItem
 } from '../config/toolbarConfig'
-import { openProjectAndTrack } from '../windows/editor'
+import { getWindowIsolationContext, openProjectAndTrack } from '../windows/editor'
+import { readProjectIsolationFlag } from '../config/projectIsolation'
 import { featureBusy, memoryService, peerStore, pipelineView, planService, subagents } from '../pipeline'
 import { parseMemoryApplyOps } from '../pipeline/mcp/memoryTools'
 import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
@@ -167,12 +168,17 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
 
   // ── Picker: open a project path ─────────────────────────────────────────────
   ipcMain.handle('project:open', async (event, projectPath: string) => {
-    const result = openProjectAndTrack(projectPath, openProjects, () => remoteServer?.refreshProjects?.())
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    const result = await openProjectAndTrack(
+      projectPath,
+      openProjects,
+      () => remoteServer?.refreshProjects?.(),
+      { parentWindow: senderWin ?? undefined }
+    )
 
-    if (result.success) {
+    if (result.success && senderWin && !senderWin.isDestroyed()) {
       // Close the picker that triggered this
-      const senderWin = BrowserWindow.fromWebContents(event.sender)
-      senderWin?.close()
+      senderWin.close()
     }
 
     return result
@@ -197,6 +203,16 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       if (win === senderWin) return path
     }
     return null
+  })
+
+  // ── Editor: get project isolation status for this window ───────────────────
+  ipcMain.handle('editor:get-project-isolation', (event): { isolated: boolean } => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    if (!senderWin) return { isolated: false }
+    const ctx = getWindowIsolationContext(senderWin)
+    if (ctx) return { isolated: ctx.isolated }
+    const projectPath = projectOf(event.sender)
+    return { isolated: projectPath ? readProjectIsolationFlag(projectPath) : false }
   })
 
   // ── App config: get ─────────────────────────────────────────────────────────

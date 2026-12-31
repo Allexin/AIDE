@@ -9,7 +9,9 @@ interface RecentProject {
 
 interface PickerAPI {
   selectFolder: () => Promise<string | null>
-  openProject: (path: string) => Promise<{ success: true } | { success: false; error: string }>
+  openProject: (
+    path: string
+  ) => Promise<{ success: true; isolated?: boolean } | { success: false; error?: string; canceled?: boolean }>
   getState: () => Promise<{ recentProjects: RecentProject[] }>
   validatePath: (path: string) => Promise<boolean>
   removeRecentProject: (path: string) => Promise<void>
@@ -207,6 +209,7 @@ interface EditorAPI {
   onMenuEditCommand: (cb: (command: string) => void) => () => void
 
   getProjectPath: () => Promise<string | null>
+  getProjectIsolation: () => Promise<{ isolated: boolean }>
   getProjectSettings: () => Promise<ProjectSettings>
   getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>

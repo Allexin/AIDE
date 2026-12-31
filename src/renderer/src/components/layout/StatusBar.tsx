@@ -60,6 +60,22 @@ export default function StatusBar(): React.ReactElement {
   const { gitStatus } = useFileTreeStore()
   const { openRelativePath, cursorPosition, currentLanguage } = useEditorStore()
 
+  // ── Project isolation badge (left) ───────────────────────────────────────────
+  const [isIsolated, setIsIsolated] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    window.editorApi
+      .getProjectIsolation()
+      .then((state) => {
+        if (active) setIsIsolated(Boolean(state?.isolated))
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
   // ── Update checker sensor ────────────────────────────────────────────────────
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
   const [showUpdateDialog, setShowUpdateDialog] = useState(false)
@@ -165,6 +181,23 @@ export default function StatusBar(): React.ReactElement {
     >
       {/* Left sensors */}
       <div style={{ display: 'flex', gap: 12, flex: 1, overflow: 'hidden', alignItems: 'center' }}>
+        {isIsolated && (
+          <span
+            style={{
+              ...sensorStyle,
+              background: 'rgba(255, 255, 255, 0.18)',
+              border: '1px solid rgba(255, 255, 255, 0.35)',
+              borderRadius: 3,
+              padding: '0 6px',
+              fontWeight: 600,
+              lineHeight: '16px',
+              letterSpacing: '0.02em'
+            }}
+            title="Isolated environment: CLI transcripts, logins, shell history, and AIDE session state stay inside this project's .aide/ directory."
+          >
+            Isolated
+          </span>
+        )}
         {branch && (
           <span style={sensorStyle} title="Git branch">
             ⎇ {branch}
