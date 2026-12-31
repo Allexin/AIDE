@@ -10,6 +10,7 @@ import {
   readProjectIsolationFlag,
   redactProjectPathForDiagnostics,
   resolveProjectIsolationContext,
+  resolveProjectIsolationMarkerState,
   writeProjectIsolationFlag,
   type ProjectIsolationContext
 } from '../config/projectIsolation'
@@ -161,21 +162,18 @@ export async function resolveProjectTrust(
   options: ResolveProjectTrustOptions = {}
 ): Promise<ProjectOpenDecision> {
   const hasMarker = options.hasMarker ?? hasAideProjectMarker
-  const readIsolationFlag = options.readIsolationFlag ?? readProjectIsolationFlag
-  const hasInFlightMarker = options.hasInFlightMarker ?? hasInFlightIsolationMarker
 
   if (hasMarker(projectPath)) {
-    // Check for an in-flight temp marker BEFORE reading `project.json` so an atomic
-    // rename completing between the two checks cannot miss both the temp file and
-    // the finalized marker.
-    const inFlight = hasInFlightMarker(projectPath)
-    const isolated = readIsolationFlag(projectPath)
-    if (!isolated && inFlight) {
+    const markerState = resolveProjectIsolationMarkerState(projectPath, {
+      hasInFlightMarker: options.hasInFlightMarker,
+      readIsolationFlag: options.readIsolationFlag
+    })
+    if (markerState === 'mid-init') {
       return { proceed: false, canceled: false, error: MID_INIT_ERROR }
     }
     return {
       proceed: true,
-      isolated,
+      isolated: markerState === 'isolated',
       isFirstOpen: false
     }
   }
@@ -269,7 +267,6 @@ export async function prepareProjectOpen(
     ((dir) => {
       rmdirSync(join(dir, '.aide'))
     })
-  const checkMidInit = deps.isMidInitialization ?? isAideMidInitialization
   const writeFlag = deps.writeIsolationFlag ?? writeProjectIsolationFlag
 
   let effectiveIsolated = decision.isolated
@@ -307,11 +304,12 @@ export async function prepareProjectOpen(
         }
       } else {
         // Another process created `.aide/` while our trust dialog was open.
-        // Enumerate mid-initialization markers BEFORE reading `project.json` so an
-        // atomic rename completing between the two checks cannot miss both.
-        const midInit = checkMidInit(projectPath)
-        const persistedIsolated = readFlag(projectPath)
-        if (!persistedIsolated && midInit) {
+        const markerState = resolveProjectIsolationMarkerState(projectPath, {
+          treatEmptyAideAsMidInit: true,
+          isMidInitialization: deps.isMidInitialization,
+          readIsolationFlag: readFlag
+        })
+        if (markerState === 'mid-init') {
           return {
             status: 'error',
             error: MID_INIT_ERROR,
@@ -319,7 +317,7 @@ export async function prepareProjectOpen(
           }
         }
 
-        if (persistedIsolated) {
+        if (markerState === 'isolated') {
           // Persisted isolated mode always wins — even if the user clicked Standard
           // in the stale dialog — so the raw path is never logged or added to Recents.
           effectiveIsolated = true
@@ -349,9 +347,12 @@ export async function prepareProjectOpen(
       // Caller (e.g. current-window menu switch) confirmed first-open mode when `.aide/`
       // was absent, but `.aide/` appeared before reopen. Reconcile against the same
       // enumerate-before-read rules as EEXIST before logging or initializing.
-      const midInit = checkMidInit(projectPath)
-      const persistedIsolated = readFlag(projectPath)
-      if (!persistedIsolated && midInit) {
+      const markerState = resolveProjectIsolationMarkerState(projectPath, {
+        treatEmptyAideAsMidInit: true,
+        isMidInitialization: deps.isMidInitialization,
+        readIsolationFlag: readFlag
+      })
+      if (markerState === 'mid-init') {
         return {
           status: 'error',
           error: MID_INIT_ERROR,
@@ -359,7 +360,7 @@ export async function prepareProjectOpen(
         }
       }
 
-      if (persistedIsolated) {
+      if (markerState === 'isolated') {
         effectiveIsolated = true
       } else if (options.confirmedMode === 'isolated') {
         return {

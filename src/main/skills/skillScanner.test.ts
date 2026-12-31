@@ -7,8 +7,13 @@ import {
   formatSkillAge,
   type SkillInfo
 } from '../../shared/skillsTypes'
+import {
+  resolveProjectIsolationContext,
+  writeProjectIsolationFlag
+} from '../config/projectIsolation'
 import { getRegisteredTools, getToolById } from '../pty/cliTools/registry'
 import {
+  collectSkillRoots,
   parseSkillFrontmatter,
   scanSkills,
   SHARED_SKILLS_SOURCE
@@ -389,6 +394,107 @@ describe('scanSkills', () => {
     expect(disabled.staleCount).toBe(0)
     expect(disabled.skills.every((s) => !s.isStale)).toBe(true)
   })
+
+  it('resolves isolated global skill roots against isolation.homeDir and passes isolation to tool.skillDirs.global while preserving Standard behavior', async () => {
+    const { projectDir, homeDir } = await makeCaseDirs()
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+    const stdCtx = resolveProjectIsolationContext(projectDir, { isolated: false })
+
+    // Set host overrides that must be ignored when isolated and honored when Standard
+    const hostCodexHome = join(homeDir, 'custom-host-codex')
+    const hostXdgConfig = join(homeDir, 'custom-host-xdg')
+    process.env.CODEX_HOME = hostCodexHome
+    process.env.XDG_CONFIG_HOME = hostXdgConfig
+
+    // Create host global skills (must NOT appear in isolated scan)
+    const hostShared = await createSkill(
+      join(homeDir, '.agents', 'skills', 'host-shared'),
+      '---\nname: Host Shared Skill\n---\n',
+      50
+    )
+    const hostCodex = await createSkill(
+      join(hostCodexHome, 'skills', 'host-codex'),
+      '---\nname: Host Codex Skill\n---\n',
+      50
+    )
+    const hostOpenCode = await createSkill(
+      join(hostXdgConfig, 'opencode', 'skills', 'host-opencode'),
+      '---\nname: Host OpenCode Skill\n---\n',
+      50
+    )
+
+    // Create isolated global skills (must ONLY appear in isolated scan)
+    const isoShared = await createSkill(
+      join(isoCtx.homeDir, '.agents', 'skills', 'iso-shared'),
+      '---\nname: Isolated Shared Skill\n---\n',
+      100
+    )
+    const isoCodex = await createSkill(
+      join(isoCtx.homeDir, '.codex', 'skills', 'iso-codex'),
+      '---\nname: Isolated Codex Skill\n---\n',
+      95
+    )
+    const isoOpenCode = await createSkill(
+      join(isoCtx.xdgConfigHome, 'opencode', 'skills', 'iso-opencode'),
+      '---\nname: Isolated OpenCode Skill\n---\n',
+      92
+    )
+    // Project-scoped skill appears in both modes
+    const projSkill = await createSkill(
+      join(projectDir, '.claude', 'skills', 'proj-claude'),
+      '---\nname: Project Claude Skill\n---\n',
+      10
+    )
+
+    // Verify collectSkillRoots forwards isolation.homeDir and isolation to tool.skillDirs.global
+    const globalSpy = vi.fn((home: string) => [join(home, '.custom', 'skills')])
+    const customRoots = collectSkillRoots(
+      projectDir,
+      ['custom-tool'],
+      homeDir,
+      () => ({
+        id: 'custom-tool',
+        name: 'Custom Tool',
+        skillDirs: { global: globalSpy }
+      }),
+      isoCtx
+    )
+    expect(globalSpy).toHaveBeenCalledWith(isoCtx.homeDir, isoCtx)
+    expect(customRoots.map((r) => r.dirPath)).toContain(join(isoCtx.homeDir, '.agents', 'skills'))
+    expect(customRoots.map((r) => r.dirPath)).not.toContain(join(homeDir, '.agents', 'skills'))
+
+    // Isolated scan discovers isolated global + project skills and excludes host global skills
+    const isoResult = await scanSkills({
+      projectPath: projectDir,
+      homeDir,
+      activatedToolIds: ['claude-code', 'codex', 'open-code'],
+      staleDays: 90,
+      nowMs: NOW_MS,
+      isolation: isoCtx
+    })
+    const isoPaths = isoResult.skills.map((s) => s.realPath)
+    expect(isoPaths).toEqual([isoShared, isoCodex, isoOpenCode, projSkill])
+    expect(isoPaths).not.toContain(hostShared)
+    expect(isoPaths).not.toContain(hostCodex)
+    expect(isoPaths).not.toContain(hostOpenCode)
+
+    // Standard behavior preserved for BOTH omitted isolation and explicit isolated:false
+    for (const stdIsolation of [undefined, stdCtx]) {
+      const stdResult = await scanSkills({
+        projectPath: projectDir,
+        homeDir,
+        activatedToolIds: ['claude-code', 'codex', 'open-code'],
+        staleDays: 90,
+        nowMs: NOW_MS,
+        isolation: stdIsolation
+      })
+      const stdPaths = new Set(stdResult.skills.map((s) => s.realPath))
+      expect(stdPaths).toEqual(new Set([hostShared, hostCodex, hostOpenCode, projSkill]))
+      expect(stdPaths.has(isoShared)).toBe(false)
+      expect(stdPaths.has(isoCodex)).toBe(false)
+      expect(stdPaths.has(isoOpenCode)).toBe(false)
+    }
+  })
 })
 
 describe('createSkillService', () => {
@@ -584,6 +690,156 @@ describe('createSkillService', () => {
     const [staleA, staleB] = await Promise.all([delayedScanA, delayedScanB])
     expect(staleA.staleCount).toBe(1)
     expect(staleB.staleCount).toBe(1)
+  })
+
+  it('resolves project isolation automatically, passes it to scan, and includes isolated state in coalesceKey', async () => {
+    const { projectDir, homeDir } = await makeCaseDirs()
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+    const stdCtx = resolveProjectIsolationContext(projectDir, { isolated: false })
+
+    // Disk-backed isolation marker (.aide/project.json { isolated: true }) is auto-resolved
+    writeProjectIsolationFlag(projectDir, true)
+    const hostSkill = await createSkill(
+      join(homeDir, '.agents', 'skills', 'host-only'),
+      '---\nname: Host Only\n---\n',
+      10
+    )
+    const isoSkill = await createSkill(
+      join(isoCtx.homeDir, '.agents', 'skills', 'iso-only'),
+      '---\nname: Iso Only\n---\n',
+      10
+    )
+
+    const diskService = createSkillService({
+      getActivatedTools: () => ['claude-code'],
+      getStaleDays: () => 90,
+      revealInFolder: vi.fn(),
+      homeDir,
+      now: () => NOW_MS
+    })
+    const diskScan = await diskService.scanProjectSkills(projectDir)
+    expect(diskScan.skills.map((s) => s.realPath)).toEqual([isoSkill])
+    expect(diskScan.skills.map((s) => s.realPath)).not.toContain(hostSkill)
+
+    // CoalesceKey separates isolated vs standard scans for the same projectPath
+    let releaseScan!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseScan = resolve
+    })
+    const seenIsolations: Array<boolean | undefined> = []
+    const scanSpy = vi.fn(async (opts: Parameters<typeof scanSkills>[0]) => {
+      seenIsolations.push(opts.isolation?.isolated)
+      await gate
+      return scanSkills(opts)
+    })
+
+    let currentIsolation = stdCtx
+    const service = createSkillService({
+      getActivatedTools: () => ['claude-code'],
+      getStaleDays: () => 90,
+      revealInFolder: vi.fn(),
+      homeDir,
+      now: () => NOW_MS,
+      resolveIsolation: () => currentIsolation,
+      scan: scanSpy
+    })
+
+    const pStd1 = service.scanProjectSkills(projectDir)
+    const pStd2 = service.scanProjectSkills(projectDir)
+    expect(pStd1).toBe(pStd2)
+
+    currentIsolation = isoCtx
+    const pIso1 = service.scanProjectSkills(projectDir)
+    const pIso2 = service.scanProjectSkills(projectDir)
+    expect(pIso1).not.toBe(pStd1)
+    expect(pIso1).toBe(pIso2)
+
+    releaseScan()
+    const [rStd, rIso] = await Promise.all([pStd1, pIso1])
+    expect(scanSpy).toHaveBeenCalledTimes(2)
+    expect(seenIsolations).toEqual([false, true])
+    expect(rStd.skills.map((s) => s.realPath)).toEqual([hostSkill])
+    expect(rIso.skills.map((s) => s.realPath)).toEqual([isoSkill])
+  })
+
+  it('scopes known skill authorization and scan sequence by isolation mode so switching Standard to Isolated rejects host skill actions even while an isolated scan is pending', async () => {
+    const { projectDir, homeDir } = await makeCaseDirs()
+    const stdCtx = resolveProjectIsolationContext(projectDir, { isolated: false })
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+
+    const hostSkill = await createSkill(
+      join(homeDir, '.agents', 'skills', 'host-global-skill'),
+      '---\nname: Host Global\n---\n',
+      150
+    )
+    const isoSkill = await createSkill(
+      join(isoCtx.homeDir, '.agents', 'skills', 'iso-global-skill'),
+      '---\nname: Isolated Global\n---\n',
+      150
+    )
+
+    let releaseIsoScan!: () => void
+    const isoScanGate = new Promise<void>((resolve) => {
+      releaseIsoScan = resolve
+    })
+    let currentIsolation = stdCtx
+    const revealSpy = vi.fn()
+    const utimesSpy = vi.fn(async () => {})
+    const scanSpy = vi.fn(async (opts: Parameters<typeof scanSkills>[0]) => {
+      if (opts.isolation?.isolated) {
+        await isoScanGate
+      }
+      return scanSkills(opts)
+    })
+
+    const service = createSkillService({
+      getActivatedTools: () => ['claude-code'],
+      getStaleDays: () => 90,
+      revealInFolder: revealSpy,
+      homeDir,
+      now: () => NOW_MS,
+      resolveIsolation: () => currentIsolation,
+      scan: scanSpy,
+      utimes: utimesSpy
+    })
+
+    // 1. Complete a Standard scan so hostSkill is cached under Standard scope
+    const stdScan = await service.scanProjectSkills(projectDir)
+    expect(stdScan.skills.map((s) => s.realPath)).toEqual([hostSkill])
+
+    // 2. Switch the same project to Isolated and start an isolated scan that has not completed yet
+    currentIsolation = isoCtx
+    const pendingIsoScan = service.scanProjectSkills(projectDir)
+
+    // 3. Issue host skill actions BEFORE the isolated scan completes — must NOT authorize from Standard cache
+    const markHostPromise = service.markSkillReviewed(projectDir, hostSkill)
+    const revealHostPromise = service.revealSkill(projectDir, hostSkill)
+
+    // Neither action may execute against the host skill while isolated scan is still pending
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(utimesSpy).not.toHaveBeenCalled()
+    expect(revealSpy).not.toHaveBeenCalled()
+
+    // Release the isolated scan; both host skill actions must be rejected and only isoSkill authorized
+    releaseIsoScan()
+    const [isoScanResult, markHostRes, revealHostRes] = await Promise.all([
+      pendingIsoScan,
+      markHostPromise,
+      revealHostPromise
+    ])
+
+    expect(isoScanResult.skills.map((s) => s.realPath)).toEqual([isoSkill])
+    expect(markHostRes).toEqual({ ok: false, error: 'Skill not found in discovered skills.' })
+    expect(revealHostRes).toEqual({ ok: false, error: 'Skill not found in discovered skills.' })
+    expect(utimesSpy).not.toHaveBeenCalled()
+    expect(revealSpy).not.toHaveBeenCalled()
+
+    // Actions on the isolated skill succeed in Isolated mode
+    expect(await service.markSkillReviewed(projectDir, isoSkill)).toEqual({ ok: true })
+    expect(await service.revealSkill(projectDir, isoSkill)).toEqual({ ok: true })
+    expect(utimesSpy).toHaveBeenCalledWith(isoSkill, expect.any(Date), expect.any(Date))
+    expect(revealSpy).toHaveBeenCalledWith(isoSkill)
   })
 })
 

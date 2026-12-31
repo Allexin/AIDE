@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync
@@ -20,9 +21,13 @@ import {
   ensureAideGitExclude,
   ensureIsolationDirectories,
   hasAideProjectMarker,
+  hasInFlightIsolationMarker,
+  isAideMidInitialization,
+  isIsolationMarkerTempFile,
   readProjectIsolationFlag,
   redactProjectPathForDiagnostics,
   resolveProjectIsolationContext,
+  resolveProjectIsolationMarkerState,
   writeProjectIsolationFlag
 } from './projectIsolation'
 import { getProjectUserDirectory } from './projectUserData'
@@ -692,5 +697,69 @@ describe('buildCaseInsensitiveEnvUnsets & applyIsolationEnvOverrides', () => {
     }
     expect(Object.prototype.hasOwnProperty.call(unsets, 'KEEP_ME')).toBe(false)
     expect(Object.prototype.hasOwnProperty.call(unsets, 'PATH')).toBe(false)
+  })
+})
+
+describe('temporary marker detection and race-safe flag resolution', () => {
+  it('identifies project.json.*.tmp names via isIsolationMarkerTempFile', () => {
+    expect(isIsolationMarkerTempFile('project.json.1234.abcd1234.tmp')).toBe(true)
+    expect(isIsolationMarkerTempFile('project.json.tmp')).toBe(true)
+    expect(isIsolationMarkerTempFile('project.json')).toBe(false)
+    expect(isIsolationMarkerTempFile('settings.json.1234.tmp')).toBe(false)
+    expect(isIsolationMarkerTempFile('project.json.bak')).toBe(false)
+  })
+
+  it('distinguishes isolated, standard, empty-.aide mid-init, and in-flight tmp states', () => {
+    const emptyAideDir = nextDir('marker-state-empty')
+    mkdirSync(join(emptyAideDir, '.aide'), { recursive: true })
+    expect(hasInFlightIsolationMarker(emptyAideDir)).toBe(false)
+    expect(isAideMidInitialization(emptyAideDir)).toBe(true)
+    expect(resolveProjectIsolationMarkerState(emptyAideDir)).toBe('standard')
+    expect(resolveProjectIsolationMarkerState(emptyAideDir, { treatEmptyAideAsMidInit: true })).toBe('mid-init')
+
+    const tmpMarkerDir = nextDir('marker-state-tmp')
+    mkdirSync(join(tmpMarkerDir, '.aide'), { recursive: true })
+    writeFileSync(join(tmpMarkerDir, '.aide', 'project.json.999.aabbccdd.tmp'), '{"isolated":true}\n', 'utf8')
+    expect(hasInFlightIsolationMarker(tmpMarkerDir)).toBe(true)
+    expect(isAideMidInitialization(tmpMarkerDir)).toBe(true)
+    expect(resolveProjectIsolationMarkerState(tmpMarkerDir)).toBe('mid-init')
+    expect(resolveProjectIsolationMarkerState(tmpMarkerDir, { treatEmptyAideAsMidInit: true })).toBe('mid-init')
+
+    const isoDir = nextDir('marker-state-iso')
+    writeProjectIsolationFlag(isoDir, true)
+    expect(hasInFlightIsolationMarker(isoDir)).toBe(false)
+    expect(isAideMidInitialization(isoDir)).toBe(false)
+    expect(resolveProjectIsolationMarkerState(isoDir)).toBe('isolated')
+    expect(resolveProjectIsolationMarkerState(isoDir, { treatEmptyAideAsMidInit: true })).toBe('isolated')
+
+    const stdDir = nextDir('marker-state-std')
+    mkdirSync(join(stdDir, '.aide', 'users'), { recursive: true })
+    expect(resolveProjectIsolationMarkerState(stdDir)).toBe('standard')
+    expect(resolveProjectIsolationMarkerState(stdDir, { treatEmptyAideAsMidInit: true })).toBe('standard')
+  })
+
+  it('enumerates pending markers before reading project.json so an atomic rename resolves as isolated without race', () => {
+    const raceDir = nextDir('marker-state-race')
+    const tmpMarker = join(raceDir, '.aide', 'project.json.42.deadbeef.tmp')
+    const finalMarker = join(raceDir, '.aide', 'project.json')
+    mkdirSync(join(raceDir, '.aide'), { recursive: true })
+    writeFileSync(tmpMarker, '{"isolated":true}\n', 'utf8')
+
+    const callOrder: string[] = []
+    const state = resolveProjectIsolationMarkerState(raceDir, {
+      hasInFlightMarker: (dir) => {
+        callOrder.push('enumerate')
+        const seen = hasInFlightIsolationMarker(dir)
+        renameSync(tmpMarker, finalMarker)
+        return seen
+      },
+      readIsolationFlag: (dir) => {
+        callOrder.push('readFlag')
+        return readProjectIsolationFlag(dir)
+      }
+    })
+
+    expect(callOrder).toEqual(['enumerate', 'readFlag'])
+    expect(state).toBe('isolated')
   })
 })

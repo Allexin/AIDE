@@ -3,6 +3,7 @@ import { homedir } from 'os'
 import { basename, dirname, join, resolve } from 'path'
 import { parse as parseYaml } from 'yaml'
 import type { SkillInfo, SkillScope, SkillsScanResult } from '../../shared/skillsTypes'
+import type { ProjectIsolationContext } from '../config/projectIsolation'
 import { getToolById } from '../pty/cliTools/registry'
 import type { CliTool } from '../pty/cliTools/types'
 
@@ -28,6 +29,8 @@ export interface ScanSkillsOptions {
   nowMs?: number
   /** Override CLI tool lookup (defaults to getToolById). */
   resolveTool?: (toolId: string) => Pick<CliTool, 'id' | 'name' | 'skillDirs'> | undefined
+  /** Project isolation context when the project runs in Isolated mode. */
+  isolation?: ProjectIsolationContext
 }
 
 interface DiscoveredHit {
@@ -133,11 +136,13 @@ export function collectSkillRoots(
   projectPath: string,
   activatedToolIds: string[],
   homeDir: string = homedir(),
-  resolveTool: (toolId: string) => Pick<CliTool, 'id' | 'name' | 'skillDirs'> | undefined = getToolById
+  resolveTool: (toolId: string) => Pick<CliTool, 'id' | 'name' | 'skillDirs'> | undefined = getToolById,
+  isolation?: ProjectIsolationContext
 ): SkillRoot[] {
+  const effectiveHomeDir = isolation?.isolated && isolation.homeDir ? isolation.homeDir : homeDir
   const rawRoots: SkillRoot[] = [
     { dirPath: resolve(projectPath, '.agents', 'skills'), scope: 'project', source: SHARED_SKILLS_SOURCE },
-    { dirPath: resolve(homeDir, '.agents', 'skills'), scope: 'global', source: SHARED_SKILLS_SOURCE }
+    { dirPath: resolve(effectiveHomeDir, '.agents', 'skills'), scope: 'global', source: SHARED_SKILLS_SOURCE }
   ]
 
   for (const toolId of activatedToolIds) {
@@ -152,7 +157,7 @@ export function collectSkillRoots(
       })
     }
 
-    for (const absDir of tool.skillDirs.global?.(homeDir) ?? []) {
+    for (const absDir of tool.skillDirs.global?.(effectiveHomeDir, isolation) ?? []) {
       rawRoots.push({
         dirPath: resolve(absDir),
         scope: 'global',
@@ -208,14 +213,17 @@ async function scanRoot(root: SkillRoot): Promise<DiscoveredHit[]> {
 
 /** Asynchronously scan shared and activated CLI skill directories, deduplicating by SKILL.md realpath. */
 export async function scanSkills(options: ScanSkillsOptions): Promise<SkillsScanResult> {
-  const homeDir = options.homeDir ?? homedir()
+  const isolation = options.isolation
+  const homeDir =
+    isolation?.isolated && isolation.homeDir ? isolation.homeDir : (options.homeDir ?? homedir())
   const nowMs = options.nowMs ?? Date.now()
   const staleDays = options.staleDays
   const roots = collectSkillRoots(
     options.projectPath,
     options.activatedToolIds,
     homeDir,
-    options.resolveTool
+    options.resolveTool,
+    isolation
   )
 
   const hitsByRoot = await Promise.all(roots.map((root) => scanRoot(root)))

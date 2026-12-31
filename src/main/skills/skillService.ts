@@ -1,6 +1,10 @@
 import { promises as fs } from 'fs'
 import { resolve } from 'path'
 import type { SkillActionResult, SkillsScanResult } from '../../shared/skillsTypes'
+import {
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
 import type { CliTool } from '../pty/cliTools/types'
 import { canonicalPathKey, scanSkills, type ScanSkillsOptions } from './skillScanner'
 
@@ -13,43 +17,61 @@ export interface SkillServiceDeps {
   homeDir?: string
   now?: () => number
   resolveTool?: (toolId: string) => Pick<CliTool, 'id' | 'name' | 'skillDirs'> | undefined
+  resolveIsolation?: (projectPath: string) => ProjectIsolationContext
   scan?: (options: ScanSkillsOptions) => Promise<SkillsScanResult>
   utimes?: (filePath: string, atime: Date, mtime: Date) => Promise<void>
 }
 
 export interface SkillService {
-  scanProjectSkills(projectPath: string): Promise<SkillsScanResult>
-  markSkillReviewed(projectPath: string, targetRealPath: string): Promise<SkillActionResult>
-  revealSkill(projectPath: string, targetRealPath: string): Promise<SkillActionResult>
+  scanProjectSkills(projectPath: string, isolation?: ProjectIsolationContext): Promise<SkillsScanResult>
+  markSkillReviewed(
+    projectPath: string,
+    targetRealPath: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<SkillActionResult>
+  revealSkill(
+    projectPath: string,
+    targetRealPath: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<SkillActionResult>
 }
 
 export function createSkillService(deps: SkillServiceDeps): SkillService {
   const scanFn = deps.scan ?? scanSkills
   const utimesFn = deps.utimes ?? ((filePath, atime, mtime) => fs.utimes(filePath, atime, mtime))
   const nowFn = deps.now ?? (() => Date.now())
+  const resolveIsolationFn = deps.resolveIsolation ?? resolveProjectIsolationContext
 
-  /** Coalesces concurrent scans for the same (projectPath, staleDays, activatedTools). */
+  /** Coalesces concurrent scans for the same (projectPath, isolation, staleDays, activatedTools). */
   const inFlightScans = new Map<string, { token: symbol; promise: Promise<SkillsScanResult> }>()
-  /** Known canonical SKILL.md paths discovered per project (canonical key -> canonical realPath). */
+  /** Known canonical SKILL.md paths discovered per (projectPath, isolation) scope. */
   const knownByProject = new Map<string, Map<string, string>>()
-  /** Monotonic per-project scan counter to prevent stale out-of-order scans from overwriting newer known sets. */
+  /** Monotonic per-(projectPath, isolation) scan counter to prevent stale out-of-order scans from overwriting newer known sets. */
   const scanSeqByProject = new Map<string, number>()
 
-  function projectKeyOf(projectPath: string): string {
-    return canonicalPathKey(resolve(projectPath))
+  function scopedProjectKeyOf(projectPath: string, isolationCtx: ProjectIsolationContext): string {
+    const projectKey = canonicalPathKey(resolve(projectPath))
+    const isolationKey = isolationCtx.isolated
+      ? `1\0${isolationCtx.homeDir ? canonicalPathKey(resolve(isolationCtx.homeDir)) : ''}`
+      : '0'
+    return `${projectKey}\0${isolationKey}`
   }
 
-  function scanProjectSkills(projectPath: string): Promise<SkillsScanResult> {
+  function scanProjectSkills(
+    projectPath: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<SkillsScanResult> {
     const activatedToolIds = deps.getActivatedTools()
     const staleDays = deps.getStaleDays()
-    const projectKey = projectKeyOf(projectPath)
-    const coalesceKey = `${projectKey}\0${staleDays}\0${activatedToolIds.join('\0')}`
+    const isolationCtx = isolation ?? resolveIsolationFn(projectPath)
+    const scopedKey = scopedProjectKeyOf(projectPath, isolationCtx)
+    const coalesceKey = `${scopedKey}\0${staleDays}\0${activatedToolIds.join('\0')}`
 
     const existing = inFlightScans.get(coalesceKey)
     if (existing) return existing.promise
 
-    const seq = (scanSeqByProject.get(projectKey) ?? 0) + 1
-    scanSeqByProject.set(projectKey, seq)
+    const seq = (scanSeqByProject.get(scopedKey) ?? 0) + 1
+    scanSeqByProject.set(scopedKey, seq)
 
     const token = Symbol('skills-scan')
     const promise = (async () => {
@@ -60,14 +82,15 @@ export function createSkillService(deps: SkillServiceDeps): SkillService {
           staleDays,
           homeDir: deps.homeDir,
           nowMs: nowFn(),
-          resolveTool: deps.resolveTool
+          resolveTool: deps.resolveTool,
+          isolation: isolationCtx
         })
-        if (scanSeqByProject.get(projectKey) === seq || !knownByProject.has(projectKey)) {
+        if (scanSeqByProject.get(scopedKey) === seq || !knownByProject.has(scopedKey)) {
           const known = new Map<string, string>()
           for (const skill of result.skills) {
             known.set(canonicalPathKey(skill.realPath), skill.realPath)
           }
-          knownByProject.set(projectKey, known)
+          knownByProject.set(scopedKey, known)
         }
         return result
       } finally {
@@ -81,22 +104,31 @@ export function createSkillService(deps: SkillServiceDeps): SkillService {
     return promise
   }
 
-  async function resolveKnownSkillPath(projectPath: string, targetRealPath: string): Promise<string | null> {
+  async function resolveKnownSkillPath(
+    projectPath: string,
+    targetRealPath: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<string | null> {
     if (typeof targetRealPath !== 'string' || !targetRealPath.trim()) return null
 
-    const projectKey = projectKeyOf(projectPath)
-    let known = knownByProject.get(projectKey)
+    const isolationCtx = isolation ?? resolveIsolationFn(projectPath)
+    const scopedKey = scopedProjectKeyOf(projectPath, isolationCtx)
+    let known = knownByProject.get(scopedKey)
     if (!known || known.size === 0) {
-      await scanProjectSkills(projectPath)
-      known = knownByProject.get(projectKey)
+      await scanProjectSkills(projectPath, isolationCtx)
+      known = knownByProject.get(scopedKey)
     }
     if (!known) return null
 
     return known.get(canonicalPathKey(targetRealPath)) ?? null
   }
 
-  async function markSkillReviewed(projectPath: string, targetRealPath: string): Promise<SkillActionResult> {
-    const verifiedPath = await resolveKnownSkillPath(projectPath, targetRealPath)
+  async function markSkillReviewed(
+    projectPath: string,
+    targetRealPath: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<SkillActionResult> {
+    const verifiedPath = await resolveKnownSkillPath(projectPath, targetRealPath, isolation)
     if (!verifiedPath) {
       return { ok: false, error: UNKNOWN_SKILL_ERROR }
     }
@@ -113,8 +145,12 @@ export function createSkillService(deps: SkillServiceDeps): SkillService {
     }
   }
 
-  async function revealSkill(projectPath: string, targetRealPath: string): Promise<SkillActionResult> {
-    const verifiedPath = await resolveKnownSkillPath(projectPath, targetRealPath)
+  async function revealSkill(
+    projectPath: string,
+    targetRealPath: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<SkillActionResult> {
+    const verifiedPath = await resolveKnownSkillPath(projectPath, targetRealPath, isolation)
     if (!verifiedPath) {
       return { ok: false, error: UNKNOWN_SKILL_ERROR }
     }

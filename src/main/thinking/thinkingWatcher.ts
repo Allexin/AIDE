@@ -1,6 +1,7 @@
 import { watch, openSync, fstatSync, readSync, closeSync, existsSync } from 'fs'
 import type { FSWatcher } from 'fs'
 import type { BrowserWindow } from 'electron'
+import type { ProjectIsolationContext } from '../config/projectIsolation'
 import type { CliTool } from '../pty/cliTools/types'
 import type { HistoryBlock } from '../pty/cliTools/types'
 import { tabActivity } from '../pty/tabActivity'
@@ -40,7 +41,8 @@ export class ThinkingWatcher {
     sessionId: string,
     projectPath: string,
     filePath: string | null,
-    tool: CliTool
+    tool: CliTool,
+    isolation?: ProjectIsolationContext
   ): void {
     // Stop any existing watcher for this tab first
     const hadPrevious = this.tabs.has(tabId)
@@ -72,17 +74,22 @@ export class ThinkingWatcher {
     this.tabs.set(tabId, state)
 
     if (viaHistory) {
-      void this.bootstrapFromHistory(tabId, projectPath, sessionId)
-      state.unsubscribeHistory = tool.subscribeToSessionHistory?.(projectPath, sessionId, (entry) => {
-        const s = this.tabs.get(tabId)
-        if (!s) return
-        const thinkingBlocks = entry.blocks
-          .filter((b): b is Extract<HistoryBlock, { type: 'thinking' }> => b.type === 'thinking')
-          .map((b) => b.thinking)
-          .filter((t) => t.trim().length > 0)
-        if (thinkingBlocks.length === 0) return
-        this.pushThinkingBlocks(tabId, thinkingBlocks)
-      }) ?? null
+      void this.bootstrapFromHistory(tabId, projectPath, sessionId, isolation)
+      state.unsubscribeHistory = tool.subscribeToSessionHistory?.(
+        projectPath,
+        sessionId,
+        (entry) => {
+          const s = this.tabs.get(tabId)
+          if (!s) return
+          const thinkingBlocks = entry.blocks
+            .filter((b): b is Extract<HistoryBlock, { type: 'thinking' }> => b.type === 'thinking')
+            .map((b) => b.thinking)
+            .filter((t) => t.trim().length > 0)
+          if (thinkingBlocks.length === 0) return
+          this.pushThinkingBlocks(tabId, thinkingBlocks)
+        },
+        isolation
+      ) ?? null
       return
     }
 
@@ -205,10 +212,15 @@ export class ThinkingWatcher {
     }
   }
 
-  private async bootstrapFromHistory(tabId: string, projectPath: string, sessionId: string): Promise<void> {
+  private async bootstrapFromHistory(
+    tabId: string,
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<void> {
     const state = this.tabs.get(tabId)
     if (!state) return
-    const history = await state.tool.getSessionHistory?.(projectPath, sessionId)
+    const history = await state.tool.getSessionHistory?.(projectPath, sessionId, isolation)
     if (this.tabs.get(tabId) !== state) return
     if (!history || history.length === 0) return
     const thinkingBlocks = history

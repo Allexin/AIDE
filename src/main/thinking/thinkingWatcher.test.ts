@@ -10,6 +10,7 @@ vi.mock('electron', () => ({
 }))
 
 import { ThinkingWatcher } from './thinkingWatcher'
+import { resolveProjectIsolationContext, type ProjectIsolationContext } from '../config/projectIsolation'
 import type { CliTool, HistoryEntry } from '../pty/cliTools/types'
 import { tabActivity, type CompactionSource } from '../pty/tabActivity'
 import { antigravityTool } from '../pty/cliTools/antigravity'
@@ -197,5 +198,105 @@ describe('ThinkingWatcher', () => {
       type: 'event_msg',
       payload: { type: 'context_compacted' }
     }))).toBe('unknown')
+  })
+
+  it('threads ProjectIsolationContext to getSessionHistory and subscribeToSessionHistory while preserving Standard behavior', async () => {
+    const { win, sent } = mockWindow()
+    const watcher = new ThinkingWatcher(win)
+
+    const isoCtx = resolveProjectIsolationContext('/proj/iso', { isolated: true })
+    const stdCtx = resolveProjectIsolationContext('/proj/std', { isolated: false })
+
+    let liveCb: ((entry: HistoryEntry) => void) | undefined
+    const getSessionHistory = vi.fn(
+      async (_project: string, sid: string, isolation?: ProjectIsolationContext): Promise<HistoryEntry[]> => [
+        {
+          role: 'assistant',
+          blocks: [{ type: 'thinking', thinking: `${sid}:${isolation?.isolated ? 'isolated' : 'standard'}` }]
+        }
+      ]
+    )
+    const unsub = vi.fn()
+    const subscribeToSessionHistory = vi.fn(
+      (
+        _project: string,
+        _sid: string,
+        cb: (entry: HistoryEntry) => void,
+        _isolation?: ProjectIsolationContext
+      ) => {
+        liveCb = cb
+        return unsub
+      }
+    )
+
+    const tool = {
+      id: 'open-code',
+      getSessionHistory,
+      subscribeToSessionHistory
+    } as unknown as CliTool
+
+    // 1. Isolated context is forwarded to both bootstrap getSessionHistory and subscribeToSessionHistory
+    watcher.startWatching('tab-iso', 'ses-iso', '/proj/iso', null, tool, isoCtx)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(getSessionHistory).toHaveBeenLastCalledWith('/proj/iso', 'ses-iso', isoCtx)
+    expect(subscribeToSessionHistory).toHaveBeenLastCalledWith(
+      '/proj/iso',
+      'ses-iso',
+      expect.any(Function),
+      isoCtx
+    )
+    expect(watcher.getBlock('tab-iso', 'last')).toEqual({
+      thinking: 'ses-iso:isolated',
+      index: 0,
+      total: 1
+    })
+    liveCb?.({ role: 'assistant', blocks: [{ type: 'thinking', thinking: 'live-iso' }] })
+    expect(watcher.getBlock('tab-iso', 'last')).toEqual({
+      thinking: 'live-iso',
+      index: 1,
+      total: 2
+    })
+
+    // 2. Explicit isolated:false context preserves Standard behavior
+    watcher.startWatching('tab-std', 'ses-std', '/proj/std', null, tool, stdCtx)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(getSessionHistory).toHaveBeenLastCalledWith('/proj/std', 'ses-std', stdCtx)
+    expect(subscribeToSessionHistory).toHaveBeenLastCalledWith(
+      '/proj/std',
+      'ses-std',
+      expect.any(Function),
+      stdCtx
+    )
+    expect(watcher.getBlock('tab-std', 'last')).toEqual({
+      thinking: 'ses-std:standard',
+      index: 0,
+      total: 1
+    })
+
+    // 3. Omitted isolation context preserves Standard behavior
+    watcher.startWatching('tab-omitted', 'ses-omitted', '/proj/std', null, tool)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(getSessionHistory).toHaveBeenLastCalledWith('/proj/std', 'ses-omitted', undefined)
+    expect(subscribeToSessionHistory).toHaveBeenLastCalledWith(
+      '/proj/std',
+      'ses-omitted',
+      expect.any(Function),
+      undefined
+    )
+    expect(watcher.getBlock('tab-omitted', 'last')).toEqual({
+      thinking: 'ses-omitted:standard',
+      index: 0,
+      total: 1
+    })
+    expect(sent.length).toBeGreaterThan(0)
+
+    watcher.disposeAll()
+    expect(unsub).toHaveBeenCalledTimes(3)
   })
 })

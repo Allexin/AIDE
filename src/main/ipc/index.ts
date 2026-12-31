@@ -141,10 +141,22 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const senderWin = BrowserWindow.fromWebContents(sender)
     return senderWin ? [...openProjects].find(([, win]) => win === senderWin)?.[0] : undefined
   }
+  const isolationOf = (sender: Electron.WebContents): ProjectIsolationContext | undefined => {
+    const senderWin = BrowserWindow.fromWebContents(sender)
+    if (!senderWin) return undefined
+    const windowCtx = getWindowIsolationContext(senderWin)
+    if (windowCtx) return windowCtx
+    const projectPath = projectOf(sender)
+    return projectPath ? resolveProjectIsolationContext(projectPath) : undefined
+  }
   const skillService = createSkillService({
     getActivatedTools,
     getStaleDays: () => getAppConfig().skills.staleDays,
-    revealInFolder: (filePath) => shell.showItemInFolder(filePath)
+    revealInFolder: (filePath) => shell.showItemInFolder(filePath),
+    resolveIsolation: (projectPath) => {
+      const win = openProjects.get(projectPath)
+      return (win ? getWindowIsolationContext(win) : null) ?? resolveProjectIsolationContext(projectPath)
+    }
   })
   /** Notify all editor windows that discovered skills or staleness settings changed. */
   function broadcastSkillsChanged(): void {
@@ -883,7 +895,8 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       sessionId,
       toolId,
       title: sessionTitle || 'Session History',
-      entries
+      entries,
+      isolation: isolationCtx
     })
   })
 
@@ -979,7 +992,8 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       sessionId,
       toolId,
       title: sessionTitle || 'Session History',
-      entries
+      entries,
+      isolation: isolationCtx
     })
   })
 
@@ -1395,10 +1409,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   })
 
   // ── Accounts: check if logged in ───────────────────────────────────────────
-  ipcMain.handle('accounts:is-logged-in', async (_event, toolId: string) => {
+  ipcMain.handle('accounts:is-logged-in', async (event, toolId: string) => {
     const tool = getToolById(toolId)
     if (!tool?.isLoggedIn) return false
-    return tool.isLoggedIn()
+    return tool.isLoggedIn(isolationOf(event.sender))
   })
 
   // ── Accounts: bring the tool's cached account state up to date (Account Manager shows it) ──
@@ -1417,10 +1431,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   })
 
   // ── Accounts: get current login identifier ──────────────────────────────────
-  ipcMain.handle('accounts:get-login-identifier', async (_event, toolId: string) => {
+  ipcMain.handle('accounts:get-login-identifier', async (event, toolId: string) => {
     const tool = getToolById(toolId)
     if (!tool?.getLoginIdentifier) return null
-    return tool.getLoginIdentifier()
+    return tool.getLoginIdentifier(isolationOf(event.sender))
   })
 
   interface AccountSwitchConflict {

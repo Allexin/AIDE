@@ -81,6 +81,11 @@ export function hasAideProjectMarker(projectDir: string): boolean {
   return existsSync(join(projectDir, AIDE_DIR_NAME))
 }
 
+/** Returns true if a `.aide/` entry name is an in-flight `project.json.*.tmp` marker. */
+export function isIsolationMarkerTempFile(entryName: string): boolean {
+  return entryName.startsWith(`${PROJECT_MARKER_FILE}.`) && entryName.endsWith('.tmp')
+}
+
 /**
  * Returns true if `<projectDir>/.aide/` contains an in-flight atomic marker
  * temp file (`project.json.*.tmp`) written by `writeProjectIsolationFlag`.
@@ -89,9 +94,7 @@ export function hasInFlightIsolationMarker(projectDir: string): boolean {
   if (!projectDir) return false
   try {
     const entries = readdirSync(join(projectDir, AIDE_DIR_NAME))
-    return entries.some(
-      (name) => name.startsWith(`${PROJECT_MARKER_FILE}.`) && name.endsWith('.tmp')
-    )
+    return entries.some(isIsolationMarkerTempFile)
   } catch {
     return false
   }
@@ -107,12 +110,50 @@ export function isAideMidInitialization(projectDir: string): boolean {
   try {
     const entries = readdirSync(join(projectDir, AIDE_DIR_NAME))
     if (entries.length === 0) return true
-    return entries.some(
-      (name) => name.startsWith(`${PROJECT_MARKER_FILE}.`) && name.endsWith('.tmp')
-    )
+    return entries.some(isIsolationMarkerTempFile)
   } catch {
     return false
   }
+}
+
+export type ProjectIsolationMarkerState = 'isolated' | 'standard' | 'mid-init'
+
+export interface ResolveProjectIsolationMarkerStateOptions {
+  /**
+   * When true, treats an empty `.aide/` directory as `mid-init` in addition to
+   * an in-flight `project.json.*.tmp` file (used during concurrent first-open
+   * reconciliation when another process may have just created `.aide/`).
+   * Defaults to `false` (only checks for `project.json.*.tmp`).
+   */
+  treatEmptyAideAsMidInit?: boolean
+  /** Injectable test hooks. */
+  hasInFlightMarker?: (projectDir: string) => boolean
+  isMidInitialization?: (projectDir: string) => boolean
+  readIsolationFlag?: (projectDir: string) => boolean
+}
+
+/**
+ * Race-safely resolves the isolation marker state of a project whose `.aide/`
+ * directory already exists.
+ *
+ * Enumerates in-flight / mid-initialization markers BEFORE reading `project.json`
+ * so an atomic `rename(project.json.*.tmp, project.json)` completing between the
+ * two checks can never miss both the temp file and the finalized marker.
+ */
+export function resolveProjectIsolationMarkerState(
+  projectDir: string,
+  options: ResolveProjectIsolationMarkerStateOptions = {}
+): ProjectIsolationMarkerState {
+  const checkPending = options.treatEmptyAideAsMidInit
+    ? (options.isMidInitialization ?? isAideMidInitialization)
+    : (options.hasInFlightMarker ?? hasInFlightIsolationMarker)
+  const readFlag = options.readIsolationFlag ?? readProjectIsolationFlag
+
+  const pending = checkPending(projectDir)
+  const isolated = readFlag(projectDir)
+  if (isolated) return 'isolated'
+  if (pending) return 'mid-init'
+  return 'standard'
 }
 
 /**

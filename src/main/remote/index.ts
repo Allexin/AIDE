@@ -393,7 +393,11 @@ export class RemoteServer {
       return { entries: [], nextBefore: null, hasMore: false, total: 0, toolName: tab.toolName, sessionId: tab.sessionId, available: false }
     }
 
-    const allEntries = await tool.getSessionHistory(projectPath, tab.sessionId)
+    const allEntries = await tool.getSessionHistory(
+      projectPath,
+      tab.sessionId,
+      this.getProjectIsolation(projectPath)
+    )
     const end = before === null ? allEntries.length : Math.max(0, Math.min(allEntries.length, before))
     const start = Math.max(0, end - limit)
     return {
@@ -1961,9 +1965,14 @@ export class RemoteServer {
               send({ type: 'history-subscribed', tabId, available: false })
               break
             }
-            historyCleanup = tool.subscribeToSessionHistory(projectPath, tab.sessionId, (entry) => {
-              send({ type: 'history-entry', tabId, entry })
-            })
+            historyCleanup = tool.subscribeToSessionHistory(
+              projectPath,
+              tab.sessionId,
+              (entry) => {
+                send({ type: 'history-entry', tabId, entry })
+              },
+              this.getProjectIsolation(projectPath)
+            )
             send({ type: 'history-subscribed', tabId, available: true })
             break
           }

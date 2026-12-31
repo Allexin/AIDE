@@ -4,9 +4,8 @@ import { isAbsolute, join, resolve } from 'path'
 import { randomBytes } from 'crypto'
 import {
   hasAideProjectMarker,
-  hasInFlightIsolationMarker,
-  readProjectIsolationFlag,
-  redactProjectPathForDiagnostics
+  redactProjectPathForDiagnostics,
+  resolveProjectIsolationMarkerState
 } from '../config/projectIsolation'
 import { normalizePathForCompare } from '../platform'
 
@@ -281,18 +280,19 @@ export function sanitizeDiagnosticProjectPath(
 ): string {
   if (!rawPath) return rawPath
   const hasMarker = opts.hasMarker ?? hasAideProjectMarker
-  const readFlag = opts.readIsolationFlag ?? readProjectIsolationFlag
-  const hasInFlightMarker = opts.hasInFlightMarker ?? hasInFlightIsolationMarker
   const candidate = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath)
 
   if (!hasMarker(candidate)) {
     return REDACTED_PATH
   }
-  const inFlight = hasInFlightMarker(candidate)
-  if (readFlag(candidate)) {
+  const markerState = resolveProjectIsolationMarkerState(candidate, {
+    hasInFlightMarker: opts.hasInFlightMarker,
+    readIsolationFlag: opts.readIsolationFlag
+  })
+  if (markerState === 'isolated') {
     return redactProjectPathForDiagnostics(candidate, true, opts.platform)
   }
-  if (inFlight) {
+  if (markerState === 'mid-init') {
     return REDACTED_PATH
   }
   return rawPath

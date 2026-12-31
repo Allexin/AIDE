@@ -178,7 +178,7 @@ export async function openProjectAndTrack(
     // Prefer the authoritative transcript_path from a Claude Code hook; fall back
     // to reconstructing it from the sessionId for tools/paths without hooks.
     const filePath = transcriptPath ?? tool.getSessionFilePath?.(projectPath, sessionId, isolationCtx) ?? null
-    thinkingWatcher.startWatching(tabId, sessionId, projectPath, filePath, tool)
+    thinkingWatcher.startWatching(tabId, sessionId, projectPath, filePath, tool, isolationCtx)
   }
   ptyMgr.onTabClosed = (tabId) => {
     thinkingWatcher.stopWatching(tabId)

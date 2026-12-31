@@ -3,6 +3,7 @@ import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
 import { appIconPath } from '../platform'
+import type { ProjectIsolationContext } from '../config/projectIsolation'
 import type { HistoryEntry } from '../pty/cliTools/types'
 import { getToolById } from '../pty/cliTools/registry'
 
@@ -12,6 +13,7 @@ export interface HistoryViewerContext {
   toolId: string
   title: string
   entries: HistoryEntry[]
+  isolation?: ProjectIsolationContext
 }
 
 export const historyViewerDataMap = new Map<BrowserWindow, HistoryViewerContext>()
@@ -34,7 +36,8 @@ export function subscribeToHistory(win: BrowserWindow, context: HistoryViewerCon
       if (!win.isDestroyed()) {
         win.webContents.send('history-viewer:new-entries', [entry])
       }
-    }
+    },
+    context.isolation
   )
 
   historySubscriptions.set(win, cleanup)
