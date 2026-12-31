@@ -1,5 +1,7 @@
 import { clipboard, contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { SkillActionResult, SkillsScanResult } from '../shared/skillsTypes'
+import type { TerminalFontConfig } from '../shared/terminalFont'
+export type { TerminalFontConfig }
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 export type GalleryMode = 'hidden' | 'shown' | 'auto'
@@ -118,10 +120,12 @@ export interface EditorAPI {
   savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
   saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
+  onTerminalFontConfigChanged: (cb: (config: TerminalFontConfig) => void) => () => void
   saveLogPanelHeight: (height: number) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   getConfig: () => Promise<{
     editor: EditorConfig
+    terminal: TerminalFontConfig
     ui: { fileTreeWidthPx: number; logPanelExpandedHeightPx: number; galleryMode: GalleryMode }
     toolbar: { sounds: { complete: Array<{ freq: number; dur: number; delay: number }>; error: Array<{ freq: number; dur: number; delay: number }>; completeAndWait: Array<{ freq: number; dur: number; delay: number }> } }
   }>
@@ -357,6 +361,11 @@ const editorApi: EditorAPI = {
     const handler = (_: unknown, config: EditorConfig): void => cb(config)
     ipcRenderer.on('editor:config-changed', handler)
     return () => ipcRenderer.removeListener('editor:config-changed', handler)
+  },
+  onTerminalFontConfigChanged: (cb: (config: TerminalFontConfig) => void) => {
+    const handler = (_: unknown, config: TerminalFontConfig): void => cb(config)
+    ipcRenderer.on('terminal:font-config-changed', handler)
+    return () => ipcRenderer.removeListener('terminal:font-config-changed', handler)
   },
   saveLogPanelHeight: (height: number) => ipcRenderer.invoke('editor:save-log-panel-height', height),
   getReasoningConfig: () => ipcRenderer.invoke('settings:get-reasoning'),

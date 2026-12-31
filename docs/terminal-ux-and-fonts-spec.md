@@ -1,6 +1,6 @@
 # Terminal Clipboard Shortcuts & Font Size Settings Specification
 
-Status: Partially implemented (§1 implemented; §2 pending)
+Status: Implemented
 
 ## Goal
 

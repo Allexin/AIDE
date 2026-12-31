@@ -4,7 +4,14 @@ import { readFileSync, writeFileSync, existsSync } from 'fs'
 import type { FeatureLayer } from '../../shared/features'
 import type { GalleryMode } from '../../shared/mediaTypes'
 import type { SkillsConfig } from '../../shared/skillsTypes'
-export type { SkillsConfig }
+import {
+  DEFAULT_EDITOR_FONT_SIZE,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  extractToolFontScales,
+  sanitizeFontSize,
+  type TerminalFontConfig
+} from '../../shared/terminalFont'
+export type { SkillsConfig, TerminalFontConfig }
 
 export const DEFAULT_SKILLS_STALE_DAYS = 90
 export const MAX_SKILLS_STALE_DAYS = 3650
@@ -32,6 +39,10 @@ export interface EditorConfig {
   swapPanelsOnFocus: boolean
   /** Default save mode when the project does not override it. */
   saveMode: EditorSaveMode
+}
+
+export interface TerminalConfig {
+  fontSize: number
 }
 
 export interface UiConfig {
@@ -104,6 +115,7 @@ export interface RemoteConfig {
 
 export interface AppConfig {
   editor: EditorConfig
+  terminal: TerminalConfig
   ui: UiConfig
   sessions: SessionsConfig
   git: GitConfig
@@ -123,13 +135,16 @@ const DEFAULTS: AppConfig = {
   editor: {
     maxFileSizeMb: 5,
     fontFamily: 'Cascadia Code, Consolas, monospace',
-    fontSize: 14,
+    fontSize: DEFAULT_EDITOR_FONT_SIZE,
     minimap: false,
     wordWrap: 'off',
     lineNumbers: 'on',
     tabSize: 2,
     swapPanelsOnFocus: true,
     saveMode: 'ask'
+  },
+  terminal: {
+    fontSize: DEFAULT_TERMINAL_FONT_SIZE
   },
   ui: {
     fileTreeWidthPx: 220,
@@ -213,7 +228,16 @@ export function initAppConfig(): void {
       config = {
         ...DEFAULTS,
         ...parsed,
-        editor: { ...DEFAULTS.editor, ...(parsed.editor ?? {}) },
+        editor: {
+          ...DEFAULTS.editor,
+          ...(parsed.editor ?? {}),
+          fontSize: sanitizeFontSize(parsed.editor?.fontSize, DEFAULT_EDITOR_FONT_SIZE)
+        },
+        terminal: {
+          ...DEFAULTS.terminal,
+          ...(parsed.terminal ?? {}),
+          fontSize: sanitizeFontSize(parsed.terminal?.fontSize, DEFAULT_TERMINAL_FONT_SIZE)
+        },
         ui: { ...DEFAULTS.ui, ...(parsed.ui ?? {}) },
         sessions: { ...DEFAULTS.sessions, ...(parsed.sessions ?? {}) },
         git: { ...DEFAULTS.git, ...(parsed.git ?? {}) },
@@ -236,6 +260,8 @@ export function initAppConfig(): void {
     } catch {
       config = structuredClone(DEFAULTS)
     }
+  } else {
+    config = structuredClone(DEFAULTS)
   }
 }
 
@@ -243,10 +269,32 @@ export function getAppConfig(): AppConfig {
   return config
 }
 
+export function getTerminalFontConfig(): TerminalFontConfig {
+  return {
+    fontSize: sanitizeFontSize(config.terminal.fontSize, DEFAULT_TERMINAL_FONT_SIZE),
+    toolScales: extractToolFontScales(config.toolConfigs)
+  }
+}
+
 export function updateAppConfig(partial: Partial<AppConfig>): void {
-  const next = partial.skills !== undefined
-    ? { ...partial, skills: sanitizeSkillsConfig(partial.skills) }
-    : partial
+  const next: Partial<AppConfig> = { ...partial }
+  if (partial.skills !== undefined) {
+    next.skills = sanitizeSkillsConfig(partial.skills)
+  }
+  if (partial.editor !== undefined) {
+    next.editor = {
+      ...config.editor,
+      ...partial.editor,
+      fontSize: sanitizeFontSize(partial.editor.fontSize, DEFAULT_EDITOR_FONT_SIZE)
+    }
+  }
+  if (partial.terminal !== undefined) {
+    next.terminal = {
+      ...config.terminal,
+      ...partial.terminal,
+      fontSize: sanitizeFontSize(partial.terminal.fontSize, DEFAULT_TERMINAL_FONT_SIZE)
+    }
+  }
   config = { ...config, ...next }
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
 }

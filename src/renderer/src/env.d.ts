@@ -86,6 +86,11 @@ interface EditorConfig {
   saveMode: EditorSaveMode
 }
 
+interface TerminalFontConfig {
+  fontSize: number
+  toolScales: Record<string, number>
+}
+
 interface ToolbarChannel {
   name: string
   attention?: boolean
@@ -210,10 +215,12 @@ interface EditorAPI {
   savePanelSplit: (payload: { activePanelRatio?: number; editorSplitRatio?: number; swapPanelsOnFocus?: boolean }) => Promise<void>
   saveProjectSaveMode: (mode: EditorSaveMode) => Promise<void>
   onEditorConfigChanged: (cb: (config: EditorConfig) => void) => () => void
+  onTerminalFontConfigChanged: (cb: (config: TerminalFontConfig) => void) => () => void
   saveLogPanelHeight: (height: number) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   getConfig: () => Promise<{
     editor: EditorConfig
+    terminal: TerminalFontConfig
     ui: { fileTreeWidthPx: number; logPanelExpandedHeightPx: number; galleryMode: GalleryMode }
     toolbar: { sounds: { complete: Array<{ freq: number; dur: number; delay: number }>; error: Array<{ freq: number; dur: number; delay: number }>; completeAndWait: Array<{ freq: number; dur: number; delay: number }> } }
   }>
@@ -586,8 +593,10 @@ interface SessionsConfig {
 }
 
 interface SettingsAPI {
-  getEditorConfig: () => Promise<{ swapPanelsOnFocus: boolean; saveMode: EditorSaveMode }>
-  saveEditorConfig: (config: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode }) => Promise<void>
+  getEditorConfig: () => Promise<{ swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize: number }>
+  saveEditorConfig: (config: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize: number }) => Promise<void>
+  getTerminalConfig: () => Promise<{ fontSize: number }>
+  saveTerminalConfig: (config: { fontSize: number }) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
   saveReasoningConfig: (config: { showPanel: boolean }) => Promise<void>
   getPrivacyConfig: () => Promise<{ maskEmails: boolean; viewerPagesStayInProject: boolean; viewerPagesNetwork: boolean }>
@@ -625,6 +634,9 @@ interface SettingsField {
   type: 'string' | 'boolean' | 'number' | 'password' | 'select'
   options?: Array<{ value: string; label: string }>
   default?: unknown
+  min?: number
+  max?: number
+  step?: number
   disabled?: boolean
   visibleWhen?: { key: string; value: unknown }
 }

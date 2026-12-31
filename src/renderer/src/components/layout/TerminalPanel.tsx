@@ -13,6 +13,10 @@ import {
   classifyTerminalShortcut,
   clearCtrlHoverState
 } from './terminalShortcuts'
+import {
+  DEFAULT_CLI_FONT_SCALE,
+  computeTerminalFontSize
+} from '../../../../shared/terminalFont'
 import { usePanelStore } from '../../store/usePanelStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
@@ -158,8 +162,16 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
   // Refs so fit calls can check whether the terminal should fit its visible area
   const focusedPanel = usePanelStore((s) => s.focusedPanel)
   const swapPanelsOnFocus = usePanelStore((s) => s.swapPanelsOnFocus)
+  const terminalFontConfig = usePanelStore((s) => s.terminalFontConfig)
   const focusedPanelRef = useRef(focusedPanel)
   const swapPanelsOnFocusRef = useRef(swapPanelsOnFocus)
+
+  const effectiveFontSize = computeTerminalFontSize(
+    terminalFontConfig.fontSize,
+    toolId === 'plain-shell' ? DEFAULT_CLI_FONT_SCALE : terminalFontConfig.toolScales[toolId]
+  )
+  const effectiveFontSizeRef = useRef(effectiveFontSize)
+  effectiveFontSizeRef.current = effectiveFontSize
 
   useEffect(() => { toolIdRef.current = toolId }, [toolId])
   useEffect(() => { isLockedRef.current = isLocked }, [isLocked])
@@ -175,7 +187,7 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
     const terminal = new Terminal({
       theme: VS_DARK_THEME,
       fontFamily: 'Cascadia Code, Consolas, monospace',
-      fontSize: 14,
+      fontSize: effectiveFontSizeRef.current,
       cursorBlink: true,
       allowTransparency: false,
       scrollback: 10000,
@@ -489,6 +501,26 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
       fitAddonRef.current = null
     }
   }, [tabId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Live-update xterm font size when global terminal font size or per-CLI scale changes
+  useEffect(() => {
+    const terminal = terminalRef.current
+    if (!terminal || terminal.options.fontSize === effectiveFontSize) return
+    terminal.options.fontSize = effectiveFontSize
+    if (isActiveRef.current && (!swapPanelsOnFocusRef.current || focusedPanelRef.current === 'terminal')) {
+      const frame = requestAnimationFrame(() => {
+        try {
+          fitAddonRef.current?.fit()
+          const term = terminalRef.current
+          if (term) {
+            window.editorApi.terminalResize(tabId, term.cols, term.rows)
+          }
+        } catch {}
+      })
+      return () => cancelAnimationFrame(frame)
+    }
+    return undefined
+  }, [effectiveFontSize, tabId])
 
   // Fit when becoming the active tab — when focus-swap is off, or when terminal has focus
   useEffect(() => {

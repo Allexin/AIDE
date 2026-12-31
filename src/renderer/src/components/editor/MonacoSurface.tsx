@@ -61,7 +61,9 @@ export default function MonacoSurface({
               renderSideBySide: true,
               automaticLayout: true,
               scrollBeyondLastLine: false,
-              minimap: { enabled: false }
+              minimap: { enabled: false },
+              fontFamily: options.fontFamily,
+              fontSize: options.fontSize
             }}
           />
         </div>

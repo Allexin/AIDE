@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { DEFAULT_WEBVIEW_WIDTH_PX } from '../../../shared/webView'
 import type { GalleryMode } from '../../../shared/mediaTypes'
+import { DEFAULT_TERMINAL_FONT_SIZE, type TerminalFontConfig } from '../../../shared/terminalFont'
 
 export function isGalleryVisible(
   galleryMode: GalleryMode,
@@ -37,6 +38,7 @@ interface PanelState {
   galleryWidthPx: number
   webViewWidthPx: number
   logPanelExpandedHeightPx: number
+  terminalFontConfig: TerminalFontConfig
   // Runtime state
   editorVisible: boolean
   terminalCollapsed: boolean
@@ -62,6 +64,7 @@ interface PanelState {
   setGalleryWidth: (width: number) => void
   setWebViewWidth: (width: number) => void
   setLogPanelHeight: (height: number) => void
+  setTerminalFontConfig: (config: TerminalFontConfig) => void
   toggleLogPanel: () => void
 }
 
@@ -76,6 +79,7 @@ export const usePanelStore = create<PanelState>((set) => ({
   galleryWidthPx: 260,
   webViewWidthPx: DEFAULT_WEBVIEW_WIDTH_PX,
   logPanelExpandedHeightPx: 200,
+  terminalFontConfig: { fontSize: DEFAULT_TERMINAL_FONT_SIZE, toolScales: {} },
 
   // Runtime state
   editorVisible: false,
@@ -123,5 +127,6 @@ export const usePanelStore = create<PanelState>((set) => ({
   setGalleryWidth: (width: number) => set({ galleryWidthPx: width }),
   setWebViewWidth: (width: number) => set({ webViewWidthPx: width }),
   setLogPanelHeight: (height: number) => set({ logPanelExpandedHeightPx: height }),
+  setTerminalFontConfig: (config: TerminalFontConfig) => set({ terminalFontConfig: config }),
   toggleLogPanel: () => set((state) => ({ logPanelExpanded: !state.logPanelExpanded }))
 }))

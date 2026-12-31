@@ -29,6 +29,11 @@ export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 export interface EditorSettingsConfig {
   swapPanelsOnFocus: boolean
   saveMode: EditorSaveMode
+  fontSize: number
+}
+
+export interface TerminalSettingsConfig {
+  fontSize: number
 }
 
 export interface ReasoningConfig {
@@ -92,6 +97,8 @@ export interface WorkInstruction {
 export interface SettingsAPI {
   getEditorConfig: () => Promise<EditorSettingsConfig>
   saveEditorConfig: (config: EditorSettingsConfig) => Promise<void>
+  getTerminalConfig: () => Promise<TerminalSettingsConfig>
+  saveTerminalConfig: (config: TerminalSettingsConfig) => Promise<void>
   getReasoningConfig: () => Promise<ReasoningConfig>
   saveReasoningConfig: (config: ReasoningConfig) => Promise<void>
   getPrivacyConfig: () => Promise<PrivacyConfig>
@@ -126,6 +133,8 @@ export interface SettingsAPI {
 const settingsApi: SettingsAPI = {
   getEditorConfig: () => ipcRenderer.invoke('settings:get-editor'),
   saveEditorConfig: (config) => ipcRenderer.invoke('settings:save-editor', config),
+  getTerminalConfig: () => ipcRenderer.invoke('settings:get-terminal'),
+  saveTerminalConfig: (config) => ipcRenderer.invoke('settings:save-terminal', config),
   getReasoningConfig: () => ipcRenderer.invoke('settings:get-reasoning'),
   saveReasoningConfig: (config) => ipcRenderer.invoke('settings:save-reasoning', config),
   getPrivacyConfig: () => ipcRenderer.invoke('settings:get-privacy'),

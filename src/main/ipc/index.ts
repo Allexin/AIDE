@@ -8,8 +8,20 @@ import { getMediaKind, isBinaryMediaKind, type GalleryMode } from '../../shared/
 import { getAssociatedApps, openFileWithApp } from '../shell/associatedApps'
 import { openTerminalTarget } from '../shell/openTerminalTarget'
 import { removeRecentProject, getAppState, loadOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
-import { getAppConfig, getToolConfig, sanitizeSkillsConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
-import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, SkillsConfig, UpdatesConfig } from '../config/appConfig'
+import { getAppConfig, getTerminalFontConfig, getToolConfig, sanitizeSkillsConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
+import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, SkillsConfig, TerminalConfig, UpdatesConfig } from '../config/appConfig'
+import type { SettingsField } from '../../shared/settingsTypes'
+import {
+  CLI_FONT_SCALE_KEY,
+  CLI_FONT_SCALE_STEP,
+  DEFAULT_CLI_FONT_SCALE,
+  DEFAULT_EDITOR_FONT_SIZE,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  MAX_CLI_FONT_SCALE,
+  MIN_CLI_FONT_SCALE,
+  sanitizeFontScale,
+  sanitizeFontSize
+} from '../../shared/terminalFont'
 import { createSkillService } from '../skills/skillService'
 import { AIDE_WORK_INSTRUCTION } from '../pipeline/mcp/tools'
 import { getUpdateStatus, skipVersion, dismissNotification, getInstallTarget, RELEASES_URL } from '../updater/updater'
@@ -110,6 +122,17 @@ function runGitSubcommand(
   })
 }
 
+const TERMINAL_FONT_SCALE_FIELD: SettingsField = {
+  key: CLI_FONT_SCALE_KEY,
+  label: 'Terminal font scale (%)',
+  description: 'Scales the global terminal font size for this CLI (50–200%).',
+  type: 'number',
+  default: DEFAULT_CLI_FONT_SCALE,
+  min: MIN_CLI_FONT_SCALE,
+  max: MAX_CLI_FONT_SCALE,
+  step: CLI_FONT_SCALE_STEP
+}
+
 export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remoteServer?: { forceReleaseTab: (tabId: string) => void; isTabLocked?: (tabId: string) => boolean; refreshProjects?: () => void }): void {
   const projectOf = (sender: Electron.WebContents): string | undefined => {
     const senderWin = BrowserWindow.fromWebContents(sender)
@@ -124,6 +147,13 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   function broadcastSkillsChanged(): void {
     for (const win of openProjects.values()) {
       if (!win.isDestroyed()) win.webContents.send('skills:changed')
+    }
+  }
+  /** Notify all editor windows that terminal base font size or per-CLI font scale changed. */
+  function broadcastTerminalFontConfig(): void {
+    const payload = getTerminalFontConfig()
+    for (const win of openProjects.values()) {
+      if (!win.isDestroyed()) win.webContents.send('terminal:font-config-changed', payload)
     }
   }
   // Wire up CLI logger so any cliLog() call broadcasts to all renderer windows
@@ -170,7 +200,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   })
 
   // ── App config: get ─────────────────────────────────────────────────────────
-  ipcMain.handle('config:get', () => getAppConfig())
+  ipcMain.handle('config:get', () => ({
+    ...getAppConfig(),
+    terminal: getTerminalFontConfig()
+  }))
 
   // ── App state: get ──────────────────────────────────────────────────────────
   ipcMain.handle('state:get', () => getAppState())
@@ -741,13 +774,20 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     for (const tool of orderToolsWithDefault(getRegisteredTools(), getDefaultToolId())) {
       if (!activated.includes(tool.id)) continue
       // Every CLI can be an orchestrator: the pipeline event messages setting is common to all,
-      // as is AIDE's MCP server for the CLIs that declare whether they can take it.
+      // as is AIDE's MCP server for the CLIs that declare whether they can take it,
+      // and the per-CLI terminal font scale.
       const mcpField = aideMcpField(tool)
-      const fields = [...(tool.settingsFields?.() ?? []), ...(mcpField ? [mcpField] : []), EVENT_MESSAGES_FIELD]
+      const fields = [
+        ...(tool.settingsFields?.() ?? []),
+        ...(mcpField ? [mcpField] : []),
+        EVENT_MESSAGES_FIELD,
+        TERMINAL_FONT_SCALE_FIELD
+      ]
       const values = {
         ...(tool.getSettings ? await tool.getSettings() : {}),
         ...(mcpField ? { [AIDE_MCP_KEY]: aideMcpEnabled(tool) } : {}),
-        [EVENT_MESSAGES_KEY]: eventMessagesEnabled(tool.id)
+        [EVENT_MESSAGES_KEY]: eventMessagesEnabled(tool.id),
+        [CLI_FONT_SCALE_KEY]: sanitizeFontScale(getToolConfig(tool.id)[CLI_FONT_SCALE_KEY])
       }
       results.push({ toolId: tool.id, name: tool.name, fields, values })
     }
@@ -757,11 +797,29 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Tool settings: update ─────────────────────────────────────────────────────
   ipcMain.handle('tool-settings:update', async (_e, toolId: string, values: Record<string, unknown>) => {
     const tool = getToolById(toolId)
-    const { [EVENT_MESSAGES_KEY]: eventMessages, [AIDE_MCP_KEY]: aideMcp, ...own } = values
+    const prevConfig = getToolConfig(toolId)
+    const {
+      [EVENT_MESSAGES_KEY]: eventMessages,
+      [AIDE_MCP_KEY]: aideMcp,
+      [CLI_FONT_SCALE_KEY]: terminalFontScale,
+      ...own
+    } = values
     if (tool?.updateSettings) await tool.updateSettings(own)
     // Tools replace their config with what they are given, so the common settings are written after them.
     if (eventMessages !== undefined) updateToolConfig(toolId, { ...getToolConfig(toolId), [EVENT_MESSAGES_KEY]: eventMessages === true })
     if (aideMcp !== undefined && tool?.aideMcp?.supported) updateToolConfig(toolId, { ...getToolConfig(toolId), [AIDE_MCP_KEY]: aideMcp === true })
+    if (terminalFontScale !== undefined) {
+      updateToolConfig(toolId, {
+        ...getToolConfig(toolId),
+        [CLI_FONT_SCALE_KEY]: sanitizeFontScale(terminalFontScale)
+      })
+      broadcastTerminalFontConfig()
+    } else if (prevConfig[CLI_FONT_SCALE_KEY] !== undefined) {
+      updateToolConfig(toolId, {
+        ...getToolConfig(toolId),
+        [CLI_FONT_SCALE_KEY]: sanitizeFontScale(prevConfig[CLI_FONT_SCALE_KEY])
+      })
+    }
   })
 
   // ── Project settings: get default tool ───────────────────────────────────────
@@ -1475,24 +1533,45 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Settings: get/save editor config ─────────────────────────────────────────
   ipcMain.handle('settings:get-editor', () => {
     const ed = getAppConfig().editor
-    return { swapPanelsOnFocus: ed.swapPanelsOnFocus, saveMode: ed.saveMode }
+    return {
+      swapPanelsOnFocus: ed.swapPanelsOnFocus,
+      saveMode: ed.saveMode,
+      fontSize: sanitizeFontSize(ed.fontSize, DEFAULT_EDITOR_FONT_SIZE)
+    }
   })
 
   ipcMain.handle(
     'settings:save-editor',
-    (_event, next: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode }) => {
+    (_event, next: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize?: number }) => {
       const cfg = getAppConfig()
       const updated = {
         ...cfg.editor,
         swapPanelsOnFocus: Boolean(next.swapPanelsOnFocus),
-        saveMode: next.saveMode
+        saveMode: next.saveMode,
+        fontSize: sanitizeFontSize(next.fontSize, cfg.editor.fontSize)
       }
       updateAppConfig({ editor: updated })
+      const savedEditor = getAppConfig().editor
       for (const [, win] of openProjects) {
-        if (!win.isDestroyed()) win.webContents.send('editor:config-changed', updated)
+        if (!win.isDestroyed()) win.webContents.send('editor:config-changed', savedEditor)
       }
     }
   )
+
+  // ── Settings: get/save terminal config ───────────────────────────────────────
+  ipcMain.handle('settings:get-terminal', () => {
+    const term = getAppConfig().terminal
+    return { fontSize: sanitizeFontSize(term.fontSize, DEFAULT_TERMINAL_FONT_SIZE) }
+  })
+
+  ipcMain.handle('settings:save-terminal', (_event, next: TerminalConfig) => {
+    const cfg = getAppConfig()
+    const updated: TerminalConfig = {
+      fontSize: sanitizeFontSize(next?.fontSize, cfg.terminal.fontSize)
+    }
+    updateAppConfig({ terminal: updated })
+    broadcastTerminalFontConfig()
+  })
 
   // ── Settings: get/save reasoning config ──────────────────────────────────────
   ipcMain.handle('settings:get-reasoning', () => getAppConfig().reasoning)

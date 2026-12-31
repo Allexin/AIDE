@@ -74,6 +74,7 @@ export default function EditorApp(): React.ReactElement {
         webViewWidthPx: projectSettings.webViewWidth,
         logPanelExpandedHeightPx: appConfig.ui.logPanelExpandedHeightPx
       })
+      usePanelStore.getState().setTerminalFontConfig(appConfig.terminal)
       useEditorStore.getState().setPreviewBaseUrl(previewBaseUrl)
       useEditorStore.getState().setEditorConfig(appConfig.editor)
       useEditorStore.getState().setProjectSaveMode(projectSettings.editorSaveMode ?? null)
@@ -90,6 +91,13 @@ export default function EditorApp(): React.ReactElement {
     return window.editorApi.onEditorConfigChanged((cfg) => {
       useEditorStore.getState().setEditorConfig(cfg)
       usePanelStore.getState().setSwapPanelsOnFocus(cfg.swapPanelsOnFocus)
+    })
+  }, [])
+
+  // Live updates when terminal base font size or per-CLI font scales change
+  useEffect(() => {
+    return window.editorApi.onTerminalFontConfigChanged((cfg) => {
+      usePanelStore.getState().setTerminalFontConfig(cfg)
     })
   }, [])
 

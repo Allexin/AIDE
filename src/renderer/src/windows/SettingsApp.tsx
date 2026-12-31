@@ -5,10 +5,34 @@ import { maskEmails } from '../../../shared/emailMask'
 import { FEATURE_LABEL, FEATURE_NAMES, describeFeatureValue, resolveFeature, withFeatureChoice, type FeatureName, type FeatureSettings } from '../../../shared/features'
 import { isValidRemotePeerPin, type RemoteInboundPeerInfo, type RemoteOutboundPeerInfo } from '../../../shared/remotePeers'
 import { DEFAULT_STALE_DAYS, MAX_STALE_DAYS, parseStaleDaysInput } from '../components/layout/staleSkillsLogic'
+import {
+  CLI_FONT_SCALE_KEY,
+  DEFAULT_CLI_FONT_SCALE,
+  DEFAULT_EDITOR_FONT_SIZE,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+  computeTerminalFontSize,
+  sanitizeFontScale,
+  sanitizeFontSize
+} from '../../../shared/terminalFont'
 
 interface EditorSettingsConfig {
   swapPanelsOnFocus: boolean
   saveMode: 'auto' | 'ask' | 'readonly'
+  fontSize: number
+}
+
+interface TerminalSettingsConfig {
+  fontSize: number
+}
+
+function parseFontSizeInput(raw: string, fallback: number): number {
+  const trimmed = raw.trim()
+  if (trimmed === '') return sanitizeFontSize(fallback)
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed)) return sanitizeFontSize(fallback)
+  return sanitizeFontSize(parsed, fallback)
 }
 
 interface ReasoningConfig {
@@ -644,8 +668,9 @@ function FeaturesSection({ value, onChange }: {
   )
 }
 
-function ToolSettingsSection({ entry, onChange }: {
+function ToolSettingsSection({ entry, terminalFontSize, onChange }: {
   entry: ToolSettingsEntry
+  terminalFontSize: number
   onChange: (values: Record<string, unknown>) => void
 }): React.ReactElement | null {
   if (entry.fields.length === 0) return null
@@ -671,6 +696,8 @@ function ToolSettingsSection({ entry, onChange }: {
           )
         }
 
+        const isFontScaleField = field.key === CLI_FONT_SCALE_KEY
+
         return (
           <div key={field.key} style={{ marginBottom: 10 }}>
             <label style={{ display: 'block', marginBottom: 4, color: '#999', fontSize: 12 }}>{field.label}</label>
@@ -688,9 +715,24 @@ function ToolSettingsSection({ entry, onChange }: {
               <input
                 type={field.type === 'password' ? 'password' : field.type === 'number' ? 'number' : 'text'}
                 value={String(val ?? '')}
-                onChange={(e) => update(field.type === 'number' ? Number(e.target.value) : e.target.value)}
-                style={inputStyle}
+                min={field.type === 'number' ? field.min : undefined}
+                max={field.type === 'number' ? field.max : undefined}
+                step={field.type === 'number' ? field.step : undefined}
+                onChange={(e) => {
+                  if (field.type === 'number') {
+                    update(e.target.value === '' ? '' : Number(e.target.value))
+                  } else {
+                    update(e.target.value)
+                  }
+                }}
+                onBlur={isFontScaleField ? () => update(sanitizeFontScale(val, DEFAULT_CLI_FONT_SCALE)) : undefined}
+                style={isFontScaleField ? { ...inputStyle, width: 140 } : inputStyle}
               />
+            )}
+            {isFontScaleField && (
+              <p style={{ margin: '4px 0 0', fontSize: 11, color: '#9cdcfe' }}>
+                Effective size: {computeTerminalFontSize(terminalFontSize, typeof val === 'number' ? val : undefined)} px
+              </p>
             )}
             {field.description && (
               <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777' }}>{field.description}</p>
@@ -704,7 +746,16 @@ function ToolSettingsSection({ entry, onChange }: {
 
 export default function SettingsApp(): React.ReactElement {
   const [activeTab, setActiveTab] = useState<TabId>('general')
-  const [editorSettings, setEditorSettings] = useState<EditorSettingsConfig>({ swapPanelsOnFocus: true, saveMode: 'ask' })
+  const [editorSettings, setEditorSettings] = useState<EditorSettingsConfig>({
+    swapPanelsOnFocus: true,
+    saveMode: 'ask',
+    fontSize: DEFAULT_EDITOR_FONT_SIZE
+  })
+  const [editorFontSizeInput, setEditorFontSizeInput] = useState(String(DEFAULT_EDITOR_FONT_SIZE))
+  const [terminalSettings, setTerminalSettings] = useState<TerminalSettingsConfig>({
+    fontSize: DEFAULT_TERMINAL_FONT_SIZE
+  })
+  const [terminalFontSizeInput, setTerminalFontSizeInput] = useState(String(DEFAULT_TERMINAL_FONT_SIZE))
   const [reasoning, setReasoning] = useState<ReasoningConfig>({ showPanel: false })
   const [privacy, setPrivacy] = useState<PrivacyConfig>({ maskEmails: false, viewerPagesStayInProject: false, viewerPagesNetwork: true })
   const [updates, setUpdates] = useState<UpdatesConfig>({ notifyFrequency: 'daily' })
@@ -724,7 +775,16 @@ export default function SettingsApp(): React.ReactElement {
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
-    window.settingsApi.getEditorConfig().then(setEditorSettings)
+    window.settingsApi.getEditorConfig().then((cfg) => {
+      const fontSize = sanitizeFontSize(cfg.fontSize, DEFAULT_EDITOR_FONT_SIZE)
+      setEditorSettings({ ...cfg, fontSize })
+      setEditorFontSizeInput(String(fontSize))
+    })
+    window.settingsApi.getTerminalConfig().then((cfg) => {
+      const fontSize = sanitizeFontSize(cfg.fontSize, DEFAULT_TERMINAL_FONT_SIZE)
+      setTerminalSettings({ fontSize })
+      setTerminalFontSizeInput(String(fontSize))
+    })
     window.settingsApi.getReasoningConfig().then(setReasoning)
     window.settingsApi.getPrivacyConfig().then(setPrivacy)
     window.settingsApi.getWorkInstruction().then(setWorkInstruction)
@@ -757,14 +817,40 @@ export default function SettingsApp(): React.ReactElement {
   }, [])
 
   const handleSave = async (): Promise<void> => {
+    const nextEditor: EditorSettingsConfig = {
+      ...editorSettings,
+      fontSize: parseFontSizeInput(editorFontSizeInput, editorSettings.fontSize)
+    }
+    setEditorSettings(nextEditor)
+    setEditorFontSizeInput(String(nextEditor.fontSize))
+
+    const nextTerminal: TerminalSettingsConfig = {
+      fontSize: parseFontSizeInput(terminalFontSizeInput, terminalSettings.fontSize)
+    }
+    setTerminalSettings(nextTerminal)
+    setTerminalFontSizeInput(String(nextTerminal.fontSize))
+
     const nextSkills: SkillsConfig = {
       staleDays: parseStaleDaysInput(staleDaysInput, skills.staleDays)
     }
     setSkills(nextSkills)
     setStaleDaysInput(String(nextSkills.staleDays))
 
+    const nextToolSettings = toolSettings.map((entry) => {
+      if (!entry.fields.some((f) => f.key === CLI_FONT_SCALE_KEY)) return entry
+      return {
+        ...entry,
+        values: {
+          ...entry.values,
+          [CLI_FONT_SCALE_KEY]: sanitizeFontScale(entry.values[CLI_FONT_SCALE_KEY], DEFAULT_CLI_FONT_SCALE)
+        }
+      }
+    })
+    setToolSettings(nextToolSettings)
+
     const saves: Promise<void>[] = [
-      window.settingsApi.saveEditorConfig(editorSettings),
+      window.settingsApi.saveEditorConfig(nextEditor),
+      window.settingsApi.saveTerminalConfig(nextTerminal),
       window.settingsApi.saveReasoningConfig(reasoning),
       window.settingsApi.savePrivacyConfig(privacy),
       window.settingsApi.saveWorkInstruction(workInstruction.override),
@@ -773,7 +859,7 @@ export default function SettingsApp(): React.ReactElement {
       window.settingsApi.saveSessionsConfig(sessions),
       window.settingsApi.saveRemoteConfig(remote)
     ]
-    for (const entry of toolSettings) {
+    for (const entry of nextToolSettings) {
       saves.push(window.settingsApi.updateToolSettings(entry.toolId, entry.values))
     }
     // The switches are refused as a whole when one would go off where it is busy (a run, the plan autopilot).
@@ -862,7 +948,7 @@ export default function SettingsApp(): React.ReactElement {
                 terminal width fixed while unfocused. Dragging the divider so the inactive panel exceeds 50% turns this off
                 automatically; when off, the terminal always fits its visible area.
               </p>
-              <div style={{ marginBottom: 4 }}>
+              <div style={{ marginBottom: 12 }}>
                 <label style={{ display: 'block', marginBottom: 4, color: '#999', fontSize: 12 }}>
                   Default save mode
                 </label>
@@ -878,6 +964,80 @@ export default function SettingsApp(): React.ReactElement {
                 </select>
                 <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
                   Default for all projects. Can be overridden per project in the file editor header next to the Diff button.
+                </p>
+              </div>
+              <div style={{ marginBottom: 4 }}>
+                <label
+                  htmlFor="settings-editor-font-size"
+                  style={{ display: 'block', marginBottom: 4, color: '#999', fontSize: 12 }}
+                >
+                  Font size (px)
+                </label>
+                <input
+                  id="settings-editor-font-size"
+                  type="number"
+                  min={MIN_FONT_SIZE}
+                  max={MAX_FONT_SIZE}
+                  step={1}
+                  value={editorFontSizeInput}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setEditorFontSizeInput(raw)
+                    if (raw.trim() !== '') {
+                      const parsed = Number(raw)
+                      if (Number.isFinite(parsed)) {
+                        setEditorSettings((prev) => ({ ...prev, fontSize: sanitizeFontSize(parsed, prev.fontSize) }))
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    const normalized = parseFontSizeInput(editorFontSizeInput, editorSettings.fontSize)
+                    setEditorSettings((prev) => ({ ...prev, fontSize: normalized }))
+                    setEditorFontSizeInput(String(normalized))
+                  }}
+                  style={{ ...inputStyle, width: 140 }}
+                />
+                <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+                  Code editor font size ({MIN_FONT_SIZE}–{MAX_FONT_SIZE} px). Updates all open editors immediately on save.
+                </p>
+              </div>
+            </fieldset>
+
+            <fieldset style={fieldsetStyle}>
+              <legend style={legendStyle}>Terminal</legend>
+              <div style={{ marginBottom: 4 }}>
+                <label
+                  htmlFor="settings-terminal-font-size"
+                  style={{ display: 'block', marginBottom: 4, color: '#999', fontSize: 12 }}
+                >
+                  Font size (px)
+                </label>
+                <input
+                  id="settings-terminal-font-size"
+                  type="number"
+                  min={MIN_FONT_SIZE}
+                  max={MAX_FONT_SIZE}
+                  step={1}
+                  value={terminalFontSizeInput}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setTerminalFontSizeInput(raw)
+                    if (raw.trim() !== '') {
+                      const parsed = Number(raw)
+                      if (Number.isFinite(parsed)) {
+                        setTerminalSettings({ fontSize: sanitizeFontSize(parsed, terminalSettings.fontSize) })
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    const normalized = parseFontSizeInput(terminalFontSizeInput, terminalSettings.fontSize)
+                    setTerminalSettings({ fontSize: normalized })
+                    setTerminalFontSizeInput(String(normalized))
+                  }}
+                  style={{ ...inputStyle, width: 140 }}
+                />
+                <p style={{ margin: '4px 0 0', fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+                  Base font size for terminal tabs ({MIN_FONT_SIZE}–{MAX_FONT_SIZE} px). Individual CLIs can adjust this with a percentage scale in CLI Settings.
                 </p>
               </div>
             </fieldset>
@@ -1021,6 +1181,7 @@ export default function SettingsApp(): React.ReactElement {
               <ToolSettingsSection
                 key={entry.toolId}
                 entry={entry}
+                terminalFontSize={terminalSettings.fontSize}
                 onChange={(values) => updateToolValues(entry.toolId, values)}
               />
             ))}
