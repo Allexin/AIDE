@@ -1,8 +1,13 @@
-import { existsSync, readdirSync, readFileSync, statSync, watch as fsWatch, writeFileSync, mkdirSync, copyFileSync, unlinkSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, statSync, watch as fsWatch, writeFileSync, mkdirSync, unlinkSync } from 'fs'
+import type { FSWatcher } from 'fs'
 import { homedir, platform } from 'os'
 import { dirname, join } from 'path'
 import type { CliTool, CliSession, UsageInfo, HistoryEntry, SettingsField } from './types'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { cliLog } from './cliLogger'
 import { findExecutable } from '../../platform'
@@ -26,7 +31,29 @@ const signalByTab = new Map<string, (event: string) => void>()
 
 const DEFAULT_DAILY_LIMIT = 1000
 const USAGE_CACHE_PATH = join(homedir(), '.qwen', 'aide-usage-cache.json')
-const OAUTH_CREDS_PATH = join(homedir(), '.qwen', 'oauth_creds.json')
+
+function resolveEffectiveQwenIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+function resolveQwenDir(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.homeDir) {
+    return join(isolation.homeDir, '.qwen')
+  }
+  return join(homedir(), '.qwen')
+}
+
+function resolveOauthCredsPath(isolation?: ProjectIsolationContext | null): string {
+  return join(resolveQwenDir(isolation), 'oauth_creds.json')
+}
 
 interface UsageFileEntry {
   mtime: number
@@ -141,10 +168,14 @@ function computeUsageToday(isolation?: ProjectIsolationContext | null): number {
  * Compute the project directory slug the same way Qwen Code does:
  * sanitizeCwd(targetDir) → lowercase on Windows, then replace non-alphanumeric with '-'
  */
-function getChatsDir(projectPath: string): string {
+export function getChatsDir(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  const effectiveIsolation = resolveEffectiveQwenIsolation(projectPath, isolation)
   const normalized = platform() === 'win32' ? projectPath.toLowerCase() : projectPath
   const slug = normalized.replace(/[^a-zA-Z0-9]/g, '-')
-  return join(homedir(), '.qwen', 'projects', slug, 'chats')
+  return join(resolveQwenDir(effectiveIsolation), 'projects', slug, 'chats')
 }
 
 /** Start or restart the inactivity timer for a tab. Called on first and subsequent PTY data. */
@@ -216,15 +247,56 @@ function readJsonl(filePath: string): QwenRecord[] {
   }
 }
 
+/** Inherited host auth env vars stripped from isolated Qwen Code launches (REQ-5). */
+export const QWEN_ISOLATION_UNSET_AUTH_ENV = [
+  'QWEN_API_KEY',
+  'QWEN_OAUTH_TOKEN',
+  'DASHSCOPE_API_KEY',
+  'BAILIAN_CODING_PLAN_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY'
+] as const
+
+function buildQwenUnsetAuthOverrides(
+  parentEnv: NodeJS.ProcessEnv = process.env
+): Record<string, undefined> {
+  const overrides: Record<string, undefined> = {}
+  const upperNames = new Set(QWEN_ISOLATION_UNSET_AUTH_ENV.map((name) => name.toUpperCase()))
+  for (const name of QWEN_ISOLATION_UNSET_AUTH_ENV) {
+    overrides[name] = undefined
+  }
+  for (const key of Object.keys(parentEnv)) {
+    if (upperNames.has(key.toUpperCase())) {
+      overrides[key] = undefined
+    }
+  }
+  return overrides
+}
+
 export const qwenCodeTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
+  supportsIsolation: true,
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    if (!ctx.isolated || !ctx.homeDir) return {}
+    const qwenDir = join(ctx.homeDir, '.qwen')
+    return {
+      ...buildQwenUnsetAuthOverrides(),
+      QWEN_HOME: qwenDir,
+      QWEN_RUNTIME_DIR: qwenDir
+    }
+  },
 
   installUrl: 'https://www.npmjs.com/package/@qwen-code/qwen-code',
 
   skillDirs: {
     project: ['.qwen/skills'],
-    global: (home) => [join(home, '.qwen', 'skills')]
+    global: (home, isolation) => [
+      join(isolation?.isolated && isolation.homeDir ? isolation.homeDir : home, '.qwen', 'skills')
+    ]
   },
 
   async isInstalled(): Promise<boolean> {
@@ -274,8 +346,8 @@ export const qwenCodeTool: CliTool = {
     return `@${relPath}`
   },
 
-  async scanSessions(projectPath: string): Promise<CliSession[]> {
-    const chatsDir = getChatsDir(projectPath)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
+    const chatsDir = getChatsDir(projectPath, isolation)
     if (!existsSync(chatsDir)) return []
 
     const sessions: CliSession[] = []
@@ -311,36 +383,92 @@ export const qwenCodeTool: CliTool = {
     return sessions.sort((a, b) => b.lastModified.getTime() - a.lastModified.getTime())
   },
 
-  watchForNewSessions(projectPath: string, onNew: (session: CliSession) => void): () => void {
-    const chatsDir = getChatsDir(projectPath)
+  watchForNewSessions(
+    projectPath: string,
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
+    const effectiveIsolation = resolveEffectiveQwenIsolation(projectPath, isolation)
+    const isolated = Boolean(effectiveIsolation?.isolated)
+    const chatsDir = getChatsDir(projectPath, effectiveIsolation)
 
-    if (!existsSync(chatsDir)) {
-      // Directory doesn't exist yet — nothing to watch
+    if (!existsSync(chatsDir) && !isolated) {
+      // Standard project: preserve existing no-op behavior when chatsDir does not exist yet
       return () => {}
     }
 
-    const known = new Set(readdirSync(chatsDir).filter((f) => f.endsWith('.jsonl')))
+    let stopped = false
+    let watcher: FSWatcher | null = null
+    let pollInterval: ReturnType<typeof setInterval> | null = null
+    const known = new Set<string>()
 
-    const watcher = fsWatch(chatsDir, { persistent: false }, (event, filename) => {
-      if (event !== 'rename' || !filename?.endsWith('.jsonl')) return
-      if (known.has(filename)) return
-
+    const emitFile = (filename: string) => {
+      if (stopped || !filename.endsWith('.jsonl') || known.has(filename)) return
       const filePath = join(chatsDir, filename)
       if (!existsSync(filePath)) return // deletion, not creation
 
       known.add(filename)
       const sessionId = filename.slice(0, -'.jsonl'.length)
       onNew({ sessionId, slug: TOOL_NAME, lastModified: new Date() })
-    })
+    }
 
-    return () => watcher.close()
+    const startWatcher = (snapshotExisting: boolean) => {
+      if (stopped || !existsSync(chatsDir)) return
+      try {
+        if (snapshotExisting) {
+          readdirSync(chatsDir)
+            .filter((f) => f.endsWith('.jsonl'))
+            .forEach((f) => known.add(f))
+        }
+
+        watcher = fsWatch(chatsDir, { persistent: false }, (event, filename) => {
+          if (event !== 'rename' || !filename) return
+          emitFile(filename)
+        })
+
+        if (!snapshotExisting) {
+          for (const filename of readdirSync(chatsDir)) {
+            emitFile(filename)
+          }
+        }
+      } catch {
+        // ignore watch errors
+      }
+    }
+
+    if (existsSync(chatsDir)) {
+      startWatcher(true)
+    } else {
+      // Isolated project fresh home: poll until chatsDir is created, then attach fs.watch
+      // and report any transcripts written before the watcher attached.
+      pollInterval = setInterval(() => {
+        if (stopped) {
+          if (pollInterval) clearInterval(pollInterval)
+          pollInterval = null
+          return
+        }
+        if (existsSync(chatsDir)) {
+          if (pollInterval) clearInterval(pollInterval)
+          pollInterval = null
+          startWatcher(false)
+        }
+      }, 500)
+      pollInterval.unref?.()
+    }
+
+    return () => {
+      stopped = true
+      if (pollInterval) clearInterval(pollInterval)
+      watcher?.close()
+    }
   },
 
   async getSessionPreview(
     projectPath: string,
-    sessionId: string
+    sessionId: string,
+    isolation?: ProjectIsolationContext
   ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-    const filePath = join(getChatsDir(projectPath), `${sessionId}.jsonl`)
+    const filePath = join(getChatsDir(projectPath, isolation), `${sessionId}.jsonl`)
     if (!existsSync(filePath)) return []
 
     const records = readJsonl(filePath).filter((r) => r.type === 'user' || r.type === 'assistant')
@@ -350,12 +478,20 @@ export const qwenCodeTool: CliTool = {
     }))
   },
 
-  getSessionFilePath(projectPath: string, sessionId: string): string | null {
-    return join(getChatsDir(projectPath), `${sessionId}.jsonl`)
+  getSessionFilePath(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): string | null {
+    return join(getChatsDir(projectPath, isolation), `${sessionId}.jsonl`)
   },
 
-  async getSessionHistory(projectPath: string, sessionId: string): Promise<HistoryEntry[]> {
-    const filePath = join(getChatsDir(projectPath), `${sessionId}.jsonl`)
+  async getSessionHistory(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<HistoryEntry[]> {
+    const filePath = join(getChatsDir(projectPath, isolation), `${sessionId}.jsonl`)
     if (!existsSync(filePath)) return []
     return readQwenSessionHistory(filePath)
   },
@@ -363,9 +499,10 @@ export const qwenCodeTool: CliTool = {
   subscribeToSessionHistory(
     projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void {
-    const filePath = join(getChatsDir(projectPath), `${sessionId}.jsonl`)
+    const filePath = join(getChatsDir(projectPath, isolation), `${sessionId}.jsonl`)
     if (!existsSync(filePath)) return () => {}
     return watchQwenSessionFile(filePath, onEntry)
   },
@@ -448,38 +585,45 @@ export const qwenCodeTool: CliTool = {
     return true
   },
 
-  async isLoggedIn(): Promise<boolean> {
-    return existsSync(OAUTH_CREDS_PATH)
+  async isLoggedIn(isolation?: ProjectIsolationContext): Promise<boolean> {
+    return existsSync(resolveOauthCredsPath(isolation))
   },
 
-  async getLoginIdentifier(): Promise<string | null> {
-    if (!existsSync(OAUTH_CREDS_PATH)) return null
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    if (!existsSync(resolveOauthCredsPath(isolation))) return null
     return 'Qwen Account'
   },
 
-  async exportCredentials(): Promise<Record<string, unknown> | null> {
-    if (!existsSync(OAUTH_CREDS_PATH)) return null
+  async exportCredentials(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null> {
+    const credsPath = resolveOauthCredsPath(isolation)
+    if (!existsSync(credsPath)) return null
     try {
-      return JSON.parse(readFileSync(OAUTH_CREDS_PATH, 'utf-8'))
+      return JSON.parse(readFileSync(credsPath, 'utf-8'))
     } catch {
       return null
     }
   },
 
-  async importCredentials(credentials: Record<string, unknown>): Promise<void> {
+  async importCredentials(
+    credentials: Record<string, unknown>,
+    isolation?: ProjectIsolationContext
+  ): Promise<void> {
+    const qwenDir = resolveQwenDir(isolation)
+    const credsPath = resolveOauthCredsPath(isolation)
     try {
-      mkdirSync(join(homedir(), '.qwen'), { recursive: true })
-      writeFileSync(OAUTH_CREDS_PATH, JSON.stringify(credentials, null, 2), 'utf-8')
+      mkdirSync(qwenDir, { recursive: true })
+      writeFileSync(credsPath, JSON.stringify(credentials, null, 2), 'utf-8')
     } catch (e) {
       cliLog(LOG_CH, `[credentials] failed to import: ${e}`)
       throw e
     }
   },
 
-  async clearCredentials(): Promise<void> {
-    if (existsSync(OAUTH_CREDS_PATH)) {
+  async clearCredentials(isolation?: ProjectIsolationContext): Promise<void> {
+    const credsPath = resolveOauthCredsPath(isolation)
+    if (existsSync(credsPath)) {
       try {
-        unlinkSync(OAUTH_CREDS_PATH)
+        unlinkSync(credsPath)
       } catch (e) {
         cliLog(LOG_CH, `[credentials] failed to clear: ${e}`)
       }

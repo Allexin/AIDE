@@ -31,7 +31,12 @@ import {
   watchCodexSessions
 } from './codexScanner'
 import { getCodexUsageInfo } from './codexUsage'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  buildBaseIsolationEnv,
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { codexHeadless } from '../../pipeline/headless/codexHeadless'
 import { cliLog } from './cliLogger'
 import { tuiReadyForInput } from './startupHealth'
@@ -40,14 +45,64 @@ const TOOL_ID = 'codex'
 const TOOL_NAME = 'Codex'
 const LOG_CH = 'Codex'
 const CODEX_HOME = join(homedir(), '.codex')
-const AUTH_JSON = join(CODEX_HOME, 'auth.json')
 
-function codexHomeDir(): string {
+export const CODEX_FILE_AUTH_OVERRIDE = "cli_auth_credentials_store='file'"
+
+/** Inherited host auth env vars stripped from isolated Codex launches and login checks (REQ-5). */
+export const CODEX_ISOLATION_UNSET_AUTH_ENV = [
+  'OPENAI_API_KEY',
+  'CODEX_API_KEY',
+  'AZURE_OPENAI_API_KEY'
+] as const
+
+function buildCodexUnsetAuthOverrides(
+  parentEnv: NodeJS.ProcessEnv = process.env
+): Record<string, undefined> {
+  const overrides: Record<string, undefined> = {}
+  const upperNames = new Set(CODEX_ISOLATION_UNSET_AUTH_ENV.map((name) => name.toUpperCase()))
+  for (const name of CODEX_ISOLATION_UNSET_AUTH_ENV) {
+    overrides[name] = undefined
+  }
+  for (const key of Object.keys(parentEnv)) {
+    if (upperNames.has(key.toUpperCase())) {
+      overrides[key] = undefined
+    }
+  }
+  return overrides
+}
+
+function resolveEffectiveCodexIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+function codexHomeDir(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.homeDir) {
+    return join(isolation.homeDir, '.codex')
+  }
   return process.env.CODEX_HOME?.trim() || CODEX_HOME
 }
 
-function codexConfigPath(): string {
-  return join(codexHomeDir(), 'config.toml')
+function codexConfigPath(isolation?: ProjectIsolationContext | null): string {
+  return join(codexHomeDir(isolation), 'config.toml')
+}
+
+function codexAuthDir(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.homeDir) {
+    return join(isolation.homeDir, '.codex')
+  }
+  return CODEX_HOME
+}
+
+function codexAuthPath(isolation?: ProjectIsolationContext | null): string {
+  return join(codexAuthDir(isolation), 'auth.json')
 }
 
 const signalByTab = new Map<string, (event: string) => void>()
@@ -60,8 +115,12 @@ function escapeTomlLiteral(value: string): string {
   return value.replace(/'/g, "''")
 }
 
-async function ensureProjectTrusted(projectPath: string): Promise<void> {
-  const configPath = codexConfigPath()
+async function ensureProjectTrusted(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<void> {
+  const effectiveIsolation = resolveEffectiveCodexIsolation(projectPath, isolation)
+  const configPath = codexConfigPath(effectiveIsolation)
   const key = normalizeProjectKey(projectPath)
   const header = `[projects.'${escapeTomlLiteral(key)}']`
   let content = ''
@@ -102,10 +161,11 @@ async function ensureProjectTrusted(projectPath: string): Promise<void> {
   writeFileSync(configPath, content.slice(0, blockStart) + updatedBlock + content.slice(blockEnd), 'utf-8')
 }
 
-function loadAuthJson(): Record<string, unknown> | null {
-  if (!existsSync(AUTH_JSON)) return null
+function loadAuthJson(isolation?: ProjectIsolationContext | null): Record<string, unknown> | null {
+  const authPath = codexAuthPath(isolation)
+  if (!existsSync(authPath)) return null
   try {
-    return JSON.parse(readFileSync(AUTH_JSON, 'utf-8')) as Record<string, unknown>
+    return JSON.parse(readFileSync(authPath, 'utf-8')) as Record<string, unknown>
   } catch (e) {
     cliLog(LOG_CH, `[auth] failed to read auth.json: ${e}`)
     return null
@@ -156,9 +216,33 @@ function hasUsableCredentials(auth: Record<string, unknown> | null): boolean {
   )
 }
 
-function getCodexLoginStatus(): Promise<string | null> {
+export function buildCodexLoginStatusOptions(
+  isolation?: ProjectIsolationContext | null,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): { args: string[]; env?: NodeJS.ProcessEnv } {
+  if (!isolation?.isolated) {
+    return { args: ['login', 'status'] }
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ...buildBaseIsolationEnv(isolation)
+  }
+  for (const key of Object.keys(buildCodexUnsetAuthOverrides(env))) {
+    delete env[key]
+  }
+  if (isolation.homeDir) {
+    env.CODEX_HOME = join(isolation.homeDir, '.codex')
+  }
+  return {
+    args: ['login', 'status', '-c', CODEX_FILE_AUTH_OVERRIDE],
+    env
+  }
+}
+
+function getCodexLoginStatus(isolation?: ProjectIsolationContext | null): Promise<string | null> {
+  const { args, env } = buildCodexLoginStatusOptions(isolation)
   return new Promise((resolve) => {
-    execFile('codex', ['login', 'status'], { timeout: 5000 }, (err, stdout) => {
+    execFile('codex', args, { timeout: 5000, ...(env ? { env } : {}) }, (err, stdout) => {
       if (err) {
         resolve(null)
         return
@@ -192,6 +276,16 @@ function isNoDaemon(): boolean {
 
 function noDaemonArg(): string {
   return isNoDaemon() ? ' --no-daemon' : ''
+}
+
+export function codexIsolationExtraArgs(
+  ctx: ProjectIsolationContext,
+  platform: NodeJS.Platform = process.platform,
+  noDaemonAlreadyEnabled: boolean = isNoDaemon()
+): string {
+  if (!ctx.isolated) return ''
+  const noDaemon = noDaemonAlreadyEnabled ? '' : ' --no-daemon'
+  return `${noDaemon} -c ${shellLiteral(CODEX_FILE_AUTH_OVERRIDE, platform)}`
 }
 
 function isCodexBusyTitle(title: string): boolean {
@@ -272,13 +366,33 @@ export function codexLaunchArgs(servers: LaunchMcpServer[], platform: NodeJS.Pla
 export const codexTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
+  supportsIsolation: true,
   headless: codexHeadless,
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    if (!ctx.isolated || !ctx.homeDir) return {}
+    return {
+      ...buildCodexUnsetAuthOverrides(),
+      CODEX_HOME: join(ctx.homeDir, '.codex')
+    }
+  },
+
+  getIsolationExtraArgs(ctx: ProjectIsolationContext): string {
+    return codexIsolationExtraArgs(ctx)
+  },
 
   installUrl: 'https://github.com/openai/codex',
 
   skillDirs: {
     project: ['.codex/skills'],
-    global: (home) => [join(process.env.CODEX_HOME?.trim() || join(home, '.codex'), 'skills')]
+    global: (home, isolation) => [
+      join(
+        isolation?.isolated && isolation.homeDir
+          ? join(isolation.homeDir, '.codex')
+          : process.env.CODEX_HOME?.trim() || join(home, '.codex'),
+        'skills'
+      )
+    ]
   },
 
   // ── Install check ───────────────────────────────────────────────────────────
@@ -305,7 +419,12 @@ export const codexTool: CliTool = {
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
     if (ctx.mcpServers.length === 0) return {}
     let servers = ctx.mcpServers
-    const conflicts = findConflictingCodexStdioMcp(codexConfigPath(), ctx.projectPath, servers.map((s) => s.name))
+    const effectiveIsolation = resolveEffectiveCodexIsolation(ctx.projectPath, ctx.isolation)
+    const conflicts = findConflictingCodexStdioMcp(
+      codexConfigPath(effectiveIsolation),
+      ctx.projectPath,
+      servers.map((s) => s.name)
+    )
     if (conflicts.length > 0) {
       const blocked = new Set(conflicts.map((c) => c.serverName))
       for (const conflict of conflicts) {
@@ -357,10 +476,11 @@ export const codexTool: CliTool = {
 
   // ── Project setup ─────────────────────────────────────────────────────────
 
-  async prepareProject(projectPath: string): Promise<void> {
-    await ensureProjectTrusted(projectPath)
+  async prepareProject(projectPath: string, isolation?: ProjectIsolationContext): Promise<void> {
+    const effectiveIsolation = resolveEffectiveCodexIsolation(projectPath, isolation)
+    await ensureProjectTrusted(projectPath, effectiveIsolation)
     if (aideMcpEnabled(codexTool)) {
-      const configPath = codexConfigPath()
+      const configPath = codexConfigPath(effectiveIsolation)
       try {
         const removed = cleanupLegacyCodexAideMcpFile(configPath)
         if (removed.length > 0) {
@@ -407,27 +527,40 @@ export const codexTool: CliTool = {
     }, isolation)
   },
 
-  async getSessionPreview(projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-    const filePath = await findCodexSessionFile(projectPath, sessionId)
+  async getSessionPreview(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
+    const filePath = await findCodexSessionFile(projectPath, sessionId, isolation)
     return filePath ? readCodexSessionPreview(filePath) : []
   },
 
-  async getSessionHistory(projectPath: string, sessionId: string): Promise<HistoryEntry[]> {
-    const filePath = await findCodexSessionFile(projectPath, sessionId)
+  async getSessionHistory(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<HistoryEntry[]> {
+    const filePath = await findCodexSessionFile(projectPath, sessionId, isolation)
     return filePath ? readCodexSessionHistory(filePath) : []
   },
 
   subscribeToSessionHistory(
     projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void {
-    const filePath = findCodexSessionFileSync(projectPath, sessionId)
+    const filePath = findCodexSessionFileSync(projectPath, sessionId, isolation)
     return filePath ? watchCodexSessionFile(filePath, onEntry) : () => {}
   },
 
-  getSessionFilePath(projectPath: string, sessionId: string): string | null {
-    return findCodexSessionFileSync(projectPath, sessionId)
+  getSessionFilePath(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): string | null {
+    return findCodexSessionFileSync(projectPath, sessionId, isolation)
   },
 
   parseThinkingBlocks(line: string): string[] {
@@ -555,41 +688,44 @@ export const codexTool: CliTool = {
     return isNoDaemon()
   },
 
-  async isLoggedIn(): Promise<boolean> {
-    if (hasUsableCredentials(loadAuthJson())) return true
-    const status = await getCodexLoginStatus()
+  async isLoggedIn(isolation?: ProjectIsolationContext): Promise<boolean> {
+    if (hasUsableCredentials(loadAuthJson(isolation))) return true
+    const status = await getCodexLoginStatus(isolation)
     return !!status && /^logged in\b/i.test(status)
   },
 
-  async getLoginIdentifier(): Promise<string | null> {
-    const auth = loadAuthJson()
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    const auth = loadAuthJson(isolation)
     const identifier = auth ? getAuthIdentifier(auth) : null
     if (identifier) return identifier
 
-    const status = await getCodexLoginStatus()
+    const status = await getCodexLoginStatus(isolation)
     const match = /^logged in using\s+(.+)$/i.exec(status ?? '')
     return match ? match[1].trim() : null
   },
 
-  async exportCredentials(): Promise<Record<string, unknown> | null> {
-    const auth = loadAuthJson()
+  async exportCredentials(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null> {
+    const auth = loadAuthJson(isolation)
     if (!hasUsableCredentials(auth)) return null
     return { authJson: auth }
   },
 
-  async importCredentials(credentials: Record<string, unknown>): Promise<void> {
+  async importCredentials(credentials: Record<string, unknown>, isolation?: ProjectIsolationContext): Promise<void> {
     const auth = credentials.authJson
     if (!auth || typeof auth !== 'object') return
-    await stopCodexDaemon()
-    mkdirSync(CODEX_HOME, { recursive: true })
-    writeFileSync(AUTH_JSON, JSON.stringify(auth, null, 2), 'utf-8')
+    if (!isolation?.isolated) await stopCodexDaemon()
+    const authDir = codexAuthDir(isolation)
+    const authPath = codexAuthPath(isolation)
+    mkdirSync(authDir, { recursive: true })
+    writeFileSync(authPath, JSON.stringify(auth, null, 2), 'utf-8')
   },
 
-  async clearCredentials(): Promise<void> {
-    if (!existsSync(AUTH_JSON)) return
-    await stopCodexDaemon()
+  async clearCredentials(isolation?: ProjectIsolationContext): Promise<void> {
+    const authPath = codexAuthPath(isolation)
+    if (!existsSync(authPath)) return
+    if (!isolation?.isolated) await stopCodexDaemon()
     try {
-      unlinkSync(AUTH_JSON)
+      unlinkSync(authPath)
     } catch (e) {
       cliLog(LOG_CH, `[auth] failed to clear auth.json: ${e}`)
     }

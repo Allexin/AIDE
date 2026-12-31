@@ -3,7 +3,11 @@ import { stat as fsStat, readFile, open } from 'fs/promises'
 import { join } from 'path'
 import { homedir } from 'os'
 import { getCachedMeta, setCachedMeta, pruneCache, resolveSessionMetaCachePath } from './sessionMetaCache'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { claudeToolView } from './toolViews'
 
@@ -25,8 +29,28 @@ export function encodeProjectPath(projectPath: string): string {
     .replace(/[^A-Za-z0-9-]/g, '-') // any non-alphanumeric char (spaces, underscores, etc.) → -
 }
 
-export function getSessionsDir(projectPath: string): string {
-  return join(homedir(), '.claude', 'projects', encodeProjectPath(projectPath))
+function resolveEffectiveClaudeIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+export function getSessionsDir(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  const effectiveIsolation = resolveEffectiveClaudeIsolation(projectPath, isolation)
+  const baseHome =
+    effectiveIsolation?.isolated && effectiveIsolation.homeDir
+      ? effectiveIsolation.homeDir
+      : homedir()
+  return join(baseHome, '.claude', 'projects', encodeProjectPath(projectPath))
 }
 
 /** Bytes read from each end of a transcript when listing sessions. */
@@ -139,9 +163,10 @@ export async function scanSessions(
   projectPath: string,
   isolation?: ProjectIsolationContext | null
 ): Promise<DiskSession[]> {
-  const sessionsDir = getSessionsDir(projectPath)
+  const effectiveIsolation = resolveEffectiveClaudeIsolation(projectPath, isolation)
+  const sessionsDir = getSessionsDir(projectPath, effectiveIsolation)
   if (!existsSync(sessionsDir)) return []
-  const cacheFilePath = resolveSessionMetaCachePath(projectPath, isolation)
+  const cacheFilePath = resolveSessionMetaCachePath(projectPath, effectiveIsolation)
 
   let jsonlFiles: string[]
   try {
@@ -350,19 +375,23 @@ export async function readSessionHistory(sessionsDir: string, sessionId: string)
  */
 export function watchSessionsDir(
   sessionsDir: string,
-  onNewFile: (sessionId: string) => void
+  onNewFile: (sessionId: string) => void,
+  options?: { emitInitialWhenCreated?: boolean }
 ): () => void {
+  const emitInitialWhenCreated = options?.emitInitialWhenCreated === true
   let stopped = false
   let watcher: FSWatcher | null = null
   const knownFiles = new Set<string>()
 
-  const startWatcher = () => {
+  const startWatcher = (snapshotExisting: boolean) => {
     if (stopped || !existsSync(sessionsDir)) return
     try {
-      // Snapshot existing files so we only report genuinely new ones
-      readdirSync(sessionsDir)
-        .filter((e) => e.endsWith('.jsonl'))
-        .forEach((f) => knownFiles.add(f))
+      if (snapshotExisting) {
+        // Snapshot existing files so we only report genuinely new ones
+        readdirSync(sessionsDir)
+          .filter((e) => e.endsWith('.jsonl'))
+          .forEach((f) => knownFiles.add(f))
+      }
 
       watcher = watch(sessionsDir, (_event, filename) => {
         if (stopped || !filename || !filename.endsWith('.jsonl')) return
@@ -372,11 +401,19 @@ export function watchSessionsDir(
           onNewFile(filename.slice(0, -6)) // remove .jsonl (6 chars)
         }
       })
+
+      if (!snapshotExisting) {
+        for (const filename of readdirSync(sessionsDir)) {
+          if (stopped || !filename.endsWith('.jsonl') || knownFiles.has(filename)) continue
+          knownFiles.add(filename)
+          onNewFile(filename.slice(0, -6))
+        }
+      }
     } catch {}
   }
 
   if (existsSync(sessionsDir)) {
-    startWatcher()
+    startWatcher(true)
     return () => {
       stopped = true
       watcher?.close()
@@ -392,9 +429,10 @@ export function watchSessionsDir(
     }
     if (existsSync(sessionsDir)) {
       clearInterval(interval)
-      startWatcher()
+      startWatcher(!emitInitialWhenCreated)
     }
   }, 500)
+  interval.unref?.()
 
   return () => {
     stopped = true

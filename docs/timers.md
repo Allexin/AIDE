@@ -52,7 +52,7 @@ correctness.
 
 - Session scanners poll every 2–5 s alongside their watchers.
 - Waiting for a directory or file that does not exist yet (`claudeCodeScanner`,
-  `cursorAgentScanner`, `openCodeScanner`, `thinkingWatcher`) — `fs.watch` cannot watch a
+  `cursorAgentScanner`, `openCodeScanner`, `qwenCode` when isolated, `thinkingWatcher`) — `fs.watch` cannot watch a
   path that is not there. Watching the parent instead would remove this; low priority.
 
 ## Periodic work

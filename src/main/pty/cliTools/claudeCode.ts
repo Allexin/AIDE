@@ -1,11 +1,15 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, renameSync, watch, openSync, fstatSync, readSync, closeSync } from 'fs'
 import type { FSWatcher } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import type { CliTool, CliSession, CompactionSource, SettingsField, UsageInfo, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import type { HookBinding } from '../../hooks/hookServer'
 import { tabActivity } from '../tabActivity'
 import { removeLaunchPath, shellLiteral, tabLaunchPath, writeLaunchFile } from './launchFiles'
@@ -38,7 +42,38 @@ const signalByTab = new Map<string, (event: string) => void>()
 /** Last PreCompact trigger observed per tab so the following SessionStart(source="compact") knows manual vs auto. */
 const pendingCompactTriggerByTab = new Map<string, CompactionSource>()
 
-const CLAUDE_JSON = join(homedir(), '.claude.json')
+function resolveEffectiveClaudeIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+function resolveClaudePaths(isolation?: ProjectIsolationContext | null): {
+  claudeDir: string
+  claudeJsonPath: string
+  credentialsJsonPath: string
+} {
+  if (isolation?.isolated && isolation.homeDir) {
+    const claudeDir = join(isolation.homeDir, '.claude')
+    return {
+      claudeDir,
+      claudeJsonPath: join(claudeDir, '.claude.json'),
+      credentialsJsonPath: join(claudeDir, '.credentials.json')
+    }
+  }
+  const claudeDir = join(homedir(), '.claude')
+  return {
+    claudeDir,
+    claudeJsonPath: join(homedir(), '.claude.json'),
+    credentialsJsonPath: join(claudeDir, '.credentials.json')
+  }
+}
 
 /** Normalise a project path to the key format Claude uses in ~/.claude.json.
  *  Windows: backslashes → forward slashes. E.g. E:\Projects\X → E:/Projects/X
@@ -47,16 +82,22 @@ function normaliseProjectKey(projectPath: string): string {
   return projectPath.replace(/\\/g, '/')
 }
 
-/** Ensure ~/.claude.json marks the project as trusted so Claude Code
- *  doesn't show the "Do you trust files in this folder?" prompt.
+/** Ensure ~/.claude.json (or CLAUDE_CONFIG_DIR/.claude.json when isolated) marks
+ *  the project as trusted so Claude Code doesn't show the
+ *  "Do you trust files in this folder?" prompt.
  */
-async function ensureProjectTrusted(projectPath: string): Promise<void> {
+async function ensureProjectTrusted(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<void> {
+  const effectiveIsolation = resolveEffectiveClaudeIsolation(projectPath, isolation)
+  const { claudeJsonPath } = resolveClaudePaths(effectiveIsolation)
   const key = normaliseProjectKey(projectPath)
 
   let root: Record<string, unknown> = {}
-  if (existsSync(CLAUDE_JSON)) {
+  if (existsSync(claudeJsonPath)) {
     try {
-      root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+      root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
     } catch {
       // corrupt file — leave root as empty object, will be merged below
     }
@@ -78,14 +119,12 @@ async function ensureProjectTrusted(projectPath: string): Promise<void> {
   }
 
   root.projects = projects
-  writeFileSync(CLAUDE_JSON, JSON.stringify(root, null, 2), 'utf-8')
+  mkdirSync(dirname(claudeJsonPath), { recursive: true })
+  writeFileSync(claudeJsonPath, JSON.stringify(root, null, 2), 'utf-8')
 }
 
 /** Keys from ~/.claude.json that constitute auth credentials. */
 const CREDENTIAL_KEYS = ['oauthAccount', 'userID'] as const
-
-/** Path to the separate credentials file (access/refresh tokens). */
-const CREDENTIALS_JSON = join(homedir(), '.claude', '.credentials.json')
 
 const TOOL_ID = 'claude-code'
 
@@ -151,13 +190,14 @@ function resolveSavedClaudeAccountId(identifier: string | null): string | null {
 }
 
 function syncActiveClaudeCredentials(accountId: string, identifier: string): void {
+  const { claudeJsonPath, credentialsJsonPath } = resolveClaudePaths()
   const saved = listAccounts(TOOL_ID).find((account) => account.id === accountId)
-  if (!saved || saved.identifier !== identifier || !existsSync(CREDENTIALS_JSON) || !existsSync(CLAUDE_JSON)) return
+  if (!saved || saved.identifier !== identifier || !existsSync(credentialsJsonPath) || !existsSync(claudeJsonPath)) return
   try {
-    const root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8')) as Record<string, unknown>
+    const root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8')) as Record<string, unknown>
     const oauthAccount = root.oauthAccount as Record<string, unknown> | undefined
     if (oauthAccount?.emailAddress !== identifier) return
-    const liveCredentials = JSON.parse(readFileSync(CREDENTIALS_JSON, 'utf-8')) as Record<string, unknown>
+    const liveCredentials = JSON.parse(readFileSync(credentialsJsonPath, 'utf-8')) as Record<string, unknown>
     const savedSnapshot = saved.credentials._credentialsJson as Record<string, unknown> | undefined
     const liveOauth = liveCredentials.claudeAiOauth as Record<string, unknown> | undefined
     const savedOauth = savedSnapshot?.claudeAiOauth as Record<string, unknown> | undefined
@@ -193,16 +233,52 @@ export function claudeMcpConfig(servers: LaunchMcpServer[]): string {
   return JSON.stringify({ mcpServers }, null, 2)
 }
 
+/** Inherited host auth env vars stripped from isolated Claude Code launches (REQ-5). */
+export const CLAUDE_ISOLATION_UNSET_AUTH_ENV = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_FOUNDRY_API_KEY'
+] as const
+
+function buildUnsetAuthOverrides(
+  names: readonly string[],
+  parentEnv: NodeJS.ProcessEnv = process.env
+): Record<string, undefined> {
+  const overrides: Record<string, undefined> = {}
+  const upperNames = new Set(names.map((name) => name.toUpperCase()))
+  for (const name of names) {
+    overrides[name] = undefined
+  }
+  for (const key of Object.keys(parentEnv)) {
+    if (upperNames.has(key.toUpperCase())) {
+      overrides[key] = undefined
+    }
+  }
+  return overrides
+}
+
 export const claudeCodeTool: CliTool = {
   id: 'claude-code',
   name: TOOL_NAME,
+  supportsIsolation: true,
   headless: claudeHeadless,
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    if (!ctx.isolated || !ctx.homeDir) return {}
+    return {
+      ...buildUnsetAuthOverrides(CLAUDE_ISOLATION_UNSET_AUTH_ENV),
+      CLAUDE_CONFIG_DIR: join(ctx.homeDir, '.claude')
+    }
+  },
 
   installUrl: 'https://claude.ai/download',
 
   skillDirs: {
     project: ['.claude/skills'],
-    global: (home) => [join(home, '.claude', 'skills')]
+    global: (home, isolation) => [
+      join(isolation?.isolated && isolation.homeDir ? isolation.homeDir : home, '.claude', 'skills')
+    ]
   },
 
   async isInstalled(): Promise<boolean> {
@@ -272,8 +348,8 @@ export const claudeCodeTool: CliTool = {
     return env ? { args, env } : { args }
   },
 
-  async prepareProject(projectPath: string): Promise<void> {
-    await ensureProjectTrusted(projectPath)
+  async prepareProject(projectPath: string, isolation?: ProjectIsolationContext): Promise<void> {
+    await ensureProjectTrusted(projectPath, isolation)
   },
 
   async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
@@ -347,39 +423,42 @@ export const claudeCodeTool: CliTool = {
     return false
   },
 
-  async isLoggedIn(): Promise<boolean> {
-    if (!existsSync(CLAUDE_JSON)) return false
+  async isLoggedIn(isolation?: ProjectIsolationContext): Promise<boolean> {
+    const { claudeJsonPath } = resolveClaudePaths(isolation)
+    if (!existsSync(claudeJsonPath)) return false
     try {
-      const root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+      const root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
       return !!(root.oauthAccount && root.oauthAccount.emailAddress)
     } catch {
       return false
     }
   },
 
-  async getLoginIdentifier(): Promise<string | null> {
-    if (!existsSync(CLAUDE_JSON)) return null
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    const { claudeJsonPath } = resolveClaudePaths(isolation)
+    if (!existsSync(claudeJsonPath)) return null
     try {
-      const root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+      const root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
       return root.oauthAccount?.emailAddress ?? null
     } catch {
       return null
     }
   },
 
-  async exportCredentials(): Promise<Record<string, unknown> | null> {
-    if (!existsSync(CLAUDE_JSON)) return null
+  async exportCredentials(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null> {
+    const { claudeJsonPath, credentialsJsonPath } = resolveClaudePaths(isolation)
+    if (!existsSync(claudeJsonPath)) return null
     try {
-      const root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+      const root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
       if (!root.oauthAccount) return null
       const creds: Record<string, unknown> = {}
       for (const key of CREDENTIAL_KEYS) {
         if (root[key] !== undefined) creds[key] = root[key]
       }
-      // Also export access/refresh tokens from ~/.claude/.credentials.json
-      if (existsSync(CREDENTIALS_JSON)) {
+      // Also export access/refresh tokens from ~/.claude/.credentials.json (or isolated CLAUDE_CONFIG_DIR)
+      if (existsSync(credentialsJsonPath)) {
         try {
-          creds._credentialsJson = JSON.parse(readFileSync(CREDENTIALS_JSON, 'utf-8'))
+          creds._credentialsJson = JSON.parse(readFileSync(credentialsJsonPath, 'utf-8'))
         } catch { /* ignore */ }
       }
       return creds
@@ -388,12 +467,13 @@ export const claudeCodeTool: CliTool = {
     }
   },
 
-  async importCredentials(credentials: Record<string, unknown>): Promise<void> {
-    usageSuppressed = true
+  async importCredentials(credentials: Record<string, unknown>, isolation?: ProjectIsolationContext): Promise<void> {
+    const { claudeDir, claudeJsonPath, credentialsJsonPath } = resolveClaudePaths(isolation)
+    if (!isolation?.isolated) usageSuppressed = true
     let root: Record<string, unknown> = {}
-    if (existsSync(CLAUDE_JSON)) {
+    if (existsSync(claudeJsonPath)) {
       try {
-        root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+        root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
       } catch {
         // start fresh
       }
@@ -403,37 +483,35 @@ export const claudeCodeTool: CliTool = {
         root[key] = credentials[key]
       }
     }
-    writeFileSync(CLAUDE_JSON, JSON.stringify(root, null, 2), 'utf-8')
+    mkdirSync(dirname(claudeJsonPath), { recursive: true })
+    writeFileSync(claudeJsonPath, JSON.stringify(root, null, 2), 'utf-8')
 
-    // Restore access/refresh tokens to ~/.claude/.credentials.json
+    // Restore access/refresh tokens to .credentials.json
     if (credentials._credentialsJson) {
-      const dir = join(homedir(), '.claude')
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(CREDENTIALS_JSON, JSON.stringify(credentials._credentialsJson, null, 2), 'utf-8')
+      mkdirSync(claudeDir, { recursive: true })
+      writeFileSync(credentialsJsonPath, JSON.stringify(credentials._credentialsJson, null, 2), 'utf-8')
     }
   },
 
-  async clearCredentials(): Promise<void> {
-    // Remove auth keys from ~/.claude.json (keep other settings intact)
-    if (existsSync(CLAUDE_JSON)) {
+  async clearCredentials(isolation?: ProjectIsolationContext): Promise<void> {
+    const { claudeJsonPath, credentialsJsonPath } = resolveClaudePaths(isolation)
+    // Remove auth keys from .claude.json (keep other settings intact)
+    if (existsSync(claudeJsonPath)) {
       try {
-        const root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+        const root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
         for (const key of CREDENTIAL_KEYS) delete root[key]
-        writeFileSync(CLAUDE_JSON, JSON.stringify(root, null, 2), 'utf-8')
+        writeFileSync(claudeJsonPath, JSON.stringify(root, null, 2), 'utf-8')
       } catch { /* ignore */ }
     }
     // Remove the tokens file entirely
-    if (existsSync(CREDENTIALS_JSON)) {
-      try { unlinkSync(CREDENTIALS_JSON) } catch { /* ignore */ }
+    if (existsSync(credentialsJsonPath)) {
+      try { unlinkSync(credentialsJsonPath) } catch { /* ignore */ }
     }
   },
 
   async getUsageInfo(cacheMaxAgeMs = 20 * 60_000, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {
     const isolated = Boolean(isolation?.isolated)
-    const homeBase = isolated && isolation?.homeDir ? isolation.homeDir : homedir()
-    const claudeDir = join(homeBase, '.claude')
-    const claudeJsonPath = isolated ? join(homeBase, '.claude.json') : CLAUDE_JSON
-    const credsPath = join(claudeDir, '.credentials.json')
+    const { claudeJsonPath, credentialsJsonPath: credsPath } = resolveClaudePaths(isolation)
     const cachePath =
       isolated && isolation?.usageCacheDir
         ? join(isolation.usageCacheDir, 'claude-usage.json')
@@ -687,20 +765,25 @@ export const claudeCodeTool: CliTool = {
     removeLaunchPath(mcpPath)
   },
 
-  getSessionPreview(projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-    return Promise.resolve(readSessionPreview(getSessionsDir(projectPath), sessionId))
+  getSessionPreview(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
+    return Promise.resolve(readSessionPreview(getSessionsDir(projectPath, isolation), sessionId))
   },
 
-  getSessionHistory(projectPath: string, sessionId: string) {
-    return readSessionHistory(getSessionsDir(projectPath), sessionId)
+  getSessionHistory(projectPath: string, sessionId: string, isolation?: ProjectIsolationContext) {
+    return readSessionHistory(getSessionsDir(projectPath, isolation), sessionId)
   },
 
   subscribeToSessionHistory(
     projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void {
-    const filePath = join(getSessionsDir(projectPath), `${sessionId}.jsonl`)
+    const filePath = join(getSessionsDir(projectPath, isolation), `${sessionId}.jsonl`)
     if (!existsSync(filePath)) return () => {}
 
     let stopped = false
@@ -755,8 +838,12 @@ export const claudeCodeTool: CliTool = {
     }
   },
 
-  getSessionFilePath(projectPath: string, sessionId: string): string {
-    return join(getSessionsDir(projectPath), `${sessionId}.jsonl`)
+  getSessionFilePath(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): string {
+    return join(getSessionsDir(projectPath, isolation), `${sessionId}.jsonl`)
   },
 
   contextInsert(relPath: string): string {
@@ -793,14 +880,23 @@ export const claudeCodeTool: CliTool = {
     }
   },
 
-  watchForNewSessions(projectPath: string, onNew: (session: CliSession) => void): () => void {
-    const sessionsDir = getSessionsDir(projectPath)
-    return watchSessionsDir(sessionsDir, (sessionId: string) => {
-      onNew({
-        sessionId,
-        slug: TOOL_NAME,
-        lastModified: new Date()
-      })
-    })
+  watchForNewSessions(
+    projectPath: string,
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
+    const effectiveIsolation = resolveEffectiveClaudeIsolation(projectPath, isolation)
+    const sessionsDir = getSessionsDir(projectPath, effectiveIsolation)
+    return watchSessionsDir(
+      sessionsDir,
+      (sessionId: string) => {
+        onNew({
+          sessionId,
+          slug: TOOL_NAME,
+          lastModified: new Date()
+        })
+      },
+      { emitInitialWhenCreated: Boolean(effectiveIsolation?.isolated) }
+    )
   }
 }

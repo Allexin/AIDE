@@ -1,6 +1,6 @@
 # Project Trust Prompt & Full Isolated Environment Specification
 
-Status: In progress (Slice 1 implemented: §1 `isolation-core`, §3.1 `trust-open-flow`, §3.2/§4/§5 `aide-host-silence-and-guards`; rolling-horizon spec)
+Status: In progress (Slice 1 implemented: §1 `isolation-core`, §3.1 `trust-open-flow`, §3.2/§4/§5 `aide-host-silence-and-guards`; Slice 2 part 1 implemented: §2 `claude-code`, `codex`, `qwen-code` defense-in-depth; rolling-horizon spec)
 
 ## Goal
 

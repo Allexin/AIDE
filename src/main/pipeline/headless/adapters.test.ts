@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import type { HistoryEntry } from '../../pty/cliTools/types'
+import { resolveProjectIsolationContext } from '../../config/projectIsolation'
 import { buildClaudeArgs, claudeHeadless } from './claudeHeadless'
-import { buildCodexArgs, codexHeadless, MAX_PROMPT_CHARS, parseCodexDefaults, unwrapShellCommand } from './codexHeadless'
+import { buildCodexArgs, codexHeadless, MAX_PROMPT_CHARS, parseCodexDefaults, readCodexDefaults, unwrapShellCommand } from './codexHeadless'
 import type { HeadlessCapability, HeadlessRunOptions } from './types'
 import { classifyFailure } from './common'
 
@@ -126,6 +127,38 @@ describe('codex headless adapter', () => {
     const write = buildCodexArgs({ ...options([]), permissions: 'write' }, { schema: null, lastMessage: '/m.txt' })
     expect(readOnly.includes("windows.sandbox='elevated'")).toBe(process.platform === 'win32')
     expect(write).not.toContain("windows.sandbox='elevated'")
+  })
+
+  it('adds cli_auth_credentials_store=file and reads isolated defaults only when isolated', () => {
+    const projDir = mkdtempSync(join(tmpdir(), 'aide-codex-headless-iso-'))
+    runDirs.push(projDir)
+    const isoCtx = resolveProjectIsolationContext(projDir, { isolated: true })
+    const stdCtx = resolveProjectIsolationContext(projDir, { isolated: false })
+    const files = { schema: null, lastMessage: '/m.txt' }
+
+    const isoFresh = buildCodexArgs({ ...options([]), isolation: isoCtx }, files)
+    const isoResume = buildCodexArgs({ ...options([]), resumeSessionId: 'thread-7', isolation: isoCtx }, files)
+    const stdFresh = buildCodexArgs({ ...options([]), isolation: stdCtx }, files)
+    const bareFresh = buildCodexArgs(options([]), files)
+
+    const hasFileStore = (args: string[]): boolean => {
+      const idx = args.indexOf("cli_auth_credentials_store='file'")
+      return idx > 0 && args[idx - 1] === '-c'
+    }
+    expect(hasFileStore(isoFresh)).toBe(true)
+    expect(hasFileStore(isoResume)).toBe(true)
+    expect(hasFileStore(stdFresh)).toBe(false)
+    expect(hasFileStore(bareFresh)).toBe(false)
+
+    // readCodexDefaults prefers isolated CODEX_HOME over host CODEX_HOME
+    const hostCodexDir = mkdtempSync(join(tmpdir(), 'aide-codex-host-defaults-'))
+    runDirs.push(hostCodexDir)
+    writeFileSync(join(hostCodexDir, 'config.toml'), 'model = "host-model"\nmodel_reasoning_effort = "low"\n', 'utf8')
+    mkdirSync(join(isoCtx.homeDir, '.codex'), { recursive: true })
+    writeFileSync(join(isoCtx.homeDir, '.codex', 'config.toml'), 'model = "iso-model"\nmodel_reasoning_effort = "high"\n', 'utf8')
+
+    expect(readCodexDefaults({ CODEX_HOME: hostCodexDir }, isoCtx)).toEqual({ model: 'iso-model', effort: 'high' })
+    expect(readCodexDefaults({ CODEX_HOME: hostCodexDir }, stdCtx)).toEqual({ model: 'host-model', effort: 'low' })
   })
 
   it('unwraps PowerShell command wrappers for display', () => {

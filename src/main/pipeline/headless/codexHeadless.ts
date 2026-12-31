@@ -4,6 +4,7 @@ import { homedir } from 'os'
 import { runProcess } from '../processRunner'
 import { classifyFailure, isClassifiedFailure, failedRun, parseJsonLine, processError, resolveExecutable } from './common'
 import type { HistoryEntry } from '../../pty/cliTools/types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import type { HeadlessCapability, HeadlessResult, HeadlessRunOptions, HeadlessRun } from './types'
 
 /**
@@ -47,8 +48,15 @@ export function parseCodexDefaults(toml: string): CodexDefaults {
   return { model: value('model'), effort: value('model_reasoning_effort') }
 }
 
-export function readCodexDefaults(env: NodeJS.ProcessEnv): CodexDefaults {
-  const path = join(env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml')
+export function readCodexDefaults(
+  env: NodeJS.ProcessEnv,
+  isolation?: ProjectIsolationContext
+): CodexDefaults {
+  const codexHome =
+    isolation?.isolated && isolation.homeDir
+      ? join(isolation.homeDir, '.codex')
+      : env.CODEX_HOME || join(homedir(), '.codex')
+  const path = join(codexHome, 'config.toml')
   try { return existsSync(path) ? parseCodexDefaults(readFileSync(path, 'utf8')) : {} } catch { return {} }
 }
 
@@ -60,6 +68,7 @@ export function buildCodexArgs(options: HeadlessRunOptions, files: { schema: str
   const args = ['exec']
   if (options.resumeSessionId) args.push('resume')
   args.push('--json', '--skip-git-repo-check', '--ignore-user-config')
+  if (options.isolation?.isolated) args.push('-c', "cli_auth_credentials_store='file'")
   if (!options.resumeSessionId) args.push('--color', 'never', '--cd', options.cwd)
   const model = options.model ?? defaults.model
   if (model) args.push('--model', model)
@@ -160,7 +169,7 @@ export const codexHeadless: HeadlessCapability = {
 
     const handle = runProcess({
       command: executable.command,
-      args: [...(executable.args ?? []), ...buildCodexArgs(options, files, readCodexDefaults(options.env))],
+      args: [...(executable.args ?? []), ...buildCodexArgs(options, files, readCodexDefaults(options.env, options.isolation))],
       cwd: options.cwd,
       env: options.env,
       stdin: prompt,
