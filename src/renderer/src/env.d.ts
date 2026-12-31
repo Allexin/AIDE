@@ -242,6 +242,7 @@ interface EditorAPI {
   terminalResize: (tabId: string, cols: number, rows: number) => void
   terminalCloseTab: (tabId: string) => void
   terminalOpenLink: (target: string) => Promise<OpenTerminalLinkResult>
+  terminalReadClipboard: () => { text: string; hasImage: boolean }
   terminalOpenSessionPicker: () => void
   terminalOpenHistory: (sessionId: string, toolId: string, sessionTitle: string) => void
   onTerminalData: (cb: (tabId: string, data: string) => void) => () => void

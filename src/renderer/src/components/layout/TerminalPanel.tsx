@@ -5,10 +5,14 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import {
   extractTerminalToken,
-  isSameToken,
   oscRangeToToken,
   type TerminalToken
 } from './terminalToken'
+import {
+  applyCtrlHoverToken,
+  classifyTerminalShortcut,
+  clearCtrlHoverState
+} from './terminalShortcuts'
 import { usePanelStore } from '../../store/usePanelStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
@@ -116,6 +120,7 @@ function buildWheelReport(state: MouseTrackingState, up: boolean, col: number, r
 
 interface TerminalTabProps {
   tabId: string
+  toolId: string
   isActive: boolean
   isLocked: boolean
   onMount: (tabId: string, fit: FitFn) => void
@@ -123,10 +128,11 @@ interface TerminalTabProps {
   onAttention: (tabId: string) => void
 }
 
-function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttention }: TerminalTabProps): React.ReactElement {
+function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, onAttention }: TerminalTabProps): React.ReactElement {
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
+  const toolIdRef = useRef(toolId)
   const isLockedRef = useRef(isLocked)
   // Tracks the foreground app's mouse-tracking state so the wheel can be forwarded
   // as scroll reports (e.g. to Claude Code) instead of xterm's arrow-key emulation.
@@ -155,6 +161,7 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
   const focusedPanelRef = useRef(focusedPanel)
   const swapPanelsOnFocusRef = useRef(swapPanelsOnFocus)
 
+  useEffect(() => { toolIdRef.current = toolId }, [toolId])
   useEffect(() => { isLockedRef.current = isLocked }, [isLocked])
   useEffect(() => { isActiveRef.current = isActive }, [isActive])
   useEffect(() => { onAttentionRef.current = onAttention }, [onAttention])
@@ -199,14 +206,15 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
       terminal.element?.classList.toggle('xterm-cursor-pointer', enabled)
     }
 
+    const ctrlHoverSelectionOps = {
+      hasSelection: () => terminal.hasSelection(),
+      select: (col: number, row: number, length: number) => terminal.select(col, row, length),
+      clearSelection: () => terminal.clearSelection(),
+      setPointerCursor
+    }
+
     const clearCtrlHover = (): void => {
-      const state = ctrlHoverRef.current
-      if (state.active) {
-        terminal.clearSelection()
-        state.active = false
-        state.token = null
-      }
-      setPointerCursor(false)
+      clearCtrlHoverState(ctrlHoverRef.current, ctrlHoverSelectionOps)
     }
 
     const resolveTokenAtPoint = (clientX: number, clientY: number): TerminalToken | null => {
@@ -242,21 +250,8 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
     }
 
     const updateCtrlHover = (clientX: number, clientY: number): void => {
-      const state = ctrlHoverRef.current
       const next = resolveTokenAtPoint(clientX, clientY)
-      if (next) {
-        if (!state.active || !isSameToken(state.token, next)) {
-          terminal.select(next.col, next.row, next.length)
-          state.token = next
-          state.active = true
-        }
-        setPointerCursor(true)
-      } else {
-        terminal.clearSelection()
-        state.token = null
-        state.active = false
-        setPointerCursor(false)
-      }
+      applyCtrlHoverToken(ctrlHoverRef.current, next, ctrlHoverSelectionOps)
     }
 
     const onMouseMove = (e: MouseEvent): void => {
@@ -337,6 +332,60 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
     window.addEventListener('blur', onWindowBlur)
+
+    const copyTerminalSelection = (): void => {
+      const selected = terminal.getSelection()
+      if (selected) {
+        navigator.clipboard.writeText(selected).catch(() => {})
+      }
+      terminal.clearSelection()
+      ctrlHoverRef.current.active = false
+      ctrlHoverRef.current.token = null
+      setPointerCursor(false)
+    }
+
+    terminal.attachCustomKeyEventHandler((e) => {
+      const isPlainShell = toolIdRef.current === 'plain-shell'
+      const decision = classifyTerminalShortcut(e, {
+        isPlainShell,
+        hasSelection: terminal.hasSelection(),
+        isLocked: isLockedRef.current
+      })
+
+      if (decision.preventDefault) {
+        e.preventDefault()
+      }
+
+      switch (decision.action) {
+        case 'copy':
+          copyTerminalSelection()
+          break
+        case 'paste-or-image': {
+          const { text, hasImage } = window.editorApi.terminalReadClipboard()
+          if (text.length > 0) {
+            terminal.paste(text)
+          } else if (hasImage && !isPlainShell) {
+            window.editorApi.terminalWrite(tabId, '\x16')
+          }
+          break
+        }
+        case 'paste-text': {
+          const { text } = window.editorApi.terminalReadClipboard()
+          if (text.length > 0) {
+            terminal.paste(text)
+          }
+          break
+        }
+        case 'send-interrupt':
+          window.editorApi.terminalWrite(tabId, '\x03')
+          break
+        case 'suppress':
+        case 'passthrough':
+          break
+      }
+
+      return decision.allowXterm
+    })
 
     // Mouse wheel handling. When the foreground app (e.g. Claude Code) has mouse
     // tracking on, it lives on the alternate screen buffer where xterm has no
@@ -465,15 +514,18 @@ function TerminalTab({ tabId, isActive, isLocked, onMount, onUnmount, onAttentio
     const terminal = terminalRef.current
     if (!terminal) return
     if (terminal.hasSelection()) {
-      navigator.clipboard.writeText(terminal.getSelection()).catch(() => {})
+      const selected = terminal.getSelection()
+      if (selected) {
+        navigator.clipboard.writeText(selected).catch(() => {})
+      }
       terminal.clearSelection()
       ctrlHoverRef.current.active = false
       ctrlHoverRef.current.token = null
       terminal.element?.classList.remove('xterm-cursor-pointer')
     } else {
-      navigator.clipboard.readText().then((text) => {
-        if (text) terminal.paste(text)
-      }).catch(() => {})
+      if (isLockedRef.current) return
+      const { text } = window.editorApi.terminalReadClipboard()
+      if (text.length > 0) terminal.paste(text)
     }
   }
 
@@ -930,6 +982,7 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
           <TerminalTab
             key={tab.tabId}
             tabId={tab.tabId}
+            toolId={tab.toolId}
             isActive={terminalVisible && tab.tabId === activeTabId}
             isLocked={remoteLockedTabs.has(tab.tabId)}
             onMount={handleMount}

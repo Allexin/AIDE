@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { clipboard, contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { SkillActionResult, SkillsScanResult } from '../shared/skillsTypes'
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
@@ -151,6 +151,7 @@ export interface EditorAPI {
   terminalResize: (tabId: string, cols: number, rows: number) => void
   terminalCloseTab: (tabId: string) => void
   terminalOpenLink: (target: string) => Promise<OpenTerminalLinkResult>
+  terminalReadClipboard: () => { text: string; hasImage: boolean }
   terminalOpenSessionPicker: () => void
   terminalOpenHistory: (sessionId: string, toolId: string, sessionTitle: string) => void
   onTerminalData: (cb: (tabId: string, data: string) => void) => () => void
@@ -413,6 +414,21 @@ const editorApi: EditorAPI = {
   terminalResize: (tabId, cols, rows) => ipcRenderer.send('terminal:resize', tabId, cols, rows),
   terminalCloseTab: (tabId) => ipcRenderer.send('terminal:close-tab', tabId),
   terminalOpenLink: (target) => ipcRenderer.invoke('terminal:open-link', target),
+  terminalReadClipboard: () => {
+    let text = ''
+    try {
+      text = clipboard.readText()
+    } catch {
+      text = ''
+    }
+    let hasImage = false
+    try {
+      hasImage = !clipboard.readImage().isEmpty()
+    } catch {
+      hasImage = false
+    }
+    return { text, hasImage }
+  },
   terminalOpenSessionPicker: () => ipcRenderer.send('terminal:open-session-picker'),
   terminalOpenHistory: (sessionId: string, toolId: string, sessionTitle: string) =>
     ipcRenderer.send('terminal:open-history', sessionId, toolId, sessionTitle),
