@@ -249,4 +249,48 @@ describe('devin headless adapter', () => {
     expect(result.error?.code).toBe('failed')
     expect(result.error?.message).toContain('Unknown model')
   })
+
+  it('reads user config strictly from isolated home and forces read_config_from false when isolated', async () => {
+    const projectDir = tempDir()
+    writeProjectIsolationFlag(projectDir, true)
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+    ensureIsolationDirectories(isoCtx)
+
+    // Plant host config.json in env.APPDATA and env.XDG_CONFIG_HOME
+    const hostCfgRoot = tempDir()
+    mkdirSync(join(hostCfgRoot, 'devin'), { recursive: true })
+    writeFileSync(
+      join(hostCfgRoot, 'devin', 'config.json'),
+      JSON.stringify({ theme: 'host-theme', devin: { org_id: 'host-org' }, read_config_from: { claude: true, cursor: true } }),
+      'utf8'
+    )
+
+    // Plant isolated config.json under isolated appDataDir (win32) / xdgConfigHome (posix)
+    const isoCfgBase = process.platform === 'win32' ? isoCtx.appDataDir : isoCtx.xdgConfigHome
+    mkdirSync(join(isoCfgBase, 'devin'), { recursive: true })
+    writeFileSync(
+      join(isoCfgBase, 'devin', 'config.json'),
+      JSON.stringify({ theme: 'iso-theme', devin: { org_id: 'iso-org' }, read_config_from: { claude: true, cursor: true } }),
+      'utf8'
+    )
+
+    const opts = options([{ out: 'ok' }], {
+      cwd: projectDir,
+      isolation: isoCtx
+    })
+    // Deliberately point env.APPDATA/XDG_CONFIG_HOME at hostCfgRoot to verify isolation wins
+    opts.env.APPDATA = hostCfgRoot
+    opts.env.XDG_CONFIG_HOME = hostCfgRoot
+
+    const result = await devinHeadless.run(opts).result
+    expect(result.ok).toBe(true)
+
+    const writtenCfg = JSON.parse(readFileSync(join(opts.runDir, 'devin-config.json'), 'utf8'))
+    expect(writtenCfg).toEqual({
+      theme: 'iso-theme',
+      devin: { org_id: 'iso-org' },
+      mcpServers: {},
+      read_config_from: { claude: false, cursor: false }
+    })
+  })
 })

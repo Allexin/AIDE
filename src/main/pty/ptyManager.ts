@@ -223,22 +223,60 @@ export class PtyManager {
 
         for (const entry of valid) {
           const tool = getToolById(entry.toolId)!
-          const info = this.spawnResumeTab(entry.sessionId!, true, tool)
-          this.debugLog(`  spawned ${info.tabId} for session ${entry.sessionId}`)
-          tabInfos.push({ ...info, title: entry.title })
-          restoreTabIds.push(info.tabId)
+          try {
+            const info = this.spawnResumeTab(entry.sessionId!, true, tool)
+            this.debugLog(`  spawned ${info.tabId} for session ${entry.sessionId}`)
+            tabInfos.push({ ...info, title: entry.title })
+            restoreTabIds.push(info.tabId)
+          } catch (err) {
+            if (!this.isolationCtx.isolated) throw err
+            const message = err instanceof Error ? err.message : String(err)
+            cliLog('PTY', `${tool.name}: failed to restore session ${entry.sessionId}: ${message}`)
+            logEvent(
+              'pty-restore-launch-failed',
+              {
+                toolId: tool.id,
+                isolated: true,
+                cwd: redactProjectPathForDiagnostics(this.projectPath, true)
+              },
+              'warn'
+            )
+          }
         }
 
-        this.handleRestoreDeadSessions(restoreTabIds, activatedTools)
-
-        return { tabs: tabInfos, activeSessionId: valid[0].sessionId }
+        if (tabInfos.length > 0) {
+          this.handleRestoreDeadSessions(restoreTabIds, activatedTools)
+          return { tabs: tabInfos, activeSessionId: tabInfos[0].sessionId }
+        }
       }
     }
 
     const defaultTool = this.resolveInitialTool(newToolId, activatedTools)
     await defaultTool.prepareProject?.(this.projectPath, this.isolationCtx)
-    const info = this.spawnNewSessionTab(defaultTool)
-    return { tabs: [info], activeSessionId: null }
+    try {
+      const info = this.spawnNewSessionTab(defaultTool)
+      return { tabs: [info], activeSessionId: null }
+    } catch (err) {
+      if (!this.isolationCtx.isolated) throw err
+      const message = err instanceof Error ? err.message : String(err)
+      cliLog('PTY', `${defaultTool.name}: failed to launch initial tab: ${message}`)
+      logEvent(
+        'pty-initial-launch-failed',
+        {
+          toolId: defaultTool.id,
+          isolated: true,
+          cwd: redactProjectPathForDiagnostics(this.projectPath, true)
+        },
+        'warn'
+      )
+      const fallback = getToolById('plain-shell')
+      if (defaultTool.id !== 'plain-shell' && fallback) {
+        await fallback.prepareProject?.(this.projectPath, this.isolationCtx)
+        const info = this.spawnNewSessionTab(fallback)
+        return { tabs: [info], activeSessionId: null }
+      }
+      throw err
+    }
   }
 
   private resolveInitialTool(toolId: string | undefined, activatedTools: string[]): CliTool {
@@ -284,8 +322,48 @@ export class PtyManager {
 
       if (dead.size === tabIds.length) {
         const defaultTool = getDefaultTool(activatedTools, getDefaultToolId(), this.isolationCtx.isolated)
-        const info = this.spawnNewSessionTab(defaultTool)
-        this.send('terminal:new-tab', { tabId: info.tabId, sessionId: info.sessionId, toolId: info.toolId, toolName: info.toolName })
+        if (!this.isolationCtx.isolated) {
+          const info = this.spawnNewSessionTab(defaultTool)
+          this.send('terminal:new-tab', { tabId: info.tabId, sessionId: info.sessionId, toolId: info.toolId, toolName: info.toolName })
+          return
+        }
+        let info: SessionTabInfo | null = null
+        try {
+          info = this.spawnNewSessionTab(defaultTool)
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          cliLog('PTY', `${defaultTool.name}: fallback launch after dead restore failed: ${message}`)
+          logEvent(
+            'pty-restore-fallback-failed',
+            {
+              toolId: defaultTool.id,
+              isolated: true,
+              cwd: redactProjectPathForDiagnostics(this.projectPath, true)
+            },
+            'warn'
+          )
+          const plainShell = getToolById('plain-shell')
+          if (defaultTool.id !== 'plain-shell' && plainShell) {
+            try {
+              info = this.spawnNewSessionTab(plainShell)
+            } catch (fallbackErr) {
+              const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+              cliLog('PTY', `Plain Shell: fallback launch failed: ${fbMsg}`)
+              logEvent(
+                'pty-restore-fallback-failed',
+                {
+                  toolId: 'plain-shell',
+                  isolated: true,
+                  cwd: redactProjectPathForDiagnostics(this.projectPath, true)
+                },
+                'warn'
+              )
+            }
+          }
+        }
+        if (info) {
+          this.send('terminal:new-tab', { tabId: info.tabId, sessionId: info.sessionId, toolId: info.toolId, toolName: info.toolName })
+        }
       }
     }
 
@@ -649,6 +727,10 @@ export class PtyManager {
       })
     } catch (err) {
       cliLog('PTY', `${tool.name}: preparing the launch of ${tabId} failed: ${err instanceof Error ? err.message : String(err)}`)
+      if (this.isolationCtx.isolated) {
+        this.unwireHooks(tabId)
+        throw err
+      }
       return {}
     }
   }
@@ -660,31 +742,70 @@ export class PtyManager {
 
   // ── Private helpers ───────────────────────────────────────────────────────
 
+  private rollbackFailedTabSpawn(tabId: string, tool: CliTool, pty?: nodePty.IPty): void {
+    const tab = this.tabs.get(tabId)
+    const targetPty = tab?.pty ?? pty
+    this.tabs.delete(tabId)
+    this.healthChecks.delete(tabId)
+    this.titleBufs.delete(tabId)
+    this.titleCache.delete(tabId)
+    this.prevTitleCache.delete(tabId)
+    this.outputListeners.delete(tabId)
+    this.submitQueues.delete(tabId)
+    tabActivity.forget(tabId)
+    this.unwireHooks(tabId)
+    try {
+      tool.deregisterTab?.(tabId)
+    } catch {}
+    if (targetPty) {
+      try {
+        targetPty.kill()
+      } catch {}
+    }
+    if (tab) {
+      try {
+        this.onTabClosed?.(tabId)
+      } catch {}
+    }
+  }
+
   private spawnNewSessionTab(tool: CliTool): SessionTabInfo {
     const tabId = nextTabId()
     const additions = this.prepareLaunch(tabId, tool)
-    const pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.newSessionCommand(), additions), additions.env)
-    const tab: PtyTab = { tabId, sessionId: null, pty, tool, toolId: tool.id, toolName: tool.name }
-    this.tabs.set(tabId, tab)
+    let pty: nodePty.IPty | undefined
+    try {
+      pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.newSessionCommand(), additions), additions.env)
+      const tab: PtyTab = { tabId, sessionId: null, pty, tool, toolId: tool.id, toolName: tool.name }
+      this.tabs.set(tabId, tab)
 
-    this.ensureToolWatcher(tool)
-    this.startHealthCheck(tabId)
+      this.ensureToolWatcher(tool)
+      this.startHealthCheck(tabId)
 
-    return { tabId, sessionId: null, toolId: tool.id, toolName: tool.name }
+      return { tabId, sessionId: null, toolId: tool.id, toolName: tool.name }
+    } catch (err) {
+      this.rollbackFailedTabSpawn(tabId, tool, pty)
+      throw err
+    }
   }
 
   private spawnResumeTab(sessionId: string, silent = false, tool: CliTool): SessionTabInfo {
     const tabId = nextTabId()
     const additions = this.prepareLaunch(tabId, tool)
-    const pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.resumeCommand(sessionId), additions), additions.env)
-    const tab: PtyTab = { tabId, sessionId, pty, tool, toolId: tool.id, toolName: tool.name }
-    this.tabs.set(tabId, tab)
+    let pty: nodePty.IPty | undefined
+    try {
+      pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.resumeCommand(sessionId), additions), additions.env)
+      const tab: PtyTab = { tabId, sessionId, pty, tool, toolId: tool.id, toolName: tool.name }
+      this.tabs.set(tabId, tab)
 
-    this.ensureToolWatcher(tool)
-    this.onSessionAssigned?.(tabId, sessionId, tool)
-    this.startHealthCheck(tabId, silent)
+      this.ensureToolWatcher(tool)
+      this.onSessionAssigned?.(tabId, sessionId, tool)
+      this.startHealthCheck(tabId, silent)
 
-    return { tabId, sessionId, toolId: tool.id, toolName: tool.name }
+      return { tabId, sessionId, toolId: tool.id, toolName: tool.name }
+    } catch (err) {
+      this.rollbackFailedTabSpawn(tabId, tool, pty)
+      throw err
+    }
   }
 
   private extractTitle(tabId: string, data: string): void {

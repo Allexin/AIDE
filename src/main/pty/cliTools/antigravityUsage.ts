@@ -361,7 +361,11 @@ export function recordAntigravityEmail(email: string, isolation?: ProjectIsolati
 }
 
 /** Read the last observed Antigravity account email from memory or disk cache. */
-export function getCachedAntigravityEmail(): string | null {
+export function getCachedAntigravityEmail(isolation?: ProjectIsolationContext | null): string | null {
+  if (isolation?.isolated) {
+    // Isolated projects read strictly from their own disk cache — never global memorySnapshot or host cache.
+    return readDiskCache(isolation)?.email ?? null
+  }
   if (memorySnapshot?.email) return memorySnapshot.email
   const disk = readDiskCache()
   if (disk?.email) {

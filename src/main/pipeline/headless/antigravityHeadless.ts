@@ -21,12 +21,24 @@ import type { HeadlessCapability, HeadlessResult, HeadlessRun, HeadlessRunOption
  *   `--conversation <id>` and works across permission profiles.
  */
 
-export function resolveAntigravityExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (process.platform === 'win32' && env.LOCALAPPDATA) {
-    const candidate = join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')
-    if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate
+export function resolveAntigravityExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  opts?: { platform?: NodeJS.Platform; hostLocalAppData?: string }
+): string | null {
+  const platform = opts?.platform ?? process.platform
+  if (platform === 'win32') {
+    const localAppDataDirs: string[] = []
+    if (env.LOCALAPPDATA) localAppDataDirs.push(env.LOCALAPPDATA)
+    const hostLocalAppData = opts?.hostLocalAppData ?? process.env.LOCALAPPDATA
+    if (hostLocalAppData && hostLocalAppData !== env.LOCALAPPDATA) {
+      localAppDataDirs.push(hostLocalAppData)
+    }
+    for (const dir of localAppDataDirs) {
+      const candidate = join(dir, 'agy', 'bin', 'agy.exe')
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate
+    }
   }
-  return resolveExecutable('agy', env)
+  return resolveExecutable('agy', env, { platform })
 }
 
 export function buildAntigravitySettings(permissions: PermissionProfile): Record<string, unknown> {
@@ -66,6 +78,7 @@ export function buildAntigravityArgs(
   files: { settings: string; schema: string | null }
 ): string[] {
   const args = [
+    ...(options.isolation?.isolated ? ['--no-server'] : []),
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
     '--disable-slash-commands',

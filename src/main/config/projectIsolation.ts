@@ -351,20 +351,27 @@ export function buildBaseIsolationEnv(
 
 /**
  * Builds an environment-override map setting each listed variable name — plus
- * any case-variant key currently present in `parentEnv` (e.g. `openai_api_key`
- * on Windows) — to `undefined` so child-process env builders strip them.
+ * any case-variant key (or optional prefix-matched key, case-insensitively)
+ * currently present in `parentEnv` (e.g. `openai_api_key` on Windows) — to
+ * `undefined` so child-process env builders strip them.
  */
 export function buildCaseInsensitiveEnvUnsets(
   names: readonly string[],
-  parentEnv: NodeJS.ProcessEnv = process.env
+  parentEnv: NodeJS.ProcessEnv = process.env,
+  prefixes?: readonly string[]
 ): Record<string, undefined> {
   const overrides: Record<string, undefined> = {}
   const upperNames = new Set(names.map((name) => name.toUpperCase()))
+  const upperPrefixes = prefixes?.map((prefix) => prefix.toUpperCase()) ?? []
   for (const name of names) {
     overrides[name] = undefined
   }
   for (const key of Object.keys(parentEnv)) {
-    if (upperNames.has(key.toUpperCase())) {
+    const upperKey = key.toUpperCase()
+    if (
+      upperNames.has(upperKey) ||
+      upperPrefixes.some((prefix) => upperKey.startsWith(prefix))
+    ) {
       overrides[key] = undefined
     }
   }

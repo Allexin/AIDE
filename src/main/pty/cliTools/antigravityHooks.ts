@@ -24,8 +24,9 @@ function settingsFilePath(tabId: string, isolation?: ProjectIsolationContext | n
   return tabLaunchPath('antigravity-settings', tabId, '.json', isolation)
 }
 
-function readUserSettings(): Record<string, unknown> | null {
-  const path = join(getAntigravityDataDir(), 'settings.json')
+function readUserSettings(isolation?: ProjectIsolationContext | null): Record<string, unknown> | null {
+  const home = isolation?.isolated && isolation.homeDir ? isolation.homeDir : undefined
+  const path = join(getAntigravityDataDir(home), 'settings.json')
   if (!existsSync(path)) return {}
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'))
@@ -122,7 +123,7 @@ export function writeAntigravityTabSettings(
     projectPath,
     hook,
     mcpServerNames,
-    userSettings: readUserSettings()
+    userSettings: readUserSettings(isolation)
   })
   if (!settings) return null
   const written = writeLaunchFile(settingsFilePath(tabId, isolation), JSON.stringify(settings, null, 2))

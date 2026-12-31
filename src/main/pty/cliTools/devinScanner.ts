@@ -26,12 +26,34 @@
 import { existsSync, watch } from 'fs'
 import type { FSWatcher } from 'fs'
 import { homedir } from 'os'
-import { join } from 'path'
+import { join, posix, win32 } from 'path'
 import type { HistoryBlock, HistoryEntry } from './types'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { cliLog } from './cliLogger'
 import { normalizePathForCompare } from '../../platform'
 
 const LOG_CH = 'Devin'
+
+function resolveEffectiveDevinIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (projectPath && readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+function pathJoinFor(platform: NodeJS.Platform): (...paths: string[]) => string {
+  if (platform === process.platform) return join
+  return platform === 'win32' ? win32.join : posix.join
+}
 
 export interface DevinListEntry {
   id: string
@@ -41,24 +63,45 @@ export interface DevinListEntry {
 
 // ── Paths ───────────────────────────────────────────────────────────────────
 
-export function getDevinDataDir(): string {
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming')
-    return join(appData, 'devin')
+export function getDevinDataDir(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  if (isolation?.isolated) {
+    if (platform === 'win32') return pjoin(isolation.appDataDir, 'devin')
+    return pjoin(isolation.xdgDataHome, 'devin')
   }
-  return join(process.env.XDG_DATA_HOME ?? join(homedir(), '.local', 'share'), 'devin')
+  if (platform === 'win32') {
+    const appData = process.env.APPDATA ?? pjoin(homedir(), 'AppData', 'Roaming')
+    return pjoin(appData, 'devin')
+  }
+  return pjoin(process.env.XDG_DATA_HOME ?? pjoin(homedir(), '.local', 'share'), 'devin')
 }
 
-export function getDevinCliDir(): string {
-  return join(getDevinDataDir(), 'cli')
+export function getDevinCliDir(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  return pjoin(getDevinDataDir(isolation, platform), 'cli')
 }
 
-export function getDevinDbPath(): string {
-  return join(getDevinCliDir(), 'sessions.db')
+export function getDevinDbPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  return pjoin(getDevinCliDir(isolation, platform), 'sessions.db')
 }
 
-export function getDevinTranscriptPath(sessionId: string): string {
-  return join(getDevinCliDir(), 'transcripts', `${sessionId}.json`)
+export function getDevinTranscriptPath(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  return pjoin(getDevinCliDir(isolation, platform), 'transcripts', `${sessionId}.json`)
 }
 
 // ── Database access ─────────────────────────────────────────────────────────
@@ -68,8 +111,8 @@ export function getDevinTranscriptPath(sessionId: string): string {
  * Lazy require() so a missing/mismatched better-sqlite3 fails gracefully.
  * Caller must close() the returned handle.
  */
-function openDb(): import('better-sqlite3').Database | null {
-  const dbPath = getDevinDbPath()
+function openDb(isolation?: ProjectIsolationContext | null): import('better-sqlite3').Database | null {
+  const dbPath = getDevinDbPath(isolation)
   if (!existsSync(dbPath)) return null
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -99,8 +142,12 @@ interface SessionRow {
 }
 
 /** Sessions belonging to a project dir, newest first. Cheap local SQL. */
-export function listDevinSessions(projectPath: string): DevinListEntry[] {
-  const db = openDb()
+export function listDevinSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): DevinListEntry[] {
+  const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+  const db = openDb(effectiveIsolation)
   if (!db) return []
   try {
     const rows = db
@@ -121,13 +168,19 @@ export function listDevinSessions(projectPath: string): DevinListEntry[] {
   }
 }
 
-export function scanDevinSessionIdsSync(projectPath: string): Set<string> {
-  return new Set(listDevinSessions(projectPath).map((s) => s.id))
+export function scanDevinSessionIdsSync(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): Set<string> {
+  return new Set(listDevinSessions(projectPath, isolation).map((s) => s.id))
 }
 
 /** Current title of one session, or null. */
-export function getDevinSessionTitle(sessionId: string): string | null {
-  const db = openDb()
+export function getDevinSessionTitle(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): string | null {
+  const db = openDb(isolation)
   if (!db) return null
   try {
     const row = db.prepare('SELECT title FROM sessions WHERE id = ?').get(sessionId) as { title: string | null } | undefined
@@ -140,8 +193,11 @@ export function getDevinSessionTitle(sessionId: string): string | null {
 }
 
 /** First real user prompt of a session (prompt_history, non-shell). */
-export function getDevinFirstPrompt(sessionId: string): string {
-  const db = openDb()
+export function getDevinFirstPrompt(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  const db = openDb(isolation)
   if (!db) return ''
   try {
     const row = db
@@ -164,16 +220,19 @@ export function getDevinFirstPrompt(sessionId: string): string {
 export function watchDevinSessions(
   projectPath: string,
   knownIds: Set<string>,
-  onNew: (session: DevinListEntry) => void
+  onNew: (session: DevinListEntry) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
-  const cliDir = getDevinCliDir()
+  const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+  const cliDir = getDevinCliDir(effectiveIsolation)
   let stopped = false
   let watcher: FSWatcher | null = null
   let debounce: ReturnType<typeof setTimeout> | null = null
+  let waitDirInterval: ReturnType<typeof setInterval> | null = null
 
   const checkNew = () => {
     if (stopped) return
-    for (const session of listDevinSessions(projectPath)) {
+    for (const session of listDevinSessions(projectPath, effectiveIsolation)) {
       if (knownIds.has(session.id)) continue
       knownIds.add(session.id)
       if (!stopped) onNew(session)
@@ -185,7 +244,8 @@ export function watchDevinSessions(
     debounce = setTimeout(checkNew, 300)
   }
 
-  if (existsSync(cliDir)) {
+  const attachWatcher = () => {
+    if (stopped || watcher || !existsSync(cliDir)) return
     try {
       watcher = watch(cliDir, { persistent: false }, (_event, filename) => {
         if (filename?.startsWith('sessions.db')) scheduleCheck()
@@ -193,11 +253,30 @@ export function watchDevinSessions(
     } catch { /* ignore */ }
   }
 
+  if (existsSync(cliDir)) {
+    attachWatcher()
+  } else if (effectiveIsolation?.isolated) {
+    waitDirInterval = setInterval(() => {
+      if (stopped) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        return
+      }
+      if (existsSync(cliDir)) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        waitDirInterval = null
+        attachWatcher()
+        checkNew()
+      }
+    }, 500)
+    waitDirInterval.unref?.()
+  }
+
   const poll = setInterval(checkNew, 5000)
 
   return () => {
     stopped = true
     if (debounce) clearTimeout(debounce)
+    if (waitDirInterval) clearInterval(waitDirInterval)
     clearInterval(poll)
     watcher?.close()
   }
@@ -206,36 +285,60 @@ export function watchDevinSessions(
 /** Stream title updates for one session (titles are generated asynchronously). */
 export function watchDevinSessionLabel(
   sessionId: string,
-  onLabel: (label: string) => void
+  onLabel: (label: string) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
-  const cliDir = getDevinCliDir()
-  if (!existsSync(cliDir)) return () => {}
+  const cliDir = getDevinCliDir(isolation)
+  if (!existsSync(cliDir) && !isolation?.isolated) return () => {}
 
   let stopped = false
   let lastLabel = ''
   let debounce: ReturnType<typeof setTimeout> | null = null
   let watcher: FSWatcher | null = null
+  let waitDirInterval: ReturnType<typeof setInterval> | null = null
 
   const check = () => {
     if (stopped) return
-    const title = getDevinSessionTitle(sessionId)
+    const title = getDevinSessionTitle(sessionId, isolation)
     if (title && title !== lastLabel) {
       lastLabel = title
       onLabel(title)
     }
   }
 
-  try {
-    watcher = watch(cliDir, { persistent: false }, (_event, filename) => {
-      if (!filename?.startsWith('sessions.db')) return
-      if (debounce) clearTimeout(debounce)
-      debounce = setTimeout(check, 500)
-    })
-  } catch { /* ignore */ }
+  const attachWatcher = () => {
+    if (stopped || watcher || !existsSync(cliDir)) return
+    try {
+      watcher = watch(cliDir, { persistent: false }, (_event, filename) => {
+        if (!filename?.startsWith('sessions.db')) return
+        if (debounce) clearTimeout(debounce)
+        debounce = setTimeout(check, 500)
+      })
+    } catch { /* ignore */ }
+  }
+
+  if (existsSync(cliDir)) {
+    attachWatcher()
+  } else if (isolation?.isolated) {
+    waitDirInterval = setInterval(() => {
+      if (stopped) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        return
+      }
+      if (existsSync(cliDir)) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        waitDirInterval = null
+        attachWatcher()
+        check()
+      }
+    }, 500)
+    waitDirInterval.unref?.()
+  }
 
   return () => {
     stopped = true
     if (debounce) clearTimeout(debounce)
+    if (waitDirInterval) clearInterval(waitDirInterval)
     watcher?.close()
   }
 }
@@ -338,8 +441,11 @@ function parseNode(row: NodeRow): { msg: DevinChatMessage; entry: HistoryEntry |
  * Flattening by node_id and deduplicating on message_id (first occurrence
  * wins) reproduces the chronological conversation.
  */
-function loadChainEntries(sessionId: string): HistoryEntry[] {
-  const db = openDb()
+function loadChainEntries(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): HistoryEntry[] {
+  const db = openDb(isolation)
   if (!db) return []
   try {
     const rows = db
@@ -367,12 +473,18 @@ function loadChainEntries(sessionId: string): HistoryEntry[] {
   }
 }
 
-export function readDevinSessionHistory(sessionId: string): HistoryEntry[] {
-  return loadChainEntries(sessionId)
+export function readDevinSessionHistory(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): HistoryEntry[] {
+  return loadChainEntries(sessionId, isolation)
 }
 
-export function readDevinSessionPreview(sessionId: string): Array<{ role: 'user' | 'assistant'; text: string }> {
-  const entries = loadChainEntries(sessionId)
+export function readDevinSessionPreview(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): Array<{ role: 'user' | 'assistant'; text: string }> {
+  const entries = loadChainEntries(sessionId, isolation)
   const messages: Array<{ role: 'user' | 'assistant'; text: string }> = []
   for (const entry of entries) {
     const text = entry.blocks
@@ -392,17 +504,19 @@ export function readDevinSessionPreview(sessionId: string): Array<{ role: 'user'
  */
 export function subscribeDevinSessionHistory(
   sessionId: string,
-  onEntry: (entry: HistoryEntry) => void
+  onEntry: (entry: HistoryEntry) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
   let stopped = false
   let watcher: FSWatcher | null = null
   let debounce: ReturnType<typeof setTimeout> | null = null
+  let waitDirInterval: ReturnType<typeof setInterval> | null = null
   let lastRowId = 0
   const emittedMsgIds = new Set<string>()
 
   const poll = () => {
     if (stopped) return
-    const db = openDb()
+    const db = openDb(isolation)
     if (!db) return
     try {
       const rows = db
@@ -427,7 +541,7 @@ export function subscribeDevinSessionHistory(
   }
 
   // Baseline: existing rows are delivered via getSessionHistory.
-  const db = openDb()
+  const db = openDb(isolation)
   if (db) {
     try {
       const rows = db
@@ -445,8 +559,9 @@ export function subscribeDevinSessionHistory(
     }
   }
 
-  const cliDir = getDevinCliDir()
-  if (existsSync(cliDir)) {
+  const cliDir = getDevinCliDir(isolation)
+  const attachWatcher = () => {
+    if (stopped || watcher || !existsSync(cliDir)) return
     try {
       watcher = watch(cliDir, { persistent: false }, (_event, filename) => {
         if (!filename?.startsWith('sessions.db')) return
@@ -456,11 +571,30 @@ export function subscribeDevinSessionHistory(
     } catch { /* ignore */ }
   }
 
+  if (existsSync(cliDir)) {
+    attachWatcher()
+  } else if (isolation?.isolated) {
+    waitDirInterval = setInterval(() => {
+      if (stopped) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        return
+      }
+      if (existsSync(cliDir)) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        waitDirInterval = null
+        attachWatcher()
+        poll()
+      }
+    }, 500)
+    waitDirInterval.unref?.()
+  }
+
   const interval = setInterval(poll, 3000)
 
   return () => {
     stopped = true
     if (debounce) clearTimeout(debounce)
+    if (waitDirInterval) clearInterval(waitDirInterval)
     clearInterval(interval)
     watcher?.close()
   }

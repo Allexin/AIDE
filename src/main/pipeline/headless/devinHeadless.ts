@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { runProcess } from '../processRunner'
 import { failedRun, parseFinalJson, processError, promptWithRoleAndSchema, resolveExecutable } from './common'
 import { devinToolView } from '../../pty/cliTools/toolViews'
@@ -30,7 +31,14 @@ import type { HeadlessCapability, HeadlessResult, HeadlessRunOptions, HeadlessRu
 // ── User config ───────────────────────────────────────────────────────────────
 
 /** Devin's config.json: %APPDATA%\devin on Windows, ~/.config/devin elsewhere. */
-function userConfigPath(env: NodeJS.ProcessEnv): string {
+function userConfigPath(
+  env: NodeJS.ProcessEnv,
+  isolation?: ProjectIsolationContext | null
+): string {
+  if (isolation?.isolated) {
+    if (process.platform === 'win32') return join(isolation.appDataDir, 'devin', 'config.json')
+    return join(isolation.xdgConfigHome, 'devin', 'config.json')
+  }
   if (process.platform === 'win32') return join(env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'devin', 'config.json')
   return join(env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'devin', 'config.json')
 }
@@ -39,8 +47,11 @@ export function buildDevinConfig(user: Record<string, unknown>): Record<string, 
   return { ...user, mcpServers: {}, read_config_from: { claude: false, cursor: false } }
 }
 
-function readUserConfig(env: NodeJS.ProcessEnv): Record<string, unknown> {
-  const path = userConfigPath(env)
+function readUserConfig(
+  env: NodeJS.ProcessEnv,
+  isolation?: ProjectIsolationContext | null
+): Record<string, unknown> {
+  const path = userConfigPath(env, isolation)
   try {
     const value: unknown = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
     return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -125,7 +136,7 @@ export const devinHeadless: HeadlessCapability = {
     try {
       rmSync(files.export, { force: true }) // never read an export left by an earlier attempt
       writeFileSync(files.prompt, promptWithRoleAndSchema(options), 'utf8')
-      writeFileSync(files.config, JSON.stringify(buildDevinConfig(readUserConfig(options.env)), null, 2), 'utf8')
+      writeFileSync(files.config, JSON.stringify(buildDevinConfig(readUserConfig(options.env, options.isolation)), null, 2), 'utf8')
     } catch (err) {
       return failedRun('spawn_failed', `Devin run files could not be written: ${err instanceof Error ? err.message : String(err)}`)
     }

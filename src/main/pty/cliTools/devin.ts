@@ -12,9 +12,17 @@
 
 import { execFile } from 'child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'fs'
-import { dirname, join, resolve } from 'path'
+import { dirname, join, posix, resolve, win32 } from 'path'
 import type { CliTool, CliSession, CompactionSource, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext } from './types'
 import type { HookBinding } from '../../hooks/hookServer'
+import {
+  applyIsolationEnvOverrides,
+  buildBaseIsolationEnv,
+  buildCaseInsensitiveEnvUnsets,
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { tabActivity } from '../tabActivity'
 import { DEVIN_LOCAL_MCP_CONFIG, syncDevinMcpConfig } from './devinMcp'
 import { AIDE_MANAGED_MCP_SERVERS } from '../../aideMcp/launch'
@@ -43,8 +51,79 @@ const LOG_CH = 'Devin'
 const TOOL_NAME = 'Devin'
 const TOOL_ID = 'devin'
 
-const CREDENTIALS_TOML = join(getDevinDataDir(), 'credentials.toml')
-const TRUSTED_WORKSPACES_JSON = join(getDevinCliDir(), 'trusted_workspaces.json')
+/** Inherited host Devin config/session/auth env vars stripped in isolated launches and auth checks (REQ-5). */
+export const DEVIN_ISOLATION_UNSET_ENV = [
+  'DEVIN_API_KEY',
+  'DEVIN_CONFIG_HOME',
+  'DEVIN_SESSIONS_DIR',
+  'DEVIN_WORKER_CACHE_DIR',
+  'DEVIN_REMOTE_STATE_DIR',
+  'DEVIN_DATA_DIR',
+  'DEVIN_CACHE_DIR',
+  'DEVIN_STATE_DIR',
+  'DEVIN_CONFIG',
+  'DEVIN_ORG_ID',
+  'DEVIN_MODEL',
+  'DEVIN_PERMISSION_MODE'
+] as const
+
+export const DEVIN_ISOLATION_UNSET_PREFIXES = ['DEVIN_'] as const
+
+function pathJoinFor(platform: NodeJS.Platform): (...paths: string[]) => string {
+  if (platform === process.platform) return join
+  return platform === 'win32' ? win32.join : posix.join
+}
+
+function resolveEffectiveDevinIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (projectPath && readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+export function getDevinCredentialsPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  return pjoin(getDevinDataDir(isolation, platform), 'credentials.toml')
+}
+
+export function getDevinTrustedWorkspacesPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  return pjoin(getDevinCliDir(isolation, platform), 'trusted_workspaces.json')
+}
+
+export function buildDevinIsolationEnvOverrides(
+  ctx: ProjectIsolationContext,
+  parentEnv: NodeJS.ProcessEnv = process.env
+): Record<string, string | undefined> {
+  if (!ctx.isolated) return {}
+  return buildCaseInsensitiveEnvUnsets(
+    DEVIN_ISOLATION_UNSET_ENV,
+    parentEnv,
+    DEVIN_ISOLATION_UNSET_PREFIXES
+  )
+}
+
+export function buildDevinAuthStatusEnv(
+  isolation?: ProjectIsolationContext | null,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv | undefined {
+  if (!isolation?.isolated) return undefined
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  applyIsolationEnvOverrides(env, buildBaseIsolationEnv(isolation))
+  applyIsolationEnvOverrides(env, buildDevinIsolationEnvOverrides(isolation, env))
+  return env
+}
 
 const INACTIVITY_THRESHOLD = 5 // seconds of no PTY data before signaling "waiting for input"
 
@@ -110,13 +189,18 @@ function canonicalTrustPath(projectPath: string): string {
 }
 
 /** Pre-trust the project so `devin` doesn't show the workspace-trust prompt. */
-async function ensureWorkspaceTrusted(projectPath: string): Promise<void> {
+async function ensureWorkspaceTrusted(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<void> {
+  const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+  const trustedPath = getDevinTrustedWorkspacesPath(effectiveIsolation)
   const canonical = canonicalTrustPath(projectPath)
 
   let root: { trusted_paths?: unknown } = {}
-  if (existsSync(TRUSTED_WORKSPACES_JSON)) {
+  if (existsSync(trustedPath)) {
     try {
-      root = JSON.parse(readFileSync(TRUSTED_WORKSPACES_JSON, 'utf-8'))
+      root = JSON.parse(readFileSync(trustedPath, 'utf-8'))
     } catch {
       root = {}
     }
@@ -126,32 +210,41 @@ async function ensureWorkspaceTrusted(projectPath: string): Promise<void> {
   if (paths.includes(canonical)) return
 
   root.trusted_paths = [...paths, canonical]
-  mkdirSync(dirname(TRUSTED_WORKSPACES_JSON), { recursive: true })
+  mkdirSync(dirname(trustedPath), { recursive: true })
   // Atomic write: Devin may touch this file itself — write to a temp sibling
   // and rename so a concurrent reader never sees a truncated JSON.
-  const tmp = `${TRUSTED_WORKSPACES_JSON}.${process.pid}.tmp`
+  const tmp = `${trustedPath}.${process.pid}.tmp`
   writeFileSync(tmp, JSON.stringify(root, null, 2), 'utf-8')
-  renameSync(tmp, TRUSTED_WORKSPACES_JSON)
+  renameSync(tmp, trustedPath)
 }
 
 /** Whether credentials.toml holds a non-empty session token. */
-function hasUsableCredentials(): boolean {
-  if (!existsSync(CREDENTIALS_TOML)) return false
+function hasUsableCredentials(isolation?: ProjectIsolationContext | null): boolean {
+  const credentialsPath = getDevinCredentialsPath(isolation)
+  if (!existsSync(credentialsPath)) return false
   try {
-    const content = readFileSync(CREDENTIALS_TOML, 'utf-8')
+    const content = readFileSync(credentialsPath, 'utf-8')
     return /^\s*windsurf_api_key\s*=\s*"[^"]+"/m.test(content)
   } catch {
     return false
   }
 }
 
-/** Cached login identifier — `devin auth status` is a subprocess call. */
-let loginIdentifierCache: { value: string | null; at: number } | null = null
+/** Cached login identifier per scope (host vs isolated project) — `devin auth status` is a subprocess call. */
+const loginIdentifierCache = new Map<string, { value: string | null; at: number }>()
 const LOGIN_ID_CACHE_MS = 60_000
 
-function fetchLoginIdentifier(): Promise<string | null> {
+function loginCacheKey(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated) {
+    return `isolated:${isolation.projectPath}:${getDevinCredentialsPath(isolation)}`
+  }
+  return 'global'
+}
+
+function fetchLoginIdentifier(isolation?: ProjectIsolationContext | null): Promise<string | null> {
+  const env = buildDevinAuthStatusEnv(isolation)
   return new Promise((resolve) => {
-    execFile('devin', ['auth', 'status'], { timeout: 5000 }, (err, stdout) => {
+    execFile('devin', ['auth', 'status'], { timeout: 5000, ...(env ? { env } : {}) }, (err, stdout) => {
       if (err) {
         resolve(null)
         return
@@ -165,15 +258,27 @@ function fetchLoginIdentifier(): Promise<string | null> {
 export const devinTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
+  supportsIsolation: true,
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    return buildDevinIsolationEnvOverrides(ctx)
+  },
 
   installUrl: 'https://docs.devin.ai/cli',
 
   skillDirs: {
     project: ['.devin/skills'],
-    global: (home) => [
-      join(process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'devin', 'skills'),
-      join(home, '.devin', 'skills')
-    ]
+    global: (home, isolation) => {
+      const configRoot =
+        isolation?.isolated && isolation.xdgConfigHome
+          ? isolation.xdgConfigHome
+          : process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config')
+      const baseHome = isolation?.isolated && isolation.homeDir ? isolation.homeDir : home
+      return [
+        join(configRoot, 'devin', 'skills'),
+        join(baseHome, '.devin', 'skills')
+      ]
+    }
   },
 
   headless: devinHeadless,
@@ -261,29 +366,43 @@ export const devinTool: CliTool = {
   },
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(ctx.projectPath, ctx.isolation)
+    const isolated = Boolean(effectiveIsolation?.isolated)
     try {
       if (syncDevinMcpConfig(ctx.projectPath, ctx.mcpServers, [...AIDE_MANAGED_MCP_SERVERS])) cliLog(LOG_CH, `[mcp] updated ${DEVIN_LOCAL_MCP_CONFIG} in ${ctx.projectPath}`)
     } catch (err) {
       cliLog(LOG_CH, `[mcp] ${err instanceof Error ? err.message : String(err)}`)
     }
-    if (!ctx.hook) return {}
+    if (!ctx.hook && !isolated) return {}
     // Per-tab merged user config wiring SessionStart/Stop hooks back to AIDE's
     // hook server — deterministic tab -> sessionId binding, even when several
     // Devin tabs are spawned at once (lock-file scanning can't order those).
+    // When isolated, always emit --config so read_config_from disables Claude/Cursor imports.
     try {
-      const path = writeTabHookConfig(ctx.tabId, ctx.hook.port, ctx.hook.token, ctx.isolation)
-      return path ? { args: ` --config ${shellLiteral(path)}` } : {}
+      const path = writeTabHookConfig(ctx.tabId, ctx.hook, effectiveIsolation)
+      if (!path) {
+        if (isolated) {
+          throw new Error(`isolated Devin config file was not created for ${ctx.tabId}`)
+        }
+        return {}
+      }
+      return { args: ` --config ${shellLiteral(path)}` }
     } catch (err) {
       cliLog(LOG_CH, `[hooks] failed to write hook config for ${ctx.tabId}: ${err}`)
+      if (isolated) {
+        throw new Error(
+          `Cannot launch Devin in Isolated mode without config restrictions: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
       return {}
     }
   },
 
   // ── Project setup ─────────────────────────────────────────────────────────
 
-  async prepareProject(projectPath: string): Promise<void> {
+  async prepareProject(projectPath: string, isolation?: ProjectIsolationContext): Promise<void> {
     try {
-      await ensureWorkspaceTrusted(projectPath)
+      await ensureWorkspaceTrusted(projectPath, isolation)
     } catch (e) {
       cliLog(LOG_CH, `[prepareProject] failed to trust workspace: ${e}`)
     }
@@ -291,21 +410,27 @@ export const devinTool: CliTool = {
 
   // ── Sessions ──────────────────────────────────────────────────────────────
 
-  async scanSessions(projectPath: string): Promise<CliSession[]> {
-    const sessions = listDevinSessions(projectPath)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+    const sessions = listDevinSessions(projectPath, effectiveIsolation)
     return sessions.map((s) => ({
       sessionId: s.id,
       slug: s.title || TOOL_NAME,
       summary: s.title || undefined,
-      firstMessage: getDevinFirstPrompt(s.id) || undefined,
+      firstMessage: getDevinFirstPrompt(s.id, effectiveIsolation) || undefined,
       lastModified: s.lastModified
     }))
   },
 
-  watchForNewSessions(projectPath: string, onNew: (session: CliSession) => void): () => void {
+  watchForNewSessions(
+    projectPath: string,
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
     // Synchronous SQLite baseline so a session created before the first
     // watch fire is still reported to PtyManager.
-    const knownIds = scanDevinSessionIdsSync(projectPath)
+    const knownIds = scanDevinSessionIdsSync(projectPath, effectiveIsolation)
 
     return watchDevinSessions(projectPath, knownIds, (session) => {
       onNew({
@@ -313,33 +438,56 @@ export const devinTool: CliTool = {
         slug: session.title || TOOL_NAME,
         lastModified: session.lastModified
       })
-    })
+    }, effectiveIsolation)
   },
 
   /** Session titles are generated asynchronously inside sessions.db — the
    *  scanner watches the db files and re-reads the row on change. */
-  watchSessionLabel(_projectPath: string, sessionId: string, onLabel: (label: string) => void): () => void {
-    return watchDevinSessionLabel(sessionId, onLabel)
+  watchSessionLabel(
+    projectPath: string,
+    sessionId: string,
+    onLabel: (label: string) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+    return watchDevinSessionLabel(sessionId, onLabel, effectiveIsolation)
   },
 
-  async getSessionPreview(_projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-    return readDevinSessionPreview(sessionId)
+  async getSessionPreview(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+    return readDevinSessionPreview(sessionId, effectiveIsolation)
   },
 
-  async getSessionHistory(_projectPath: string, sessionId: string): Promise<HistoryEntry[]> {
-    return readDevinSessionHistory(sessionId)
+  async getSessionHistory(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<HistoryEntry[]> {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+    return readDevinSessionHistory(sessionId, effectiveIsolation)
   },
 
   subscribeToSessionHistory(
-    _projectPath: string,
+    projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void {
-    return subscribeDevinSessionHistory(sessionId, onEntry)
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+    return subscribeDevinSessionHistory(sessionId, onEntry, effectiveIsolation)
   },
 
-  getSessionFilePath(_projectPath: string, sessionId: string): string | null {
-    return getDevinTranscriptPath(sessionId)
+  getSessionFilePath(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): string | null {
+    const effectiveIsolation = resolveEffectiveDevinIsolation(projectPath, isolation)
+    return getDevinTranscriptPath(sessionId, effectiveIsolation)
   },
 
   // ── Context insert ──────────────────────────────────────────────────────────
@@ -434,47 +582,54 @@ export const devinTool: CliTool = {
     return true
   },
 
-  async isLoggedIn(): Promise<boolean> {
-    return hasUsableCredentials()
+  async isLoggedIn(isolation?: ProjectIsolationContext): Promise<boolean> {
+    return hasUsableCredentials(isolation)
   },
 
-  async getLoginIdentifier(): Promise<string | null> {
-    if (!hasUsableCredentials()) return null
-    if (loginIdentifierCache && Date.now() - loginIdentifierCache.at < LOGIN_ID_CACHE_MS) {
-      return loginIdentifierCache.value
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    if (!hasUsableCredentials(isolation)) return null
+    const key = loginCacheKey(isolation)
+    const cached = loginIdentifierCache.get(key)
+    if (cached && Date.now() - cached.at < LOGIN_ID_CACHE_MS) {
+      return cached.value
     }
-    const value = await fetchLoginIdentifier()
-    loginIdentifierCache = { value, at: Date.now() }
+    const value = await fetchLoginIdentifier(isolation)
+    loginIdentifierCache.set(key, { value, at: Date.now() })
     return value
   },
 
-  async exportCredentials(): Promise<Record<string, unknown> | null> {
-    if (!hasUsableCredentials()) return null
+  async exportCredentials(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null> {
+    if (!hasUsableCredentials(isolation)) return null
     try {
-      return { credentialsToml: readFileSync(CREDENTIALS_TOML, 'utf-8') }
+      return { credentialsToml: readFileSync(getDevinCredentialsPath(isolation), 'utf-8') }
     } catch {
       return null
     }
   },
 
-  async importCredentials(credentials: Record<string, unknown>): Promise<void> {
+  async importCredentials(
+    credentials: Record<string, unknown>,
+    isolation?: ProjectIsolationContext
+  ): Promise<void> {
     const toml = credentials.credentialsToml
     if (typeof toml !== 'string' || !toml.trim()) return
+    const credentialsPath = getDevinCredentialsPath(isolation)
     try {
-      mkdirSync(dirname(CREDENTIALS_TOML), { recursive: true })
-      writeFileSync(CREDENTIALS_TOML, toml, 'utf-8')
-      loginIdentifierCache = null
+      mkdirSync(dirname(credentialsPath), { recursive: true })
+      writeFileSync(credentialsPath, toml, 'utf-8')
+      loginIdentifierCache.delete(loginCacheKey(isolation))
     } catch (e) {
       cliLog(LOG_CH, `[credentials] failed to import: ${e}`)
       throw e
     }
   },
 
-  async clearCredentials(): Promise<void> {
-    loginIdentifierCache = null
-    if (!existsSync(CREDENTIALS_TOML)) return
+  async clearCredentials(isolation?: ProjectIsolationContext): Promise<void> {
+    loginIdentifierCache.delete(loginCacheKey(isolation))
+    const credentialsPath = getDevinCredentialsPath(isolation)
+    if (!existsSync(credentialsPath)) return
     try {
-      unlinkSync(CREDENTIALS_TOML)
+      unlinkSync(credentialsPath)
     } catch (e) {
       cliLog(LOG_CH, `[credentials] failed to clear: ${e}`)
     }

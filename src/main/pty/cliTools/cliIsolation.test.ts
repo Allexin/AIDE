@@ -25,13 +25,15 @@ const hoisted = vi.hoisted(() => {
 
   const toolConfigState: Record<string, Record<string, unknown>> = {}
   const execFileMock = vi.fn()
+  const appConfigOverrides: { defaultToolId?: string | null } = {}
 
   return {
     root,
     fakeHostHome,
     fakeUserData,
     toolConfigState,
-    execFileMock
+    execFileMock,
+    appConfigOverrides
   }
 })
 
@@ -132,6 +134,17 @@ vi.mock('../../config/appConfig', async (importOriginal) => {
   }
 })
 
+vi.mock('../../config/appState', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../config/appState')>()
+  return {
+    ...actual,
+    getDefaultToolId: () =>
+      hoisted.appConfigOverrides.defaultToolId !== undefined
+        ? hoisted.appConfigOverrides.defaultToolId
+        : actual.getDefaultToolId()
+  }
+})
+
 vi.mock('../../config/accountStorage', () => ({
   getActiveAccount: vi.fn(() => null),
   getSubscriptionUsageCache: vi.fn(() => null),
@@ -142,13 +155,15 @@ vi.mock('../../config/accountStorage', () => ({
   updateAccount: vi.fn()
 }))
 
+import type { BrowserWindow } from 'electron'
+import * as nodePty from 'node-pty'
 import {
   ensureIsolationDirectories,
   resolveProjectIsolationContext,
   writeProjectIsolationFlag,
   type ProjectIsolationContext
 } from '../../config/projectIsolation'
-import { buildPtyLaunchEnv } from '../ptyManager'
+import { PtyManager, buildPtyLaunchEnv } from '../ptyManager'
 import { startHeadless, type HeadlessRunOptions } from '../../pipeline/headless'
 import {
   CLAUDE_ISOLATION_UNSET_AUTH_ENV,
@@ -196,8 +211,37 @@ import {
   locateSessionStoreDbPath,
   readCursorStoreHistory
 } from './cursorAgentStoreScanner'
+import {
+  DEVIN_ISOLATION_UNSET_ENV,
+  buildDevinAuthStatusEnv,
+  buildDevinIsolationEnvOverrides,
+  devinTool,
+  getDevinCredentialsPath,
+  getDevinTrustedWorkspacesPath
+} from './devin'
+import { getDevinUserConfigPath, writeTabHookConfig } from './devinHooks'
+import {
+  getDevinCliDir,
+  getDevinDataDir,
+  getDevinDbPath,
+  getDevinTranscriptPath
+} from './devinScanner'
+import {
+  ANTIGRAVITY_ISOLATION_UNSET_ENV,
+  antigravityTool,
+  buildAntigravityIsolationEnvOverrides
+} from './antigravity'
+import {
+  getAntigravityDataDir,
+  getAntigravityDbPath,
+  getAntigravityTranscriptPath
+} from './antigravityScanner'
+import {
+  getCachedAntigravityEmail,
+  recordAntigravityEmail
+} from './antigravityUsage'
 import { disposeCache, flush } from './sessionMetaCache'
-import type { CliTool, HistoryEntry, LaunchMcpServer } from './types'
+import type { CliTool, HistoryEntry, LaunchContext, LaunchMcpServer } from './types'
 
 const ORIGINAL_CODEX_HOME = process.env.CODEX_HOME
 const tempDirs: string[] = []
@@ -238,6 +282,7 @@ function makeFakeJwt(payload: Record<string, unknown>): string {
 beforeEach(() => {
   vi.clearAllMocks()
   delete process.env.CODEX_HOME
+  hoisted.appConfigOverrides.defaultToolId = undefined
   for (const key of Object.keys(hoisted.toolConfigState)) {
     delete hoisted.toolConfigState[key]
   }
@@ -2176,5 +2221,1330 @@ describe('Cursor Agent isolation', () => {
       ])
     ).toBe('std-after')
     expect(stdEmitted).toEqual(['std-after'])
+  })
+})
+
+function createDevinTestDb(dbPath: string): NodeSqliteDb {
+  mkdirSync(dirname(dbPath), { recursive: true })
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const Database = require('better-sqlite3') as new (p: string) => NodeSqliteDb
+  const db = new Database(dbPath)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      working_directory TEXT,
+      title TEXT,
+      last_activity_at INTEGER,
+      hidden INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS message_nodes (
+      row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT,
+      node_id INTEGER,
+      parent_node_id INTEGER,
+      chat_message TEXT
+    );
+    CREATE TABLE IF NOT EXISTS prompt_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT,
+      content TEXT,
+      is_shell INTEGER DEFAULT 0
+    );
+  `)
+  return db
+}
+
+function createAntigravityTestDb(dbPath: string): NodeSqliteDb {
+  mkdirSync(dirname(dbPath), { recursive: true })
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const Database = require('better-sqlite3') as new (p: string) => NodeSqliteDb
+  const db = new Database(dbPath)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT,
+      preview TEXT,
+      last_modified_time TEXT,
+      workspace_uris TEXT,
+      parent_conversation_id TEXT DEFAULT '',
+      nesting_depth INTEGER DEFAULT 0
+    );
+  `)
+  return db
+}
+
+function toFileUri(path: string): string {
+  const normalized = path.replace(/\\/g, '/')
+  return normalized.startsWith('/') ? `file://${normalized}` : `file:///${normalized}`
+}
+
+describe('Devin isolation', () => {
+  it('declares supportsIsolation, strips inherited DEVIN_* env vars case-insensitively in PTY/headless/auth-status, and isolates skillDirs.global', () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('devin-env-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('devin-env-std-')
+
+    expect(devinTool.supportsIsolation).toBe(true)
+    expect(devinTool.getIsolationEnvOverrides?.(stdCtx)).toEqual({})
+
+    const prevCustom = process.env.devin_custom_override
+    const prevApiKey = process.env.Devin_Api_Key
+    process.env.devin_custom_override = 'custom-host-val'
+    process.env.Devin_Api_Key = 'host-devin-key'
+    try {
+      const isoOverrides = devinTool.getIsolationEnvOverrides?.(isoCtx)
+      for (const key of DEVIN_ISOLATION_UNSET_ENV) {
+        expect(Object.prototype.hasOwnProperty.call(isoOverrides, key)).toBe(true)
+        expect(isoOverrides?.[key]).toBeUndefined()
+      }
+      expect(Object.prototype.hasOwnProperty.call(isoOverrides, 'devin_custom_override')).toBe(true)
+      expect(isoOverrides?.devin_custom_override).toBeUndefined()
+      expect(Object.prototype.hasOwnProperty.call(isoOverrides, 'Devin_Api_Key')).toBe(true)
+      expect(isoOverrides?.Devin_Api_Key).toBeUndefined()
+
+      // Populated host env with mixed-case Devin keys: isolated PTY + headless strip them; Standard preserves them
+      const hostEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        devin_api_key: 'sk-devin-host',
+        Devin_Config_Home: '/host/devin-cfg',
+        DEVIN_SESSIONS_DIR: '/host/devin-sessions',
+        DEVIN_WORKER_CACHE_DIR: '/host/devin-worker',
+        DEVIN_REMOTE_STATE_DIR: '/host/devin-remote',
+        devin_custom_override: 'custom-host-val',
+        UNRELATED_VAR: 'keep'
+      }
+
+      const isoPtyEnv = buildPtyLaunchEnv(
+        hostEnv,
+        'tab-devin-iso',
+        isoProj,
+        undefined,
+        undefined,
+        undefined,
+        isoCtx,
+        isoOverrides
+      )
+      expect(isoPtyEnv.devin_api_key).toBeUndefined()
+      expect(isoPtyEnv.Devin_Config_Home).toBeUndefined()
+      expect(isoPtyEnv.DEVIN_SESSIONS_DIR).toBeUndefined()
+      expect(isoPtyEnv.DEVIN_WORKER_CACHE_DIR).toBeUndefined()
+      expect(isoPtyEnv.DEVIN_REMOTE_STATE_DIR).toBeUndefined()
+      expect(isoPtyEnv.devin_custom_override).toBeUndefined()
+      expect(isoPtyEnv.UNRELATED_VAR).toBe('keep')
+
+      const stdPtyEnv = buildPtyLaunchEnv(
+        hostEnv,
+        'tab-devin-std',
+        stdProj,
+        undefined,
+        undefined,
+        undefined,
+        stdCtx,
+        devinTool.getIsolationEnvOverrides?.(stdCtx)
+      )
+      expect(stdPtyEnv.devin_api_key).toBe('sk-devin-host')
+      expect(stdPtyEnv.DEVIN_SESSIONS_DIR).toBe('/host/devin-sessions')
+
+      // Headless strips them too
+      const captured: HeadlessRunOptions[] = []
+      const wrappedDevin: CliTool = {
+        ...devinTool,
+        headless: {
+          run: (opts) => {
+            captured.push(opts)
+            return {
+              result: Promise.resolve({
+                ok: true,
+                sessionId: 'd1',
+                structured: null,
+                finalText: 'ok',
+                costUsd: null,
+                warnings: [],
+                error: null
+              }),
+              cancel: async () => {}
+            }
+          }
+        }
+      }
+      startHeadless(wrappedDevin, {
+        cwd: isoProj,
+        runDir: isoProj,
+        prompt: 'hi',
+        permissions: 'read-only',
+        label: 'devin-iso-env',
+        isolation: isoCtx,
+        env: hostEnv
+      })
+      expect(captured).toHaveLength(1)
+      expect(captured[0].env.devin_api_key).toBeUndefined()
+      expect(captured[0].env.Devin_Config_Home).toBeUndefined()
+      expect(captured[0].env.DEVIN_SESSIONS_DIR).toBeUndefined()
+      expect(captured[0].env.devin_custom_override).toBeUndefined()
+      expect(captured[0].env.HOME).toBe(isoCtx.homeDir)
+
+      // buildDevinAuthStatusEnv strips mixed-case DEVIN_* and applies base isolation env; Standard returns undefined
+      const authStatusEnv = buildDevinAuthStatusEnv(isoCtx, {
+        ...hostEnv,
+        appdata: '/host/appdata',
+        xdg_data_home: '/host/xdg-data'
+      })
+      expect(authStatusEnv?.APPDATA).toBe(isoCtx.appDataDir)
+      expect(authStatusEnv?.XDG_DATA_HOME).toBe(isoCtx.xdgDataHome)
+      expect(authStatusEnv?.appdata).toBeUndefined()
+      expect(authStatusEnv?.xdg_data_home).toBeUndefined()
+      expect(authStatusEnv?.devin_api_key).toBeUndefined()
+      expect(authStatusEnv?.DEVIN_REMOTE_STATE_DIR).toBeUndefined()
+      expect(authStatusEnv?.devin_custom_override).toBeUndefined()
+      expect(buildDevinAuthStatusEnv(stdCtx)).toBeUndefined()
+      expect(buildDevinIsolationEnvOverrides(stdCtx, hostEnv)).toEqual({})
+    } finally {
+      if (prevCustom === undefined) delete process.env.devin_custom_override
+      else process.env.devin_custom_override = prevCustom
+      if (prevApiKey === undefined) delete process.env.Devin_Api_Key
+      else process.env.Devin_Api_Key = prevApiKey
+    }
+
+    // skillDirs.global ignores host XDG_CONFIG_HOME when isolated, honors it when Standard
+    const prevXdg = process.env.XDG_CONFIG_HOME
+    process.env.XDG_CONFIG_HOME = makeTempDir('devin-host-xdg-')
+    try {
+      expect(devinTool.skillDirs?.global?.(hoisted.fakeHostHome, isoCtx)).toEqual([
+        join(isoCtx.xdgConfigHome, 'devin', 'skills'),
+        join(isoCtx.homeDir, '.devin', 'skills')
+      ])
+      expect(devinTool.skillDirs?.global?.(hoisted.fakeHostHome, stdCtx)).toEqual([
+        join(process.env.XDG_CONFIG_HOME, 'devin', 'skills'),
+        join(hoisted.fakeHostHome, '.devin', 'skills')
+      ])
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = prevXdg
+    }
+  })
+
+  it('resolves platform-specific data/config/cred/trust paths and always passes --config with read_config_from disabled when isolated', async () => {
+    // Cross-platform layout verification (win32 vs linux)
+    const winCtx = resolveProjectIsolationContext('E:\\Proj\\DevinIso', {
+      isolated: true,
+      platform: 'win32',
+      userDir: 'E:\\Proj\\DevinIso\\.aide\\users\\u1'
+    })
+    expect(getDevinDataDir(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'devin'))
+    expect(getDevinCliDir(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'devin', 'cli'))
+    expect(getDevinDbPath(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'devin', 'cli', 'sessions.db'))
+    expect(getDevinTranscriptPath('s1', winCtx, 'win32')).toBe(
+      win32.join(winCtx.appDataDir, 'devin', 'cli', 'transcripts', 's1.json')
+    )
+    expect(getDevinCredentialsPath(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'devin', 'credentials.toml'))
+    expect(getDevinTrustedWorkspacesPath(winCtx, 'win32')).toBe(
+      win32.join(winCtx.appDataDir, 'devin', 'cli', 'trusted_workspaces.json')
+    )
+    expect(getDevinUserConfigPath(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'devin', 'config.json'))
+
+    const linuxCtx = resolveProjectIsolationContext('/proj/devin-iso', {
+      isolated: true,
+      platform: 'linux',
+      userDir: '/proj/devin-iso/.aide/users/u1'
+    })
+    expect(getDevinDataDir(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgDataHome, 'devin'))
+    expect(getDevinCliDir(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgDataHome, 'devin', 'cli'))
+    expect(getDevinDbPath(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgDataHome, 'devin', 'cli', 'sessions.db'))
+    expect(getDevinTranscriptPath('s1', linuxCtx, 'linux')).toBe(
+      posix.join(linuxCtx.xdgDataHome, 'devin', 'cli', 'transcripts', 's1.json')
+    )
+    expect(getDevinCredentialsPath(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgDataHome, 'devin', 'credentials.toml'))
+    expect(getDevinTrustedWorkspacesPath(linuxCtx, 'linux')).toBe(
+      posix.join(linuxCtx.xdgDataHome, 'devin', 'cli', 'trusted_workspaces.json')
+    )
+    expect(getDevinUserConfigPath(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgConfigHome, 'devin', 'config.json'))
+
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('devin-cfg-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('devin-cfg-std-')
+    const hostAppData = makeTempDir('devin-host-appdata-')
+    const hostXdgConfig = makeTempDir('devin-host-xdg-cfg-')
+    const hostXdgData = makeTempDir('devin-host-xdg-data-')
+    const prevAppData = process.env.APPDATA
+    const prevXdgConfig = process.env.XDG_CONFIG_HOME
+    const prevXdgData = process.env.XDG_DATA_HOME
+    process.env.APPDATA = hostAppData
+    process.env.XDG_CONFIG_HOME = hostXdgConfig
+    process.env.XDG_DATA_HOME = hostXdgData
+
+    try {
+      // Seed host config.json with host-only settings and claude/cursor enabled
+      const hostUserCfg = getDevinUserConfigPath(stdCtx)
+      mkdirSync(dirname(hostUserCfg), { recursive: true })
+      writeFileSync(
+        hostUserCfg,
+        JSON.stringify({ theme: 'host-theme', read_config_from: { claude: true, cursor: true } }),
+        'utf-8'
+      )
+
+      // Seed isolated config.json with isolated setting + claude/cursor=true (must be overridden to false)
+      const isoUserCfg = getDevinUserConfigPath(isoCtx)
+      mkdirSync(dirname(isoUserCfg), { recursive: true })
+      writeFileSync(
+        isoUserCfg,
+        JSON.stringify({ theme: 'iso-theme', read_config_from: { claude: true, cursor: true } }),
+        'utf-8'
+      )
+
+      // Standard prepareLaunch with hook: null emits no --config
+      expect(
+        devinTool.prepareLaunch!({
+          tabId: 'tab-std-nohook',
+          projectPath: stdProj,
+          hook: null,
+          mcpServers: [],
+          isolation: stdCtx
+        })
+      ).toEqual({})
+
+      // Isolated prepareLaunch with hook: null STILL emits --config with read_config_from: { claude: false, cursor: false }
+      const isoNoHook = devinTool.prepareLaunch!({
+        tabId: 'tab-iso-nohook',
+        projectPath: isoProj,
+        hook: null,
+        mcpServers: [],
+        isolation: isoCtx
+      })
+      activeCleanups.push(() => devinTool.deregisterTab!('tab-iso-nohook'))
+      expect(isoNoHook.args).toContain(' --config ')
+      const noHookCfgPath = join(isoCtx.hooksDir, 'devin-tab-iso-nohook.json')
+      expect(existsSync(noHookCfgPath)).toBe(true)
+      const noHookCfg = JSON.parse(readFileSync(noHookCfgPath, 'utf-8')) as Record<string, unknown>
+      expect(noHookCfg.theme).toBe('iso-theme')
+      expect(noHookCfg.read_config_from).toEqual({ claude: false, cursor: false })
+      expect(noHookCfg.hooks).toBeUndefined()
+
+      // Isolated prepareLaunch with hook merges hooks AND forces read_config_from: { claude: false, cursor: false }
+      const isoWithHook = devinTool.prepareLaunch!({
+        tabId: 'tab-iso-hook',
+        projectPath: isoProj,
+        hook: { port: 43210, token: 'tok-1' },
+        mcpServers: [],
+        isolation: isoCtx
+      })
+      activeCleanups.push(() => devinTool.deregisterTab!('tab-iso-hook'))
+      expect(isoWithHook.args).toContain(' --config ')
+      const withHookCfgPath = join(isoCtx.hooksDir, 'devin-tab-iso-hook.json')
+      const withHookCfg = JSON.parse(readFileSync(withHookCfgPath, 'utf-8')) as {
+        theme?: string
+        read_config_from?: Record<string, boolean>
+        hooks?: Record<string, unknown[]>
+      }
+      expect(withHookCfg.theme).toBe('iso-theme')
+      expect(withHookCfg.read_config_from).toEqual({ claude: false, cursor: false })
+      expect(withHookCfg.hooks?.SessionStart).toHaveLength(1)
+      expect(withHookCfg.hooks?.Stop).toHaveLength(1)
+
+      // writeTabHookConfig with hook: null returns null for Standard
+      expect(writeTabHookConfig('tab-std-direct', null, stdCtx)).toBeNull()
+
+      // prepareProject writes trusted_workspaces.json inside isolated dir without touching host
+      await devinTool.prepareProject!(isoProj, isoCtx)
+      expect(existsSync(getDevinTrustedWorkspacesPath(isoCtx))).toBe(true)
+      expect(existsSync(getDevinTrustedWorkspacesPath(stdCtx))).toBe(false)
+
+      await devinTool.prepareProject!(stdProj, stdCtx)
+      expect(existsSync(getDevinTrustedWorkspacesPath(stdCtx))).toBe(true)
+      const hostTrusted = JSON.parse(readFileSync(getDevinTrustedWorkspacesPath(stdCtx), 'utf-8')) as {
+        trusted_paths: string[]
+      }
+      expect(hostTrusted.trusted_paths.some((p) => p.includes('devin-cfg-iso-'))).toBe(false)
+
+      // Aborts isolated launch (both devinTool.prepareLaunch and PtyManager) if writing isolated config fails;
+      // preserves Standard fallback behavior when config writing fails in Standard mode.
+      const { projectPath: failIsoProj, ctx: failIsoCtx } = makeIsolatedProject('devin-cfg-fail-iso-')
+      rmSync(failIsoCtx.hooksDir, { recursive: true, force: true })
+      writeFileSync(failIsoCtx.hooksDir, 'not-a-directory', 'utf-8')
+
+      expect(() =>
+        devinTool.prepareLaunch!({
+          tabId: 'tab-fail-iso',
+          projectPath: failIsoProj,
+          hook: null,
+          mcpServers: [],
+          isolation: failIsoCtx
+        })
+      ).toThrow(/Cannot launch Devin in Isolated mode/)
+
+      const spawnMock = vi.mocked(nodePty.spawn)
+      spawnMock.mockClear()
+      const fakeWin = {
+        isDestroyed: () => false,
+        webContents: { send: vi.fn() }
+      } as unknown as BrowserWindow
+      const isoMgr = new PtyManager(fakeWin, failIsoProj, {}, false, failIsoCtx)
+      await expect(isoMgr.createNewSessionTab('devin', ['devin'])).rejects.toThrow(
+        /Cannot launch Devin in Isolated mode/
+      )
+      await expect(isoMgr.resumeSessionTab('sess-1', 'devin', ['devin'])).rejects.toThrow(
+        /Cannot launch Devin in Isolated mode/
+      )
+      expect(spawnMock).not.toHaveBeenCalled()
+
+      // Standard mode: if writing hook config fails (or prepareLaunch throws), Standard falls back and still spawns
+      const stdHooksDir = join(hoisted.fakeUserData, 'aide-hooks')
+      rmSync(stdHooksDir, { recursive: true, force: true })
+      writeFileSync(stdHooksDir, 'not-a-directory', 'utf-8')
+      try {
+        expect(
+          devinTool.prepareLaunch!({
+            tabId: 'tab-fail-std',
+            projectPath: stdProj,
+            hook: { port: 43210, token: 'tok-std' },
+            mcpServers: [],
+            isolation: stdCtx
+          })
+        ).toEqual({})
+
+        const fakePty = {
+          pid: 12345,
+          write: vi.fn(),
+          resize: vi.fn(),
+          kill: vi.fn(),
+          onData: vi.fn(() => ({ dispose: () => {} })),
+          onExit: vi.fn(() => ({ dispose: () => {} }))
+        }
+        spawnMock.mockReturnValue(fakePty as unknown as nodePty.IPty)
+        const stdMgr = new PtyManager(fakeWin, stdProj, {}, true, stdCtx)
+        const stdTab = await stdMgr.createNewSessionTab('devin', ['devin'])
+        activeCleanups.push(() => stdMgr.disposeAll())
+        expect(stdTab.toolId).toBe('devin')
+        expect(spawnMock).toHaveBeenCalledTimes(1)
+      } finally {
+        rmSync(stdHooksDir, { recursive: true, force: true })
+      }
+
+      // Session restoration regression: partial Devin config failure in createInitialTabs returns
+      // earlier restored PTYs without rejecting or leaking, and dead-session fallback catches
+      // isolated Devin launch errors inside the health-check callback and falls back to plain-shell.
+      const { projectPath: restoreIsoProj, ctx: restoreIsoCtx } = makeIsolatedProject('devin-restore-iso-')
+      const realDevinPrepareLaunch = devinTool.prepareLaunch!.bind(devinTool)
+      const devinWithPrepare = devinTool as Required<Pick<CliTool, 'prepareLaunch'>>
+      const devinPrepareSpy = vi.spyOn(devinWithPrepare, 'prepareLaunch').mockImplementation((ctx: LaunchContext) =>
+        realDevinPrepareLaunch({
+          ...ctx,
+          // Point only Devin's config write at a file-occupied hooksDir so real writeTabHookConfig fails
+          // while codex and plain-shell can still initialize restoreIsoCtx cleanly.
+          isolation: ctx.isolation ? { ...ctx.isolation, hooksDir: failIsoCtx.hooksDir } : ctx.isolation
+        })
+      )
+      try {
+        const makeMockPty = (pid: number) => {
+          const dataHandlers: Array<(chunk: string) => void> = []
+          const pty = {
+            pid,
+            write: vi.fn(),
+            resize: vi.fn(),
+            kill: vi.fn(),
+            onData: vi.fn((cb: (chunk: string) => void) => {
+              dataHandlers.push(cb)
+              return { dispose: () => {} }
+            }),
+            onExit: vi.fn(() => ({ dispose: () => {} })),
+            emitData: (chunk: string) => {
+              for (const cb of dataHandlers) cb(chunk)
+            }
+          }
+          return pty
+        }
+
+        const spawnedPtys: Array<ReturnType<typeof makeMockPty>> = []
+        spawnMock.mockReset()
+        spawnMock.mockImplementation(() => {
+          const next = makeMockPty(20000 + spawnedPtys.length)
+          spawnedPtys.push(next)
+          return next as unknown as nodePty.IPty
+        })
+
+        const sendMock = vi.fn()
+        const restoreWin = {
+          isDestroyed: () => false,
+          webContents: { send: sendMock }
+        } as unknown as BrowserWindow
+
+        // 1. Partial restore: codex succeeds, Devin fails isolated config write -> returns codex tab without rejecting
+        hoisted.appConfigOverrides.defaultToolId = 'devin'
+        const restoreMgr = new PtyManager(restoreWin, restoreIsoProj, {}, false, restoreIsoCtx)
+        activeCleanups.push(() => restoreMgr.disposeAll())
+        const partial = await restoreMgr.createInitialTabs(
+          [
+            { sessionId: 'codex-s1', title: 'Codex Session', toolId: 'codex' },
+            { sessionId: 'devin-s1', title: 'Devin Session', toolId: 'devin' }
+          ],
+          undefined,
+          ['codex', 'devin']
+        )
+        expect(partial.tabs).toHaveLength(1)
+        expect(partial.tabs[0]).toMatchObject({ toolId: 'codex', sessionId: 'codex-s1' })
+        expect(partial.activeSessionId).toBe('codex-s1')
+        expect(spawnMock).toHaveBeenCalledTimes(1)
+
+        // 2. When that restored codex session turns out dead and defaultTool is isolated Devin (which fails),
+        //    the error does NOT escape the health-check callback and falls back cleanly to plain-shell.
+        expect(() => spawnedPtys[0].emitData('command not found')).not.toThrow()
+        expect(sendMock).toHaveBeenCalledWith('terminal:tab-closed', { tabId: partial.tabs[0].tabId })
+        expect(sendMock).toHaveBeenCalledWith(
+          'terminal:new-tab',
+          expect.objectContaining({ toolId: 'plain-shell', sessionId: null })
+        )
+        expect(spawnMock).toHaveBeenCalledTimes(2)
+
+        // 3. When ALL selected restore entries fail isolated config write (and defaultTool also fails),
+        //    createInitialTabs falls back cleanly to plain-shell with zero orphaned PTYs.
+        const allFailMgr = new PtyManager(restoreWin, restoreIsoProj, {}, false, restoreIsoCtx)
+        activeCleanups.push(() => allFailMgr.disposeAll())
+        const allFail = await allFailMgr.createInitialTabs(
+          [{ sessionId: 'devin-only', title: 'Devin Only', toolId: 'devin' }],
+          'devin',
+          ['devin']
+        )
+        expect(allFail.tabs).toHaveLength(1)
+        expect(allFail.tabs[0].toolId).toBe('plain-shell')
+        expect(allFail.activeSessionId).toBeNull()
+
+        // 4. Post-PTY failure rollback: if onSessionAssigned or ensureToolWatcher throws AFTER spawnPty,
+        //    the spawned PTY is killed, deregistered, and removed from PtyManager.getTabs() before recovery.
+        const postPtyResumePtys: Array<ReturnType<typeof makeMockPty>> = []
+        spawnMock.mockReset()
+        spawnMock.mockImplementation(() => {
+          const next = makeMockPty(30000 + postPtyResumePtys.length)
+          postPtyResumePtys.push(next)
+          return next as unknown as nodePty.IPty
+        })
+        const rollbackResumeMgr = new PtyManager(restoreWin, restoreIsoProj, {}, false, restoreIsoCtx)
+        activeCleanups.push(() => rollbackResumeMgr.disposeAll())
+        rollbackResumeMgr.onSessionAssigned = (_tabId, sid) => {
+          if (sid === 'codex-post-pty-fail') throw new Error('post-pty assign boom')
+        }
+        const rolledBackRestore = await rollbackResumeMgr.createInitialTabs(
+          [
+            { sessionId: 'codex-ok', title: 'Codex OK', toolId: 'codex' },
+            { sessionId: 'codex-post-pty-fail', title: 'Codex Fail', toolId: 'codex' }
+          ],
+          undefined,
+          ['codex']
+        )
+        expect(rolledBackRestore.tabs).toHaveLength(1)
+        expect(rolledBackRestore.tabs[0].sessionId).toBe('codex-ok')
+        expect(postPtyResumePtys).toHaveLength(2)
+        expect(postPtyResumePtys[0].kill).not.toHaveBeenCalled()
+        expect(postPtyResumePtys[1].kill).toHaveBeenCalledTimes(1)
+        expect(rollbackResumeMgr.getTabs().map((t) => t.sessionId)).toEqual(['codex-ok'])
+
+        // Post-PTY failure inside ensureToolWatcher during spawnNewSessionTab rolls back the PTY before plain-shell fallback
+        const postPtyNewPtys: Array<ReturnType<typeof makeMockPty>> = []
+        spawnMock.mockReset()
+        spawnMock.mockImplementation(() => {
+          const next = makeMockPty(31000 + postPtyNewPtys.length)
+          postPtyNewPtys.push(next)
+          return next as unknown as nodePty.IPty
+        })
+        const watchSpy = vi.spyOn(codexTool, 'watchForNewSessions').mockImplementationOnce(() => {
+          throw new Error('post-pty watcher boom')
+        })
+        try {
+          const rollbackNewMgr = new PtyManager(restoreWin, restoreIsoProj, {}, false, restoreIsoCtx)
+          activeCleanups.push(() => rollbackNewMgr.disposeAll())
+          const rolledBackNew = await rollbackNewMgr.createInitialTabs([], 'codex', ['codex'])
+          expect(rolledBackNew.tabs).toHaveLength(1)
+          expect(rolledBackNew.tabs[0].toolId).toBe('plain-shell')
+          expect(postPtyNewPtys).toHaveLength(2)
+          expect(postPtyNewPtys[0].kill).toHaveBeenCalledTimes(1)
+          expect(postPtyNewPtys[1].kill).not.toHaveBeenCalled()
+          expect(rollbackNewMgr.getTabs().map((t) => t.toolId)).toEqual(['plain-shell'])
+        } finally {
+          watchSpy.mockRestore()
+        }
+
+        // 5. Standard projects (both omitted isolation and explicitly false isolation) preserve original error
+        //    propagation in createInitialTabs (restore + initial launch) and handleRestoreDeadSessions.
+        hoisted.appConfigOverrides.defaultToolId = 'codex'
+        for (const mode of ['absent', 'false'] as const) {
+          const stdIsoArg = mode === 'absent' ? undefined : stdCtx
+
+          // 5a. Restore launch failure propagates instead of silently skipping
+          spawnMock.mockReset()
+          spawnMock.mockImplementationOnce(() => {
+            throw new Error(`std-restore-boom-${mode}`)
+          })
+          const stdRestoreMgr = new PtyManager(restoreWin, stdProj, {}, true, stdIsoArg)
+          activeCleanups.push(() => stdRestoreMgr.disposeAll())
+          await expect(
+            stdRestoreMgr.createInitialTabs(
+              [{ sessionId: 'codex-std-1', title: 'Codex Std', toolId: 'codex' }],
+              undefined,
+              ['codex']
+            )
+          ).rejects.toThrow(`std-restore-boom-${mode}`)
+
+          // 5b. Initial tab launch failure propagates instead of silently opening plain-shell
+          spawnMock.mockReset()
+          spawnMock.mockImplementationOnce(() => {
+            throw new Error(`std-initial-boom-${mode}`)
+          })
+          const stdInitMgr = new PtyManager(restoreWin, stdProj, {}, true, stdIsoArg)
+          activeCleanups.push(() => stdInitMgr.disposeAll())
+          await expect(stdInitMgr.createInitialTabs([], 'codex', ['codex'])).rejects.toThrow(
+            `std-initial-boom-${mode}`
+          )
+
+          // 5c. Dead-session fallback failure propagates instead of silently falling back to plain-shell
+          const stdDeadPty = makeMockPty(32000)
+          spawnMock.mockReset()
+          spawnMock
+            .mockImplementationOnce(() => stdDeadPty as unknown as nodePty.IPty)
+            .mockImplementationOnce(() => {
+              throw new Error(`std-dead-fallback-boom-${mode}`)
+            })
+          const stdDeadMgr = new PtyManager(restoreWin, stdProj, {}, true, stdIsoArg)
+          activeCleanups.push(() => stdDeadMgr.disposeAll())
+          await stdDeadMgr.createInitialTabs(
+            [{ sessionId: 'codex-std-dead', title: 'Codex Dead', toolId: 'codex' }],
+            undefined,
+            ['codex']
+          )
+          expect(() => stdDeadPty.emitData('command not found')).toThrow(`std-dead-fallback-boom-${mode}`)
+        }
+      } finally {
+        devinPrepareSpy.mockRestore()
+      }
+    } finally {
+      if (prevAppData === undefined) delete process.env.APPDATA
+      else process.env.APPDATA = prevAppData
+      if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = prevXdgConfig
+      if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = prevXdgData
+    }
+  })
+
+  it('isolates credentials.toml, devin auth status env, and scoped loginIdentifierCache across host and isolated projects', async () => {
+    const { ctx: isoCtxA } = makeIsolatedProject('devin-cred-a-')
+    const { ctx: isoCtxB } = makeIsolatedProject('devin-cred-b-')
+    const { ctx: stdCtx } = makeStandardProject('devin-cred-std-')
+
+    const hostAppData = makeTempDir('devin-cred-host-appdata-')
+    const hostXdgData = makeTempDir('devin-cred-host-xdg-')
+    const prevAppData = process.env.APPDATA
+    const prevXdgData = process.env.XDG_DATA_HOME
+    const prevDevinKey = process.env.DEVIN_API_KEY
+    process.env.APPDATA = hostAppData
+    process.env.XDG_DATA_HOME = hostXdgData
+    process.env.DEVIN_API_KEY = 'host-leak-key'
+
+    try {
+      // Import distinct credentials for host, project A, and project B
+      await devinTool.importCredentials!({ credentialsToml: 'windsurf_api_key = "host-tok"\n' }, stdCtx)
+      expect(await devinTool.isLoggedIn!(stdCtx)).toBe(true)
+      expect(await devinTool.isLoggedIn!(isoCtxA)).toBe(false)
+      expect(await devinTool.getLoginIdentifier!(isoCtxA)).toBeNull()
+      expect(await devinTool.exportCredentials!(isoCtxA)).toBeNull()
+
+      await devinTool.importCredentials!({ credentialsToml: 'windsurf_api_key = "iso-a-tok"\n' }, isoCtxA)
+      await devinTool.importCredentials!({ credentialsToml: 'windsurf_api_key = "iso-b-tok"\n' }, isoCtxB)
+
+      expect(await devinTool.exportCredentials!(isoCtxA)).toEqual({
+        credentialsToml: 'windsurf_api_key = "iso-a-tok"\n'
+      })
+      expect(await devinTool.exportCredentials!(isoCtxB)).toEqual({
+        credentialsToml: 'windsurf_api_key = "iso-b-tok"\n'
+      })
+      expect(await devinTool.exportCredentials!(stdCtx)).toEqual({
+        credentialsToml: 'windsurf_api_key = "host-tok"\n'
+      })
+
+      // Mock `devin auth status` to return different emails depending on env
+      hoisted.execFileMock.mockImplementation(
+        (
+          _cmd: string,
+          _args: string[],
+          opts: { env?: NodeJS.ProcessEnv },
+          cb?: (err: Error | null, stdout: string, stderr: string) => void
+        ) => {
+          if (!opts.env) {
+            cb?.(null, 'Email: host@devin.test\n', '')
+          } else if (opts.env.HOME === isoCtxA.homeDir) {
+            cb?.(null, 'Email: iso-a@devin.test\n', '')
+          } else if (opts.env.HOME === isoCtxB.homeDir) {
+            cb?.(null, 'Email: iso-b@devin.test\n', '')
+          } else {
+            cb?.(new Error('unexpected env'), '', '')
+          }
+          return {}
+        }
+      )
+
+      // Host, A, and B resolve and cache independently without cross-contamination
+      expect(await devinTool.getLoginIdentifier!(stdCtx)).toBe('host@devin.test')
+      expect(await devinTool.getLoginIdentifier!(isoCtxA)).toBe('iso-a@devin.test')
+      expect(await devinTool.getLoginIdentifier!(isoCtxB)).toBe('iso-b@devin.test')
+      expect(hoisted.execFileMock).toHaveBeenCalledTimes(3)
+
+      // Verify isolated auth status calls received isolated env with DEVIN_API_KEY stripped
+      const callAOpts = hoisted.execFileMock.mock.calls[1][2] as { env?: NodeJS.ProcessEnv }
+      expect(callAOpts.env?.HOME).toBe(isoCtxA.homeDir)
+      expect(callAOpts.env?.APPDATA).toBe(isoCtxA.appDataDir)
+      expect(callAOpts.env?.DEVIN_API_KEY).toBeUndefined()
+
+      // Subsequent lookups hit per-scope caches (no extra subprocess calls)
+      expect(await devinTool.getLoginIdentifier!(stdCtx)).toBe('host@devin.test')
+      expect(await devinTool.getLoginIdentifier!(isoCtxA)).toBe('iso-a@devin.test')
+      expect(await devinTool.getLoginIdentifier!(isoCtxB)).toBe('iso-b@devin.test')
+      expect(hoisted.execFileMock).toHaveBeenCalledTimes(3)
+
+      // Clearing A invalidates A only, leaving B and host intact
+      await devinTool.clearCredentials!(isoCtxA)
+      expect(await devinTool.isLoggedIn!(isoCtxA)).toBe(false)
+      expect(await devinTool.getLoginIdentifier!(isoCtxA)).toBeNull()
+      expect(await devinTool.isLoggedIn!(isoCtxB)).toBe(true)
+      expect(await devinTool.getLoginIdentifier!(isoCtxB)).toBe('iso-b@devin.test')
+      expect(await devinTool.isLoggedIn!(stdCtx)).toBe(true)
+      expect(await devinTool.getLoginIdentifier!(stdCtx)).toBe('host@devin.test')
+    } finally {
+      if (prevAppData === undefined) delete process.env.APPDATA
+      else process.env.APPDATA = prevAppData
+      if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = prevXdgData
+      if (prevDevinKey === undefined) delete process.env.DEVIN_API_KEY
+      else process.env.DEVIN_API_KEY = prevDevinKey
+    }
+  })
+
+  it('isolates sessions.db scanner, preview, history, live subscription, label watcher, transcript path, and preserves Standard watcher timing', async () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('devin-sess-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('devin-sess-std-')
+
+    const hostAppData = makeTempDir('devin-sess-host-appdata-')
+    const hostXdgData = makeTempDir('devin-sess-host-xdg-')
+    const prevAppData = process.env.APPDATA
+    const prevXdgData = process.env.XDG_DATA_HOME
+    process.env.APPDATA = hostAppData
+    process.env.XDG_DATA_HOME = hostXdgData
+
+    try {
+      // Seed decoy session in host sessions.db for isoProj — isolated queries must ignore it
+      const hostDb = createDevinTestDb(getDevinDbPath(stdCtx))
+      hostDb
+        .prepare('INSERT INTO sessions (id, working_directory, title, last_activity_at, hidden) VALUES (?, ?, ?, ?, 0)')
+        .run('dev-host', isoProj, 'Host Decoy', Math.floor(Date.now() / 1000))
+      hostDb
+        .prepare('INSERT INTO prompt_history (session_id, content, is_shell) VALUES (?, ?, 0)')
+        .run('dev-host', 'Host prompt')
+      hostDb
+        .prepare('INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message) VALUES (?, ?, ?, ?)')
+        .run(
+          'dev-host',
+          1,
+          null,
+          JSON.stringify({ message_id: 'hm1', role: 'user', content: 'Host prompt', metadata: { is_user_input: true } })
+        )
+      hostDb.close()
+
+      expect(await devinTool.scanSessions(isoProj, isoCtx)).toEqual([])
+      expect(await devinTool.getSessionPreview!(isoProj, 'dev-host', isoCtx)).toEqual([])
+      expect(await devinTool.getSessionHistory!(isoProj, 'dev-host', isoCtx)).toEqual([])
+      expect(devinTool.getSessionFilePath!(isoProj, 'dev-iso-1', isoCtx)).toBe(
+        getDevinTranscriptPath('dev-iso-1', isoCtx)
+      )
+
+      // Start isolated session watcher before isolated cliDir exists
+      let resolveWatched!: (id: string) => void
+      const watchedPromise = new Promise<string>((resolve) => {
+        resolveWatched = resolve
+      })
+      const unsubWatch = devinTool.watchForNewSessions(
+        isoProj,
+        (session) => resolveWatched(session.sessionId),
+        isoCtx
+      )
+      activeCleanups.push(unsubWatch)
+
+      const isoDbPath = getDevinDbPath(isoCtx)
+      const isoDb = createDevinTestDb(isoDbPath)
+      isoDb
+        .prepare('INSERT INTO sessions (id, working_directory, title, last_activity_at, hidden) VALUES (?, ?, ?, ?, 0)')
+        .run('dev-iso-1', isoProj, 'Initial Title', Math.floor(Date.now() / 1000))
+      isoDb
+        .prepare('INSERT INTO prompt_history (session_id, content, is_shell) VALUES (?, ?, 0)')
+        .run('dev-iso-1', 'Isolated Devin prompt')
+      isoDb
+        .prepare('INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message) VALUES (?, ?, ?, ?)')
+        .run(
+          'dev-iso-1',
+          1,
+          null,
+          JSON.stringify({
+            message_id: 'im1',
+            role: 'user',
+            content: 'Isolated Devin prompt',
+            metadata: { is_user_input: true }
+          })
+        )
+      isoDb
+        .prepare('INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message) VALUES (?, ?, ?, ?)')
+        .run(
+          'dev-iso-1',
+          2,
+          1,
+          JSON.stringify({ message_id: 'im2', role: 'assistant', content: 'Isolated Devin reply' })
+        )
+      isoDb.close()
+
+      expect(
+        await Promise.race([
+          watchedPromise,
+          new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Devin watcher timed out')), 3000))
+        ])
+      ).toBe('dev-iso-1')
+
+      const scanned = await devinTool.scanSessions(isoProj, isoCtx)
+      expect(scanned).toHaveLength(1)
+      expect(scanned[0]).toMatchObject({
+        sessionId: 'dev-iso-1',
+        slug: 'Initial Title',
+        firstMessage: 'Isolated Devin prompt'
+      })
+      expect(await devinTool.getSessionPreview!(isoProj, 'dev-iso-1', isoCtx)).toEqual([
+        { role: 'user', text: 'Isolated Devin prompt' },
+        { role: 'assistant', text: 'Isolated Devin reply' }
+      ])
+      expect(await devinTool.getSessionHistory!(isoProj, 'dev-iso-1', isoCtx)).toHaveLength(2)
+
+      // Label watcher picks up updated title in isolated sessions.db
+      let resolveLabel!: (label: string) => void
+      const labelPromise = new Promise<string>((resolve) => {
+        resolveLabel = resolve
+      })
+      const unsubLabel = devinTool.watchSessionLabel!(isoProj, 'dev-iso-1', (label) => resolveLabel(label), isoCtx)
+      activeCleanups.push(unsubLabel)
+
+      // Live history subscription picks up appended node in isolated sessions.db
+      const liveEntries: HistoryEntry[] = []
+      let resolveLive!: () => void
+      const livePromise = new Promise<void>((resolve) => {
+        resolveLive = resolve
+      })
+      const unsubHist = devinTool.subscribeToSessionHistory!(
+        isoProj,
+        'dev-iso-1',
+        (entry) => {
+          liveEntries.push(entry)
+          resolveLive()
+        },
+        isoCtx
+      )
+      activeCleanups.push(unsubHist)
+
+      const isoDbUpdate = createDevinTestDb(isoDbPath)
+      isoDbUpdate.prepare('UPDATE sessions SET title = ? WHERE id = ?').run('Renamed Isolated Title', 'dev-iso-1')
+      isoDbUpdate
+        .prepare('INSERT INTO message_nodes (session_id, node_id, parent_node_id, chat_message) VALUES (?, ?, ?, ?)')
+        .run(
+          'dev-iso-1',
+          3,
+          2,
+          JSON.stringify({ message_id: 'im3', role: 'assistant', content: 'Live isolated Devin message' })
+        )
+      isoDbUpdate.close()
+
+      expect(
+        await Promise.race([
+          labelPromise,
+          new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Devin label watcher timed out')), 3000))
+        ])
+      ).toBe('Renamed Isolated Title')
+
+      await Promise.race([
+        livePromise,
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Devin history subscription timed out')), 3000))
+      ])
+      expect(liveEntries[0]).toEqual({
+        role: 'assistant',
+        blocks: [{ type: 'text', text: 'Live isolated Devin message' }]
+      })
+
+      // Standard watcher regression (absent and explicit false): keeps 5000ms poll timing when cliDir does not yet exist
+      for (const mode of ['absent', 'false'] as const) {
+        const freshHostAppData = makeTempDir(`devin-std-watch-appdata-${mode}-`)
+        const freshHostXdgData = makeTempDir(`devin-std-watch-xdg-${mode}-`)
+        process.env.APPDATA = freshHostAppData
+        process.env.XDG_DATA_HOME = freshHostXdgData
+
+        vi.useFakeTimers()
+        const emitted: string[] = []
+        let unsub: (() => void) | null = null
+        try {
+          unsub = devinTool.watchForNewSessions(
+            stdProj,
+            (s) => emitted.push(s.sessionId),
+            mode === 'absent' ? undefined : stdCtx
+          )
+
+          const stdDb = createDevinTestDb(getDevinDbPath(stdCtx))
+          stdDb
+            .prepare('INSERT INTO sessions (id, working_directory, title, last_activity_at, hidden) VALUES (?, ?, ?, ?, 0)')
+            .run(`dev-std-${mode}`, stdProj, 'Std Session', Math.floor(Date.now() / 1000))
+          stdDb.close()
+
+          // Should NOT fire early at 1000ms (no 500ms isolated fast-poll in Standard mode)
+          vi.advanceTimersByTime(1000)
+          expect(emitted).toEqual([])
+
+          // Fires at the 5000ms Standard poll interval
+          vi.advanceTimersByTime(4000)
+          expect(emitted).toEqual([`dev-std-${mode}`])
+        } finally {
+          unsub?.()
+          vi.useRealTimers()
+        }
+      }
+    } finally {
+      if (prevAppData === undefined) delete process.env.APPDATA
+      else process.env.APPDATA = prevAppData
+      if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = prevXdgData
+    }
+  })
+})
+
+describe('Antigravity isolation', () => {
+  it('declares supportsIsolation, strips ANTIGRAVITY_*/AGY_*/GEMINI_*/AMSC_TOKEN/GOOGLE_GEMINI_BASE_URL case-insensitively, sets forced file storage & auto-update vars, emits --no-server, and isolates skillDirs.global', () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('agy-env-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('agy-env-std-')
+
+    expect(antigravityTool.supportsIsolation).toBe(true)
+    expect(antigravityTool.getIsolationEnvOverrides?.(stdCtx)).toEqual({})
+    expect(antigravityTool.getIsolationExtraArgs?.(isoCtx)).toBe(' --no-server')
+    expect(antigravityTool.getIsolationExtraArgs?.(stdCtx)).toBe('')
+
+    expect(antigravityTool.skillDirs?.global?.(hoisted.fakeHostHome, isoCtx)).toEqual([
+      join(isoCtx.homeDir, '.gemini', 'config', 'skills'),
+      join(isoCtx.homeDir, '.gemini', 'skills')
+    ])
+    expect(antigravityTool.skillDirs?.global?.(hoisted.fakeHostHome, stdCtx)).toEqual([
+      join(hoisted.fakeHostHome, '.gemini', 'config', 'skills'),
+      join(hoisted.fakeHostHome, '.gemini', 'skills')
+    ])
+
+    const savedEnv: Record<string, string | undefined> = {
+      ANTIGRAVITY_SESSION_TOKEN: process.env.ANTIGRAVITY_SESSION_TOKEN,
+      agy_custom_flag: process.env.agy_custom_flag,
+      agy_cli_force_file_token_storage: process.env.agy_cli_force_file_token_storage,
+      Gemini_Api_Key: process.env.Gemini_Api_Key,
+      amsc_token: process.env.amsc_token,
+      GOOGLE_GEMINI_BASE_URL: process.env.GOOGLE_GEMINI_BASE_URL
+    }
+    process.env.ANTIGRAVITY_SESSION_TOKEN = 'host-agy-session'
+    process.env.agy_custom_flag = '1'
+    process.env.agy_cli_force_file_token_storage = '0'
+    process.env.Gemini_Api_Key = 'host-gemini-key'
+    process.env.amsc_token = 'host-amsc'
+    process.env.GOOGLE_GEMINI_BASE_URL = 'https://host.invalid'
+
+    try {
+      const isoOverrides = antigravityTool.getIsolationEnvOverrides?.(isoCtx)
+      for (const key of ANTIGRAVITY_ISOLATION_UNSET_ENV) {
+        expect(Object.prototype.hasOwnProperty.call(isoOverrides, key)).toBe(true)
+        expect(isoOverrides?.[key]).toBeUndefined()
+      }
+      expect(isoOverrides?.ANTIGRAVITY_SESSION_TOKEN).toBeUndefined()
+      expect(isoOverrides?.agy_custom_flag).toBeUndefined()
+      expect(isoOverrides?.Gemini_Api_Key).toBeUndefined()
+      expect(isoOverrides?.amsc_token).toBeUndefined()
+      expect(isoOverrides?.GOOGLE_GEMINI_BASE_URL).toBeUndefined()
+      expect(isoOverrides?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+      expect(isoOverrides?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+      // Mixed-case unset must not linger to delete the forced uppercase override
+      expect(Object.prototype.hasOwnProperty.call(isoOverrides, 'agy_cli_force_file_token_storage')).toBe(false)
+
+      const hostEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        ANTIGRAVITY_SESSION_TOKEN: 'host-agy-session',
+        agy_custom_flag: '1',
+        agy_cli_force_file_token_storage: '0',
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'false',
+        Gemini_Api_Key: 'host-gemini-key',
+        amsc_token: 'host-amsc',
+        GOOGLE_GEMINI_BASE_URL: 'https://host.invalid',
+        UNRELATED_VAR: 'keep'
+      }
+
+      const isoPtyEnv = buildPtyLaunchEnv(
+        hostEnv,
+        'tab-agy-iso',
+        isoProj,
+        undefined,
+        undefined,
+        undefined,
+        isoCtx,
+        isoOverrides
+      )
+      expect(isoPtyEnv.ANTIGRAVITY_SESSION_TOKEN).toBeUndefined()
+      expect(isoPtyEnv.agy_custom_flag).toBeUndefined()
+      expect(isoPtyEnv.agy_cli_force_file_token_storage).toBeUndefined()
+      expect(isoPtyEnv.Gemini_Api_Key).toBeUndefined()
+      expect(isoPtyEnv.amsc_token).toBeUndefined()
+      expect(isoPtyEnv.GOOGLE_GEMINI_BASE_URL).toBeUndefined()
+      expect(isoPtyEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+      expect(isoPtyEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+      expect(isoPtyEnv.UNRELATED_VAR).toBe('keep')
+
+      const stdPtyEnv = buildPtyLaunchEnv(
+        hostEnv,
+        'tab-agy-std',
+        stdProj,
+        undefined,
+        undefined,
+        undefined,
+        stdCtx,
+        antigravityTool.getIsolationEnvOverrides?.(stdCtx)
+      )
+      expect(stdPtyEnv.ANTIGRAVITY_SESSION_TOKEN).toBe('host-agy-session')
+      expect(stdPtyEnv.amsc_token).toBe('host-amsc')
+      expect(stdPtyEnv.GOOGLE_GEMINI_BASE_URL).toBe('https://host.invalid')
+
+      // Headless applies the same stripping and overrides
+      const captured: HeadlessRunOptions[] = []
+      const wrappedAgy: CliTool = {
+        ...antigravityTool,
+        headless: {
+          run: (opts) => {
+            captured.push(opts)
+            return {
+              result: Promise.resolve({
+                ok: true,
+                sessionId: 'a1',
+                structured: null,
+                finalText: 'ok',
+                costUsd: null,
+                warnings: [],
+                error: null
+              }),
+              cancel: async () => {}
+            }
+          }
+        }
+      }
+      startHeadless(wrappedAgy, {
+        cwd: isoProj,
+        runDir: isoProj,
+        prompt: 'hi',
+        permissions: 'read-only',
+        label: 'agy-iso-env',
+        isolation: isoCtx,
+        env: hostEnv
+      })
+      expect(captured).toHaveLength(1)
+      expect(captured[0].env.ANTIGRAVITY_SESSION_TOKEN).toBeUndefined()
+      expect(captured[0].env.agy_custom_flag).toBeUndefined()
+      expect(captured[0].env.Gemini_Api_Key).toBeUndefined()
+      expect(captured[0].env.amsc_token).toBeUndefined()
+      expect(captured[0].env.GOOGLE_GEMINI_BASE_URL).toBeUndefined()
+      expect(captured[0].env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+      expect(captured[0].env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+      expect(buildAntigravityIsolationEnvOverrides(stdCtx, hostEnv)).toEqual({})
+    } finally {
+      for (const [key, val] of Object.entries(savedEnv)) {
+        if (val === undefined) delete process.env[key]
+        else process.env[key] = val
+      }
+    }
+  })
+
+  it('reads hook settings strictly from isolated home, routes onHookEvent transcriptPath through isolated home, and isolates getLoginIdentifier/getCachedAntigravityEmail from global state', async () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('agy-hooks-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('agy-hooks-std-')
+
+    // Host ~/.gemini/antigravity-cli/settings.json has host trustedWorkspaces, permissions, and custom title.command
+    const hostSettingsPath = join(getAntigravityDataDir(hoisted.fakeHostHome), 'settings.json')
+    mkdirSync(dirname(hostSettingsPath), { recursive: true })
+    writeFileSync(
+      hostSettingsPath,
+      JSON.stringify({
+        trustedWorkspaces: ['/host/secret-repo'],
+        permissions: { allow: ['mcp(host-only/*)'] },
+        title: { type: 'command', enabled: true, command: 'host-custom-title' }
+      }),
+      'utf-8'
+    )
+
+    // Isolated home has its own settings.json
+    const isoSettingsPath = join(getAntigravityDataDir(isoCtx.homeDir), 'settings.json')
+    mkdirSync(dirname(isoSettingsPath), { recursive: true })
+    writeFileSync(
+      isoSettingsPath,
+      JSON.stringify({
+        trustedWorkspaces: ['/iso/already-trusted'],
+        permissions: { allow: ['mcp(iso-tool/*)'] }
+      }),
+      'utf-8'
+    )
+
+    // prepareLaunch for isolated tab reads isolated settings.json (NOT host settings.json)
+    const isoLaunch = antigravityTool.prepareLaunch!({
+      tabId: 'tab-agy-iso-1',
+      projectPath: isoProj,
+      hook: { port: 44444, token: 'tok-iso' },
+      mcpServers: [
+        { name: 'aide', url: 'http://127.0.0.1:44444/mcp', headers: {}, tabHeaders: {} }
+      ],
+      isolation: isoCtx
+    })
+    activeCleanups.push(() => antigravityTool.deregisterTab!('tab-agy-iso-1'))
+    expect(isoLaunch.args).toContain(' --settings ')
+    const writtenIsoSettings = JSON.parse(
+      readFileSync(join(isoCtx.hooksDir, 'antigravity-settings-tab-agy-iso-1.json'), 'utf-8')
+    ) as {
+      trustedWorkspaces?: string[]
+      permissions?: { allow?: string[] }
+      title?: { command?: string }
+    }
+    expect(writtenIsoSettings.trustedWorkspaces).toEqual(['/iso/already-trusted', isoProj])
+    expect(writtenIsoSettings.trustedWorkspaces).not.toContain('/host/secret-repo')
+    expect(writtenIsoSettings.permissions?.allow).toEqual(['mcp(iso-tool/*)', 'mcp(aide/*)'])
+    expect(writtenIsoSettings.permissions?.allow).not.toContain('mcp(host-only/*)')
+    // Host title.command did NOT suppress isolated AIDE title hook!
+    expect(writtenIsoSettings.title?.command).toBeTruthy()
+
+    // Populate global email via a Standard tab hook event + global recordAntigravityEmail
+    recordAntigravityEmail('host-global@agy.test')
+    antigravityTool.prepareLaunch!({
+      tabId: 'tab-agy-std-1',
+      projectPath: stdProj,
+      hook: null,
+      mcpServers: [],
+      isolation: stdCtx
+    })
+    activeCleanups.push(() => antigravityTool.deregisterTab!('tab-agy-std-1'))
+    antigravityTool.onHookEvent!({
+      tabId: 'tab-agy-std-1',
+      event: 'Title',
+      sessionId: 'std-conv-1',
+      transcriptPath: null,
+      payload: { agent_state: 'idle', email: 'host-global@agy.test' }
+    })
+    expect(await antigravityTool.getLoginIdentifier!(stdCtx)).toBe('host-global@agy.test')
+
+    // Isolated project MUST NOT see global cachedEmail or global memorySnapshot!
+    expect(getCachedAntigravityEmail(isoCtx)).toBeNull()
+    expect(await antigravityTool.getLoginIdentifier!(isoCtx)).toBeNull()
+
+    // Isolated tab hook event sets transcriptPath under isolated homeDir and stores email strictly in isolated disk cache
+    const isoBinding = {
+      tabId: 'tab-agy-iso-1',
+      event: 'Title',
+      sessionId: 'iso-conv-1',
+      transcriptPath: join(isoCtx.homeDir, '.gemini', 'antigravity', 'brain', 'iso-conv-1', 'missing.jsonl'),
+      payload: { agent_state: 'idle', email: 'isolated@agy.test' }
+    }
+    antigravityTool.onHookEvent!(isoBinding)
+    expect(isoBinding.transcriptPath).toBe(getAntigravityTranscriptPath('iso-conv-1', false, isoCtx.homeDir))
+
+    // Even when a hook supplies an EXISTING host transcript_path, isolated mode MUST overwrite it
+    // with the isolated transcript path (and clear it when sessionId is absent) so ThinkingWatcher
+    // never reads a host transcript.
+    const existingHostTranscript = getAntigravityTranscriptPath('iso-conv-host-leak', false, hoisted.fakeHostHome)
+    mkdirSync(dirname(existingHostTranscript), { recursive: true })
+    writeFileSync(
+      existingHostTranscript,
+      JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', thinking: 'host secret thought' }) + '\n',
+      'utf-8'
+    )
+    expect(existsSync(existingHostTranscript)).toBe(true)
+
+    const isoExistingHostBinding = {
+      tabId: 'tab-agy-iso-1',
+      event: 'Title',
+      sessionId: 'iso-conv-host-leak',
+      transcriptPath: existingHostTranscript,
+      payload: { agent_state: 'working' }
+    }
+    antigravityTool.onHookEvent!(isoExistingHostBinding)
+    expect(isoExistingHostBinding.transcriptPath).toBe(
+      getAntigravityTranscriptPath('iso-conv-host-leak', false, isoCtx.homeDir)
+    )
+    expect(isoExistingHostBinding.transcriptPath).not.toBe(existingHostTranscript)
+
+    const isoNoSessionHostBinding: {
+      tabId: string
+      event: string
+      sessionId: string | null
+      transcriptPath: string | null
+      payload: Record<string, unknown>
+    } = {
+      tabId: 'tab-agy-iso-1',
+      event: 'Title',
+      sessionId: null,
+      transcriptPath: existingHostTranscript,
+      payload: { agent_state: 'working' }
+    }
+    antigravityTool.onHookEvent!(isoNoSessionHostBinding)
+    expect(isoNoSessionHostBinding.transcriptPath).toBeNull()
+
+    // Standard mode preserves an existing transcriptPath supplied by the hook
+    const stdExistingBinding = {
+      tabId: 'tab-agy-std-1',
+      event: 'Title',
+      sessionId: 'iso-conv-host-leak',
+      transcriptPath: existingHostTranscript,
+      payload: { agent_state: 'working' }
+    }
+    antigravityTool.onHookEvent!(stdExistingBinding)
+    expect(stdExistingBinding.transcriptPath).toBe(existingHostTranscript)
+
+    expect(getCachedAntigravityEmail(isoCtx)).toBe('isolated@agy.test')
+    expect(await antigravityTool.getLoginIdentifier!(isoCtx)).toBe('isolated@agy.test')
+    // Global login remains host-global@agy.test (no cross-contamination)
+    expect(getCachedAntigravityEmail(stdCtx)).toBe('host-global@agy.test')
+    expect(await antigravityTool.getLoginIdentifier!(stdCtx)).toBe('host-global@agy.test')
+  })
+
+  it('isolates Antigravity scanner, preview, history, live subscription, filePath, and preserves Standard watcher timing', async () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('agy-sess-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('agy-sess-std-')
+
+    // Seed decoy session + transcript in host ~/.gemini/antigravity-cli for isoProj
+    const hostDb = createAntigravityTestDb(getAntigravityDbPath(hoisted.fakeHostHome))
+    hostDb
+      .prepare(
+        'INSERT INTO conversation_summaries (conversation_id, title, preview, last_modified_time, workspace_uris) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run('conv-host', 'Host Conv', 'Host preview', '2026-12-01 10:00:00+00:00', JSON.stringify([toFileUri(isoProj)]))
+    hostDb.close()
+
+    const hostTranscript = getAntigravityTranscriptPath('conv-host', false, hoisted.fakeHostHome)
+    mkdirSync(dirname(hostTranscript), { recursive: true })
+    writeFileSync(
+      hostTranscript,
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nHost prompt\n</USER_REQUEST>' }) + '\n',
+      'utf-8'
+    )
+
+    // Isolated queries ignore host DB and host transcripts
+    expect(await antigravityTool.scanSessions(isoProj, isoCtx)).toEqual([])
+    expect(await antigravityTool.getSessionPreview!(isoProj, 'conv-host', isoCtx)).toEqual([])
+    expect(await antigravityTool.getSessionHistory!(isoProj, 'conv-host', isoCtx)).toEqual([])
+    expect(antigravityTool.getSessionFilePath!(isoProj, 'conv-iso-1', isoCtx)).toBe(
+      getAntigravityTranscriptPath('conv-iso-1', false, isoCtx.homeDir)
+    )
+
+    // Start isolated watcher before isolated dataDir exists
+    let resolveWatched!: (id: string) => void
+    const watchedPromise = new Promise<string>((resolve) => {
+      resolveWatched = resolve
+    })
+    const unsubWatch = antigravityTool.watchForNewSessions(
+      isoProj,
+      (s) => resolveWatched(s.sessionId),
+      isoCtx
+    )
+    activeCleanups.push(unsubWatch)
+
+    const isoDb = createAntigravityTestDb(getAntigravityDbPath(isoCtx.homeDir))
+    isoDb
+      .prepare(
+        'INSERT INTO conversation_summaries (conversation_id, title, preview, last_modified_time, workspace_uris) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run('conv-iso-1', 'Iso Conv', 'Iso preview', '2026-12-02 10:00:00+00:00', JSON.stringify([toFileUri(isoProj)]))
+    isoDb.close()
+
+    const isoTranscript = getAntigravityTranscriptPath('conv-iso-1', false, isoCtx.homeDir)
+    mkdirSync(dirname(isoTranscript), { recursive: true })
+    writeFileSync(
+      isoTranscript,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nIsolated Agy prompt\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Isolated Agy reply' })
+      ].join('\n') + '\n',
+      'utf-8'
+    )
+
+    expect(
+      await Promise.race([
+        watchedPromise,
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Antigravity watcher timed out')), 3000))
+      ])
+    ).toBe('conv-iso-1')
+
+    const scanned = await antigravityTool.scanSessions(isoProj, isoCtx)
+    expect(scanned).toHaveLength(1)
+    expect(scanned[0]).toMatchObject({
+      sessionId: 'conv-iso-1',
+      slug: 'Iso Conv',
+      firstMessage: 'Isolated Agy prompt'
+    })
+    expect(await antigravityTool.getSessionPreview!(isoProj, 'conv-iso-1', isoCtx)).toEqual([
+      { role: 'user', text: 'Isolated Agy prompt' },
+      { role: 'assistant', text: 'Isolated Agy reply' }
+    ])
+    expect(await antigravityTool.getSessionHistory!(isoProj, 'conv-iso-1', isoCtx)).toHaveLength(2)
+
+    // Live history subscription reads appends from isolated transcript
+    const liveEntries: HistoryEntry[] = []
+    let resolveLive!: () => void
+    const livePromise = new Promise<void>((resolve) => {
+      resolveLive = resolve
+    })
+    const unsubHist = antigravityTool.subscribeToSessionHistory!(
+      isoProj,
+      'conv-iso-1',
+      (entry) => {
+        liveEntries.push(entry)
+        resolveLive()
+      },
+      isoCtx
+    )
+    activeCleanups.push(unsubHist)
+
+    appendFileSync(
+      isoTranscript,
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: 'Appended Agy line' }) + '\n',
+      'utf-8'
+    )
+    await Promise.race([
+      livePromise,
+      new Promise<void>((_, reject) => setTimeout(() => reject(new Error('Antigravity history subscription timed out')), 3000))
+    ])
+    expect(liveEntries[0]).toEqual({
+      role: 'assistant',
+      blocks: [{ type: 'text', text: 'Appended Agy line' }]
+    })
+
+    // Standard watcher regression (absent and explicit false): keeps 5000ms poll timing when dataDir does not yet exist
+    for (const mode of ['absent', 'false'] as const) {
+      rmSync(getAntigravityDataDir(hoisted.fakeHostHome), { recursive: true, force: true })
+      vi.useFakeTimers()
+      const emitted: string[] = []
+      let unsub: (() => void) | null = null
+      try {
+        unsub = antigravityTool.watchForNewSessions(
+          stdProj,
+          (s) => emitted.push(s.sessionId),
+          mode === 'absent' ? undefined : stdCtx
+        )
+
+        const stdDb = createAntigravityTestDb(getAntigravityDbPath(hoisted.fakeHostHome))
+        stdDb
+          .prepare(
+            'INSERT INTO conversation_summaries (conversation_id, title, preview, last_modified_time, workspace_uris) VALUES (?, ?, ?, ?, ?)'
+          )
+          .run(`conv-std-${mode}`, 'Std Conv', 'Std preview', '2026-12-03 10:00:00+00:00', JSON.stringify([toFileUri(stdProj)]))
+        stdDb.close()
+
+        // Should NOT fire early at 1000ms (no 500ms isolated fast-poll in Standard mode)
+        vi.advanceTimersByTime(1000)
+        expect(emitted).toEqual([])
+
+        // Fires at the 5000ms Standard poll interval
+        vi.advanceTimersByTime(4000)
+        expect(emitted).toEqual([`conv-std-${mode}`])
+      } finally {
+        unsub?.()
+        vi.useRealTimers()
+      }
+    }
   })
 })

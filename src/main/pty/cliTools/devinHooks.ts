@@ -1,4 +1,4 @@
-import { join } from 'path'
+import { join, posix, win32 } from 'path'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { cliLog } from './cliLogger'
@@ -52,13 +52,26 @@ export function buildDevinHookEntries(
   return ourHooks
 }
 
-/** The user's own Devin config (%APPDATA%\devin\config.json on Windows). */
-function userConfigPath(): string {
+function pathJoinFor(platform: NodeJS.Platform): (...paths: string[]) => string {
+  if (platform === process.platform) return join
+  return platform === 'win32' ? win32.join : posix.join
+}
+
+/** The user's own Devin config (%APPDATA%\devin\config.json on Windows, $XDG_CONFIG_HOME/devin/config.json on POSIX). */
+export function getDevinUserConfigPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  if (isolation?.isolated) {
+    const base = platform === 'win32' ? isolation.appDataDir : isolation.xdgConfigHome
+    return pjoin(base, 'devin', 'config.json')
+  }
   const base =
-    process.platform === 'win32'
-      ? (process.env.APPDATA ?? join(process.env.USERPROFILE ?? '.', 'AppData', 'Roaming'))
-      : (process.env.XDG_CONFIG_HOME ?? join(process.env.HOME ?? '.', '.config'))
-  return join(base, 'devin', 'config.json')
+    platform === 'win32'
+      ? (process.env.APPDATA ?? pjoin(process.env.USERPROFILE ?? '.', 'AppData', 'Roaming'))
+      : (process.env.XDG_CONFIG_HOME ?? pjoin(process.env.HOME ?? '.', '.config'))
+  return pjoin(base, 'devin', 'config.json')
 }
 
 /** JSONC: Devin config files allow comments. Strip them before JSON.parse. */
@@ -98,35 +111,86 @@ function stripJsonComments(src: string): string {
 
 /**
  * Write the per-tab merged config file and return its absolute path, or null
- * when the user's own config exists but cannot be parsed (safer to skip hook
+ * when not needed (Standard mode with `hook: null`) or when the user's own
+ * config exists in Standard mode but cannot be parsed (safer to skip hook
  * wiring than to silently drop their user-level settings via --config).
+ *
+ * In Isolated mode, always writes a config file with
+ * `read_config_from: { claude: false, cursor: false }` — even when `hook` is
+ * `null` — so Devin never imports host `~/.claude` or `~/.cursor` config.
  */
+export function writeTabHookConfig(
+  tabId: string,
+  hook: { port: number; token: string } | null,
+  isolation?: ProjectIsolationContext | null
+): string | null
 export function writeTabHookConfig(
   tabId: string,
   port: number,
   token: string,
   isolation?: ProjectIsolationContext | null
+): string | null
+export function writeTabHookConfig(
+  tabId: string,
+  hookOrPort: { port: number; token: string } | null | number,
+  tokenOrIsolation?: string | ProjectIsolationContext | null,
+  maybeIsolation?: ProjectIsolationContext | null
 ): string | null {
-  const ourHooks = buildDevinHookEntries(tabId, port, token)
+  const hook: { port: number; token: string } | null =
+    typeof hookOrPort === 'number'
+      ? { port: hookOrPort, token: String(tokenOrIsolation ?? '') }
+      : hookOrPort
+  const isolation: ProjectIsolationContext | null | undefined =
+    typeof hookOrPort === 'number'
+      ? maybeIsolation
+      : (tokenOrIsolation as ProjectIsolationContext | null | undefined)
+
+  const isolated = Boolean(isolation?.isolated)
+  if (!hook && !isolated) return null
 
   let root: Record<string, unknown> = {}
-  const userCfg = userConfigPath()
+  const userCfg = getDevinUserConfigPath(isolation)
   if (existsSync(userCfg)) {
     try {
-      root = JSON.parse(stripJsonComments(readFileSync(userCfg, 'utf-8'))) as Record<string, unknown>
+      const parsed: unknown = JSON.parse(stripJsonComments(readFileSync(userCfg, 'utf-8')))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        root = parsed as Record<string, unknown>
+      } else if (!isolated) {
+        cliLog(LOG_CH, '[hooks] user config.json is not a JSON object, skipping hook wiring')
+        return null
+      }
     } catch (err) {
-      cliLog(LOG_CH, `[hooks] user config.json unparseable, skipping hook wiring: ${err}`)
-      return null
+      if (!isolated) {
+        cliLog(LOG_CH, `[hooks] user config.json unparseable, skipping hook wiring: ${err}`)
+        return null
+      }
+      cliLog(LOG_CH, `[hooks] isolated config.json unparseable, using isolation defaults: ${err}`)
+      root = {}
     }
   }
 
-  const existing = (root.hooks ?? {}) as Record<string, unknown>
-  const merged: Record<string, unknown> = { ...existing }
-  for (const event of BINDING_EVENTS) {
-    const prev = Array.isArray(existing[event]) ? (existing[event] as unknown[]) : []
-    merged[event] = [...prev, ...(ourHooks[event] as unknown[])]
+  if (hook) {
+    const ourHooks = buildDevinHookEntries(tabId, hook.port, hook.token)
+    const existing = (root.hooks ?? {}) as Record<string, unknown>
+    const merged: Record<string, unknown> = { ...existing }
+    for (const event of BINDING_EVENTS) {
+      const prev = Array.isArray(existing[event]) ? (existing[event] as unknown[]) : []
+      merged[event] = [...prev, ...(ourHooks[event] as unknown[])]
+    }
+    root.hooks = merged
   }
-  root.hooks = merged
+
+  if (isolated) {
+    const existingReadFrom =
+      root.read_config_from && typeof root.read_config_from === 'object' && !Array.isArray(root.read_config_from)
+        ? (root.read_config_from as Record<string, unknown>)
+        : {}
+    root.read_config_from = {
+      ...existingReadFrom,
+      claude: false,
+      cursor: false
+    }
+  }
 
   const dir = hooksDir(isolation)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })

@@ -20,6 +20,8 @@ import { cleanupAntigravityTabSettings, writeAntigravityTabSettings } from './an
 import { ANTIGRAVITY_MCP_CONFIG, syncAntigravityMcpConfig } from './antigravityMcp'
 import {
   extractUserRequestText,
+  getAntigravityDataDir,
+  getAntigravityDbPath,
   getAntigravityTranscriptPath,
   listAntigravitySessions,
   parseAntigravityThinkingBlocks,
@@ -41,11 +43,70 @@ import {
 import { tuiReadyForInput } from './startupHealth'
 import { tabActivity } from '../tabActivity'
 import type { CliSession, CliTool, CompactionSource, HistoryEntry, LaunchAdditions, LaunchContext, SettingsField, TabReadyContext, UsageInfo } from './types'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  buildCaseInsensitiveEnvUnsets,
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 
 const TOOL_ID = 'antigravity'
 const TOOL_NAME = 'Google Antigravity'
 const LOG_CH = 'Antigravity'
+
+/** Inherited host Antigravity/Gemini env vars stripped in isolated launches (REQ-5). */
+export const ANTIGRAVITY_ISOLATION_UNSET_ENV = [
+  'AMSC_TOKEN',
+  'GOOGLE_GEMINI_BASE_URL',
+  'GEMINI_API_KEY',
+  'AGY_API_KEY',
+  'ANTIGRAVITY_API_KEY'
+] as const
+
+export const ANTIGRAVITY_ISOLATION_UNSET_PREFIXES = [
+  'ANTIGRAVITY_',
+  'AGY_',
+  'GEMINI_'
+] as const
+
+export function buildAntigravityIsolationEnvOverrides(
+  ctx: ProjectIsolationContext,
+  parentEnv: NodeJS.ProcessEnv = process.env
+): Record<string, string | undefined> {
+  if (!ctx.isolated) return {}
+  const overrides: Record<string, string | undefined> = buildCaseInsensitiveEnvUnsets(
+    ANTIGRAVITY_ISOLATION_UNSET_ENV,
+    parentEnv,
+    ANTIGRAVITY_ISOLATION_UNSET_PREFIXES
+  )
+  // Remove any case-variant unsets for keys we are about to force-set so key order
+  // in applyIsolationEnvOverrides never deletes the forced values afterward.
+  for (const key of Object.keys(overrides)) {
+    const upper = key.toUpperCase()
+    if (upper === 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE' || upper === 'AGY_CLI_DISABLE_AUTO_UPDATE') {
+      delete overrides[key]
+    }
+  }
+  overrides.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1'
+  overrides.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
+  return overrides
+}
+
+function resolveEffectiveAntigravityIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (projectPath && readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+function antigravityHomeDir(isolation?: ProjectIsolationContext | null): string | undefined {
+  return isolation?.isolated && isolation.homeDir ? isolation.homeDir : undefined
+}
 
 export const PRELOAD_MCP_KEY = 'preloadMcpOnStart'
 
@@ -246,14 +307,26 @@ function launchBinaryCommand(): string {
 export const antigravityTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
+  supportsIsolation: true,
   installUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    return buildAntigravityIsolationEnvOverrides(ctx)
+  },
+
+  getIsolationExtraArgs(ctx: ProjectIsolationContext): string {
+    return ctx.isolated ? ' --no-server' : ''
+  },
 
   skillDirs: {
     project: ['.agent/skills', '.gemini/skills'],
-    global: (home) => [
-      join(home, '.gemini', 'config', 'skills'),
-      join(home, '.gemini', 'skills')
-    ]
+    global: (home, isolation) => {
+      const baseHome = isolation?.isolated && isolation.homeDir ? isolation.homeDir : home
+      return [
+        join(baseHome, '.gemini', 'config', 'skills'),
+        join(baseHome, '.gemini', 'skills')
+      ]
+    }
   },
 
   headless: antigravityHeadless,
@@ -314,8 +387,9 @@ export const antigravityTool: CliTool = {
       cliLog(LOG_CH, `[mcp] ${err instanceof Error ? err.message : String(err)}`)
     }
 
-    if (ctx.isolation) {
-      isolationByTab.set(ctx.tabId, ctx.isolation)
+    const effectiveIsolation = resolveEffectiveAntigravityIsolation(ctx.projectPath, ctx.isolation)
+    if (effectiveIsolation) {
+      isolationByTab.set(ctx.tabId, effectiveIsolation)
     } else {
       isolationByTab.delete(ctx.tabId)
     }
@@ -326,7 +400,7 @@ export const antigravityTool: CliTool = {
         ctx.projectPath,
         ctx.hook,
         ctx.mcpServers.map((s) => s.name),
-        ctx.isolation
+        effectiveIsolation
       )
       return settingsPath ? { args: ` --settings ${shellLiteral(settingsPath)}`, env } : { env }
     } catch (err) {
@@ -339,19 +413,25 @@ export const antigravityTool: CliTool = {
     const payload = binding.payload
     if (!payload) return
 
+    const tabIso = isolationByTab.get(binding.tabId)
     if (!binding.sessionId && typeof payload.conversation_id === 'string' && payload.conversation_id) {
       binding.sessionId = payload.conversation_id
     }
     // agy 1.5.x reports `~/.gemini/antigravity/brain/...` in `transcript_path`
     // while actually writing transcripts under `~/.gemini/antigravity-cli/brain/...`.
-    if (binding.sessionId && (!binding.transcriptPath || !existsSync(binding.transcriptPath))) {
+    if (tabIso?.isolated) {
+      // Always derive the isolated transcript path from the tab's isolation context so
+      // an existing host transcript_path reported by a hook can never redirect ThinkingWatcher.
+      binding.transcriptPath = binding.sessionId
+        ? getAntigravityTranscriptPath(binding.sessionId, false, antigravityHomeDir(tabIso))
+        : null
+    } else if (binding.sessionId && (!binding.transcriptPath || !existsSync(binding.transcriptPath))) {
       binding.transcriptPath = getAntigravityTranscriptPath(binding.sessionId, false)
     }
 
     hookDrivenTabs.add(binding.tabId)
     clearFallbackInactivity(binding.tabId)
 
-    const tabIso = isolationByTab.get(binding.tabId)
     const hookEmail = typeof payload.email === 'string' && payload.email.trim() ? payload.email.trim() : null
     const hookPlanTier = typeof payload.plan_tier === 'string' && payload.plan_tier.trim() ? payload.plan_tier.trim() : null
     if (tabIso?.isolated) {
@@ -449,10 +529,12 @@ export const antigravityTool: CliTool = {
 
   // ── Sessions, history & thinking ──────────────────────────────────────────
 
-  async scanSessions(projectPath: string): Promise<CliSession[]> {
-    const rows = listAntigravitySessions(projectPath)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
+    const effectiveIsolation = resolveEffectiveAntigravityIsolation(projectPath, isolation)
+    const home = antigravityHomeDir(effectiveIsolation)
+    const rows = listAntigravitySessions(projectPath, getAntigravityDbPath(home))
     return rows.map((row) => {
-      const first = readAntigravityFirstMessage(row.conversationId)
+      const first = readAntigravityFirstMessage(row.conversationId, home)
       return {
         sessionId: row.conversationId,
         slug: row.title || row.preview || TOOL_NAME,
@@ -463,8 +545,15 @@ export const antigravityTool: CliTool = {
     })
   },
 
-  watchForNewSessions(projectPath: string, onNew: (session: CliSession) => void): () => void {
-    const knownIds = scanAntigravitySessionIdsSync(projectPath)
+  watchForNewSessions(
+    projectPath: string,
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
+    const effectiveIsolation = resolveEffectiveAntigravityIsolation(projectPath, isolation)
+    const home = antigravityHomeDir(effectiveIsolation)
+    const dataDir = getAntigravityDataDir(home)
+    const knownIds = scanAntigravitySessionIdsSync(projectPath, getAntigravityDbPath(home))
     return watchAntigravitySessions(projectPath, knownIds, (row) => {
       onNew({
         sessionId: row.conversationId,
@@ -472,27 +561,44 @@ export const antigravityTool: CliTool = {
         summary: row.title || undefined,
         lastModified: row.lastModified
       })
-    })
+    }, dataDir, Boolean(effectiveIsolation?.isolated))
   },
 
-  async getSessionPreview(_projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-    return readAntigravitySessionPreview(sessionId)
+  async getSessionPreview(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
+    const home = antigravityHomeDir(resolveEffectiveAntigravityIsolation(projectPath, isolation))
+    return readAntigravitySessionPreview(sessionId, home)
   },
 
-  async getSessionHistory(_projectPath: string, sessionId: string): Promise<HistoryEntry[]> {
-    return readAntigravitySessionHistory(sessionId)
+  async getSessionHistory(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<HistoryEntry[]> {
+    const home = antigravityHomeDir(resolveEffectiveAntigravityIsolation(projectPath, isolation))
+    return readAntigravitySessionHistory(sessionId, home)
   },
 
   subscribeToSessionHistory(
-    _projectPath: string,
+    projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void {
-    return subscribeAntigravitySessionHistory(sessionId, onEntry)
+    const home = antigravityHomeDir(resolveEffectiveAntigravityIsolation(projectPath, isolation))
+    return subscribeAntigravitySessionHistory(sessionId, onEntry, home)
   },
 
-  getSessionFilePath(_projectPath: string, sessionId: string): string | null {
-    return getAntigravityTranscriptPath(sessionId, false)
+  getSessionFilePath(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): string | null {
+    const home = antigravityHomeDir(resolveEffectiveAntigravityIsolation(projectPath, isolation))
+    return getAntigravityTranscriptPath(sessionId, false, home)
   },
 
   parseThinkingBlocks(line: string): string[] {
@@ -604,7 +710,10 @@ export const antigravityTool: CliTool = {
   accountUnsupportedReason:
     'Google Antigravity stores OAuth tokens in the OS secure keyring shared with the Antigravity App and IDE, and does not provide CLI credential export or import.',
 
-  async getLoginIdentifier(): Promise<string | null> {
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    if (isolation?.isolated) {
+      return getCachedAntigravityEmail(isolation)
+    }
     return cachedEmail ?? getCachedAntigravityEmail()
   },
 

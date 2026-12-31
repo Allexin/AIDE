@@ -661,4 +661,36 @@ describe('buildCaseInsensitiveEnvUnsets & applyIsolationEnvOverrides', () => {
     expect(target.KEEP_ME).toBe('ok')
     expect(target.PATH).toBe('/usr/bin')
   })
+
+  it('supports optional case-insensitive prefix matching in buildCaseInsensitiveEnvUnsets', () => {
+    const parentEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      devin_custom_flag: '1',
+      DEVIN_API_KEY: 'secret',
+      agy_token: 'tok',
+      Gemini_Model: 'pro',
+      amsc_token: 'amsc',
+      KEEP_ME: 'yes'
+    }
+    const unsets = buildCaseInsensitiveEnvUnsets(
+      ['AMSC_TOKEN', 'GOOGLE_GEMINI_BASE_URL'],
+      parentEnv,
+      ['DEVIN_', 'AGY_', 'GEMINI_']
+    )
+
+    expect(Object.keys(unsets).sort()).toEqual([
+      'AMSC_TOKEN',
+      'DEVIN_API_KEY',
+      'GOOGLE_GEMINI_BASE_URL',
+      'Gemini_Model',
+      'agy_token',
+      'amsc_token',
+      'devin_custom_flag'
+    ])
+    for (const key of Object.keys(unsets)) {
+      expect(unsets[key]).toBeUndefined()
+    }
+    expect(Object.prototype.hasOwnProperty.call(unsets, 'KEEP_ME')).toBe(false)
+    expect(Object.prototype.hasOwnProperty.call(unsets, 'PATH')).toBe(false)
+  })
 })

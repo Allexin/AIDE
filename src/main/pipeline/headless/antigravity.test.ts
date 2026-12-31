@@ -1,9 +1,17 @@
 import { afterAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import type { HistoryEntry } from '../../pty/cliTools/types'
-import { antigravityHeadless, buildAntigravityArgs, buildAntigravitySettings } from './antigravityHeadless'
+import {
+  resolveProjectIsolationContext
+} from '../../config/projectIsolation'
+import {
+  antigravityHeadless,
+  buildAntigravityArgs,
+  buildAntigravitySettings,
+  resolveAntigravityExecutable
+} from './antigravityHeadless'
 import type { HeadlessRunOptions } from './types'
 
 const FAKE_CLI = join(__dirname, '..', 'testing', 'fakeCli.cjs')
@@ -126,5 +134,62 @@ describe('antigravity headless adapter', () => {
     ], { outputSchema: schema })).result
     expect(structuredRes.ok).toBe(true)
     expect(structuredRes.structured).toEqual({ status: 'done' })
+  })
+
+  it('adds --no-server to args only when options.isolation?.isolated is true', () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'aide-agy-iso-args-'))
+    runDirs.push(projectDir)
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+    const stdCtx = resolveProjectIsolationContext(projectDir, { isolated: false })
+
+    const isoArgs = buildAntigravityArgs(
+      { ...makeOptions([]), isolation: isoCtx },
+      { settings: '/tmp/s.json', schema: null }
+    )
+    expect(isoArgs).toContain('--no-server')
+
+    const stdArgs = buildAntigravityArgs(
+      { ...makeOptions([]), isolation: stdCtx },
+      { settings: '/tmp/s.json', schema: null }
+    )
+    expect(stdArgs).not.toContain('--no-server')
+
+    const omittedArgs = buildAntigravityArgs(
+      makeOptions([]),
+      { settings: '/tmp/s.json', schema: null }
+    )
+    expect(omittedArgs).not.toContain('--no-server')
+  })
+
+  it('falls back to host LOCALAPPDATA when locating agy.exe on Windows with isolated LOCALAPPDATA', () => {
+    const hostLocalAppData = mkdtempSync(join(tmpdir(), 'aide-agy-host-local-'))
+    const isolatedLocalAppData = mkdtempSync(join(tmpdir(), 'aide-agy-iso-local-'))
+    runDirs.push(hostLocalAppData, isolatedLocalAppData)
+
+    const hostAgyBin = join(hostLocalAppData, 'agy', 'bin')
+    mkdirSync(hostAgyBin, { recursive: true })
+    const hostAgyExe = join(hostAgyBin, 'agy.exe')
+    writeFileSync(hostAgyExe, '')
+
+    // Redirected LOCALAPPDATA has no agy.exe -> falls back to hostLocalAppData
+    expect(
+      resolveAntigravityExecutable(
+        { PATH: '', LOCALAPPDATA: isolatedLocalAppData },
+        { platform: 'win32', hostLocalAppData }
+      )
+    ).toBe(hostAgyExe)
+
+    // When env.LOCALAPPDATA itself contains agy.exe, it takes precedence over hostLocalAppData
+    const isoAgyBin = join(isolatedLocalAppData, 'agy', 'bin')
+    mkdirSync(isoAgyBin, { recursive: true })
+    const isoAgyExe = join(isoAgyBin, 'agy.exe')
+    writeFileSync(isoAgyExe, '')
+
+    expect(
+      resolveAntigravityExecutable(
+        { PATH: '', LOCALAPPDATA: isolatedLocalAppData },
+        { platform: 'win32', hostLocalAppData }
+      )
+    ).toBe(isoAgyExe)
   })
 })

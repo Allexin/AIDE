@@ -144,12 +144,14 @@ export function watchAntigravitySessions(
   projectPath: string,
   knownIds: Set<string>,
   onNew: (session: AntigravitySessionRow) => void,
-  dataDir = getAntigravityDataDir()
+  dataDir = getAntigravityDataDir(),
+  isolated = false
 ): () => void {
   const dbPath = join(dataDir, 'conversation_summaries.db')
   let stopped = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let watcher: FSWatcher | null = null
+  let waitDirInterval: ReturnType<typeof setInterval> | null = null
 
   const scan = (): void => {
     if (stopped) return
@@ -170,7 +172,8 @@ export function watchAntigravitySessions(
     }, 300)
   }
 
-  if (existsSync(dataDir)) {
+  const attachWatcher = (): void => {
+    if (stopped || watcher || !existsSync(dataDir)) return
     try {
       watcher = watch(dataDir, (_event, filename) => {
         if (!filename || filename.startsWith('conversation_summaries.db')) {
@@ -180,11 +183,30 @@ export function watchAntigravitySessions(
     } catch { /* fallback to periodic check */ }
   }
 
+  if (existsSync(dataDir)) {
+    attachWatcher()
+  } else if (isolated) {
+    waitDirInterval = setInterval(() => {
+      if (stopped) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        return
+      }
+      if (existsSync(dataDir)) {
+        if (waitDirInterval) clearInterval(waitDirInterval)
+        waitDirInterval = null
+        attachWatcher()
+        scan()
+      }
+    }, 500)
+    waitDirInterval.unref?.()
+  }
+
   const poll = setInterval(scan, 5000)
 
   return () => {
     stopped = true
     if (debounceTimer) clearTimeout(debounceTimer)
+    if (waitDirInterval) clearInterval(waitDirInterval)
     clearInterval(poll)
     watcher?.close()
   }
