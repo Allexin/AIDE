@@ -18,6 +18,7 @@ import { dirname, join } from 'path'
 import { resolveAntigravityExecutable } from '../../pipeline/headless/antigravityHeadless'
 import { cliLog } from './cliLogger'
 import type { UsageInfo } from './types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 
 const LOG_CH = 'Antigravity'
 const DEFAULT_CACHE_MAX_AGE_MS = 20 * 60_000
@@ -68,12 +69,15 @@ let memorySnapshot: AntigravityQuotaSnapshot | null = null
 let inFlightFetch: Promise<AntigravityQuotaSnapshot | null> | null = null
 const backoff = { delay: BACKOFF_BASE_MS, until: 0 }
 
-function usageCachePath(): string {
+function usageCachePath(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.usageCacheDir) {
+    return join(isolation.usageCacheDir, 'antigravity-usage.json')
+  }
   return join(homedir(), '.aide', 'antigravity-usage.json')
 }
 
-function readDiskCache(): AntigravityQuotaSnapshot | null {
-  const path = usageCachePath()
+function readDiskCache(isolation?: ProjectIsolationContext | null): AntigravityQuotaSnapshot | null {
+  const path = usageCachePath(isolation)
   if (!existsSync(path)) return null
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<AntigravityQuotaSnapshot>
@@ -89,8 +93,8 @@ function readDiskCache(): AntigravityQuotaSnapshot | null {
   }
 }
 
-function writeDiskCache(snapshot: AntigravityQuotaSnapshot): void {
-  const path = usageCachePath()
+function writeDiskCache(snapshot: AntigravityQuotaSnapshot, isolation?: ProjectIsolationContext | null): void {
+  const path = usageCachePath(isolation)
   try {
     mkdirSync(dirname(path), { recursive: true })
     const tmp = `${path}.tmp`
@@ -308,7 +312,21 @@ export function hasElapsedReset(snapshot: AntigravityQuotaSnapshot, now = Date.n
 }
 
 /** Update in-memory and disk cache immediately from a live tab's `title.command` quota payload. */
-export function recordAntigravityHookQuota(quota: unknown, planTier: string | null, email?: string | null): void {
+export function recordAntigravityHookQuota(
+  quota: unknown,
+  planTier: string | null,
+  email?: string | null,
+  isolation?: ProjectIsolationContext | null
+): void {
+  if (isolation?.isolated) {
+    // Isolated projects never mutate module-global memorySnapshot or host ~/.aide/antigravity-usage.json (REQ-9).
+    const existing = readDiskCache(isolation)
+    const updated = parseHookQuotaPayload(quota, planTier, Date.now(), existing)
+    if (!updated) return
+    if (email) updated.email = email
+    writeDiskCache(updated, isolation)
+    return
+  }
   const existing = memorySnapshot ?? readDiskCache()
   const updated = parseHookQuotaPayload(quota, planTier, Date.now(), existing)
   if (!updated) return
@@ -318,9 +336,19 @@ export function recordAntigravityHookQuota(quota: unknown, planTier: string | nu
 }
 
 /** Persist the signed-in email observed from a live hook so the status bar shows it before a tab opens. */
-export function recordAntigravityEmail(email: string): void {
+export function recordAntigravityEmail(email: string, isolation?: ProjectIsolationContext | null): void {
   const trimmed = email.trim()
   if (!trimmed) return
+  if (isolation?.isolated) {
+    const existing = readDiskCache(isolation)
+    if (existing) {
+      if (existing.email === trimmed) return
+      writeDiskCache({ ...existing, email: trimmed }, isolation)
+      return
+    }
+    writeDiskCache({ buckets: [], email: trimmed, fetchedAt: 0 }, isolation)
+    return
+  }
   const existing = memorySnapshot ?? readDiskCache()
   if (existing) {
     if (existing.email === trimmed) return
@@ -409,9 +437,25 @@ async function runUsageCommand(envOverrides: Record<string, string>): Promise<An
  */
 export async function getAntigravityUsageInfo(
   cacheMaxAgeMs = DEFAULT_CACHE_MAX_AGE_MS,
-  envOverrides: Record<string, string> = {}
+  envOverrides: Record<string, string> = {},
+  isolation?: ProjectIsolationContext | null
 ): Promise<UsageInfo | null> {
   const now = Date.now()
+  if (isolation?.isolated) {
+    // Isolated projects never read/write module-global memorySnapshot or host
+    // ~/.aide/antigravity-usage.json (REQ-9). Serve strictly from the project-local cache.
+    const isolatedDisk = readDiskCache(isolation)
+    if (
+      isolatedDisk &&
+      isolatedDisk.buckets.length > 0 &&
+      now - isolatedDisk.fetchedAt < cacheMaxAgeMs &&
+      !hasElapsedReset(isolatedDisk, now)
+    ) {
+      return formatAntigravityUsage(isolatedDisk, now)
+    }
+    return null
+  }
+
   const disk = readDiskCache()
   if (disk && (!memorySnapshot || disk.fetchedAt > memorySnapshot.fetchedAt)) {
     memorySnapshot = disk

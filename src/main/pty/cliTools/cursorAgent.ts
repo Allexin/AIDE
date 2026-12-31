@@ -7,7 +7,8 @@ import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import { cursorHeadless } from '../../pipeline/headless/cursorHeadless'
 import type { CliTool, SettingsField, UsageInfo, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
-import { removeLaunchPath, tabLaunchPath, writeLaunchFile } from './launchFiles'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import { removeLaunchPath, shellLiteral, tabLaunchPath, writeLaunchFile } from './launchFiles'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { cliLog } from './cliLogger'
 import {
@@ -430,10 +431,10 @@ function usageFromCache(cached: CursorUsageCache): UsageInfo {
   }
 }
 
-function readUsageCache(currentAccount: string | null): CursorUsageCache | null {
-  if (!existsSync(USAGE_CACHE_PATH)) return null
+function readUsageCache(currentAccount: string | null, cachePath: string = USAGE_CACHE_PATH): CursorUsageCache | null {
+  if (!existsSync(cachePath)) return null
   try {
-    const parsed = JSON.parse(readFileSync(USAGE_CACHE_PATH, 'utf-8')) as CursorUsageCache
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf-8')) as CursorUsageCache
     if ((parsed.account ?? null) !== (currentAccount ?? null)) return null
     return parsed
   } catch {
@@ -734,8 +735,10 @@ async function refreshCursorUsage(
  * for one launch (`--plugin-dir`), and a plugin can carry MCP servers. Cursor
  * loads them without asking for approval (verified against 2026.10.22).
  */
-function mcpPluginDir(tabId: string): string {
-  return tabLaunchPath('cursor-mcp', tabId, '')
+const mcpPluginByTab = new Map<string, string>()
+
+function mcpPluginDir(tabId: string, isolation?: ProjectIsolationContext | null): string {
+  return tabLaunchPath('cursor-mcp', tabId, '', isolation)
 }
 
 export function cursorMcpPlugin(servers: LaunchMcpServer[]): string {
@@ -766,9 +769,10 @@ export const cursorAgentTool: CliTool = {
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
     if (ctx.mcpServers.length === 0) return {}
     try {
-      const dir = mcpPluginDir(ctx.tabId)
+      const dir = mcpPluginDir(ctx.tabId, ctx.isolation)
       writeLaunchFile(join(dir, '.cursor-plugin', 'plugin.json'), cursorMcpPlugin(ctx.mcpServers))
-      return { args: ` --plugin-dir "${dir}"` }
+      mcpPluginByTab.set(ctx.tabId, dir)
+      return { args: ` --plugin-dir ${shellLiteral(dir)}` }
     } catch (err) {
       cliLog(LOG_CH, `[mcp] failed to write the MCP plugin for ${ctx.tabId}: ${err instanceof Error ? err.message : String(err)}`)
       return {}
@@ -883,7 +887,9 @@ export const cursorAgentTool: CliTool = {
 
   deregisterTab(tabId: string): void {
     cleanupInactivity(tabId)
-    removeLaunchPath(mcpPluginDir(tabId))
+    const dir = mcpPluginByTab.get(tabId) ?? mcpPluginDir(tabId)
+    mcpPluginByTab.delete(tabId)
+    removeLaunchPath(dir)
   },
 
   settingsFields(): SettingsField[] {
@@ -968,7 +974,20 @@ export const cursorAgentTool: CliTool = {
     writeAccountBundle(next)
   },
 
-  async getUsageInfo(cacheMaxAgeMs = DEFAULT_USAGE_CACHE_MAX_AGE_MS): Promise<UsageInfo | null> {
+  async getUsageInfo(cacheMaxAgeMs = DEFAULT_USAGE_CACHE_MAX_AGE_MS, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {
+    if (isolation?.isolated) {
+      // Isolated projects never read/write global SQLite or host ~/.aide/cursor-agent-usage.json (REQ-9).
+      const isolatedCachePath = isolation.usageCacheDir
+        ? join(isolation.usageCacheDir, 'cursor-agent-usage.json')
+        : null
+      if (isolatedCachePath) {
+        const isolatedCached = readUsageCache(null, isolatedCachePath)
+        if (isolatedCached && Date.now() - isolatedCached.fetchedAt < cacheMaxAgeMs) {
+          return usageFromCache(isolatedCached)
+        }
+      }
+      return null
+    }
     const bundle = loadCurrentAccountBundle()
     const currentAccount = bundle.email ?? null
     const activeAccountId = getActiveAccount(TOOL_ID)

@@ -7,11 +7,16 @@ import { appIconPath, normalizePathForCompare } from '../platform'
 import { checkAndAcquireLock, releaseLock } from '../lock'
 import { ensureDefaultToolbar } from '../config/toolbarConfig'
 import { removeLegacyProjectDocs } from '../config/legacyDocs'
-import { addRecentProject, saveOpenSessions } from '../config/appState'
+import { addRecentProject, saveProjectOpenSessions } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
 import type { ProjectIsolationContext } from '../config/projectIsolation'
 import { startProjectWatcher, stopProjectWatcher } from '../filetree/watcher'
-import { logEvent } from '../diagnostics'
+import {
+  logEvent,
+  registerIsolatedDiagnosticPath,
+  unregisterIsolatedDiagnosticPath
+} from '../diagnostics'
+import { disposeCache as disposeSessionMetaCache } from '../pty/cliTools/sessionMetaCache'
 import { startProjectFileIndex, stopProjectFileIndex } from '../filetree/fileIndex'
 import { PtyManager } from '../pty/ptyManager'
 import { ptyRegistry } from '../pty/registry'
@@ -144,14 +149,24 @@ export async function openProjectAndTrack(
 
   const { projectPath, isolated, isolationCtx, skipGlobalState } = prepared
 
+  if (isolated) {
+    registerIsolatedDiagnosticPath(projectPath)
+  }
+
   const editorWin = createEditorWindow(projectPath)
   openProjects.set(projectPath, editorWin)
   windowIsolationMap.set(editorWin, isolationCtx)
-  const detachPipeline = attachPipelineProject(projectPath, editorWin)
+  const detachPipeline = attachPipelineProject(projectPath, editorWin, isolationCtx)
   onProjectsChanged?.()
 
   // Create PTY manager for this window
-  const ptyMgr = new PtyManager(editorWin, projectPath, options.terminal ?? {}, !skipGlobalState)
+  const ptyMgr = new PtyManager(
+    editorWin,
+    projectPath,
+    options.terminal ?? {},
+    !options.noGlobalState,
+    isolationCtx
+  )
   ptyRegistry.set(editorWin, ptyMgr)
   viewerService.attachProject(projectPath, editorWin, ptyMgr)
   webViewService.attachProject(projectPath, editorWin)
@@ -162,7 +177,7 @@ export async function openProjectAndTrack(
   ptyMgr.onSessionAssigned = (tabId, sessionId, tool, transcriptPath) => {
     // Prefer the authoritative transcript_path from a Claude Code hook; fall back
     // to reconstructing it from the sessionId for tools/paths without hooks.
-    const filePath = transcriptPath ?? tool.getSessionFilePath?.(projectPath, sessionId) ?? null
+    const filePath = transcriptPath ?? tool.getSessionFilePath?.(projectPath, sessionId, isolationCtx) ?? null
     thinkingWatcher.startWatching(tabId, sessionId, projectPath, filePath, tool)
   }
   ptyMgr.onTabClosed = (tabId) => {
@@ -251,10 +266,17 @@ export async function openProjectAndTrack(
       appendFileSync(dbg, `\n=== SAVE ${new Date().toISOString()} ===\nall tabs: ${JSON.stringify(sessions, null, 2)}\ntoSave: ${JSON.stringify(toSave, null, 2)}\n`)
     } catch {}
 
-    if (!skipGlobalState && toSave.length > 0) {
-      saveOpenSessions(projectPath, {
-        tabs: toSave
-      })
+    if (!options.noGlobalState && toSave.length > 0) {
+      saveProjectOpenSessions(
+        projectPath,
+        {
+          tabs: toSave
+        },
+        isolationCtx
+      )
+    }
+    if (isolated && isolationCtx.sessionMetaCachePath) {
+      disposeSessionMetaCache(isolationCtx.sessionMetaCachePath)
     }
 
     stopToolbarWatcher()
@@ -270,6 +292,9 @@ export async function openProjectAndTrack(
     openProjects.delete(projectPath)
     onProjectsChanged?.()
     removeEditorWindow(editorWin)
+    if (isolated) {
+      unregisterIsolatedDiagnosticPath(projectPath)
+    }
   })
 
   return { success: true, isolated }

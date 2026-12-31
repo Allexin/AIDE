@@ -1,4 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  buildProjectSelectableTools,
+  pickEnabledToolId,
+  type SelectableToolEntry
+} from '../../../shared/cliToolSelection'
 
 const PAGE_SIZE = 30
 
@@ -68,7 +73,7 @@ export default function SessionPickerApp(): React.ReactElement {
   const offsetRef = useRef(0)
 
   // Tool selector state
-  const [activatedTools, setActivatedTools] = useState<{ id: string; name: string }[]>([])
+  const [activatedTools, setActivatedTools] = useState<SelectableToolEntry[]>([])
   const [defaultToolId, setDefaultToolId] = useState<string | null>(null)
   const [toolDropdownOpen, setToolDropdownOpen] = useState(false)
 
@@ -86,12 +91,11 @@ export default function SessionPickerApp(): React.ReactElement {
       window.sessionPickerApi.getCliTools(),
       window.sessionPickerApi.getDefaultToolId()
     ]).then(([activated, allTools, defaultId]) => {
-      const active = allTools.filter((t) => activated.includes(t.id))
-      setActivatedTools(active)
-      const effectiveId = (defaultId && activated.includes(defaultId))
-        ? defaultId
-        : active[0]?.id ?? null
-      setDefaultToolId(effectiveId)
+      const selectable = buildProjectSelectableTools(allTools, activated, {
+        includePlainShellFallback: true
+      })
+      setActivatedTools(selectable)
+      setDefaultToolId(pickEnabledToolId(selectable, defaultId))
     })
   }, [])
 
@@ -132,12 +136,18 @@ export default function SessionPickerApp(): React.ReactElement {
 
   const handleNewSession = useCallback((toolId?: string): void => {
     if (busy) return
+    const targetId = toolId ?? defaultToolId ?? undefined
+    if (targetId) {
+      const target = activatedTools.find((t) => t.id === targetId)
+      if (target?.disabled) return
+    }
     setBusy(true)
-    window.sessionPickerApi.newSession(toolId ?? defaultToolId ?? undefined)
-  }, [busy, defaultToolId])
+    window.sessionPickerApi.newSession(targetId)
+  }, [busy, defaultToolId, activatedTools])
 
-  const handleSelectTool = useCallback((toolId: string): void => {
-    setDefaultToolId(toolId)
+  const handleSelectTool = useCallback((tool: SelectableToolEntry): void => {
+    if (tool.disabled) return
+    setDefaultToolId(tool.id)
     setToolDropdownOpen(false)
   }, [])
 
@@ -272,21 +282,26 @@ export default function SessionPickerApp(): React.ReactElement {
               {activatedTools.map((tool) => (
                 <button
                   key={tool.id}
-                  onClick={() => handleSelectTool(tool.id)}
+                  disabled={tool.disabled}
+                  title={tool.disabledReason}
+                  onClick={() => handleSelectTool(tool)}
                   style={{
                     display: 'block',
                     width: '100%',
                     padding: '7px 14px',
-                    background: tool.id === defaultToolId ? '#37373d' : 'none',
+                    background: !tool.disabled && tool.id === defaultToolId ? '#37373d' : 'none',
                     border: 'none',
-                    color: '#ccc',
+                    color: tool.disabled ? '#666' : '#ccc',
                     fontSize: 12,
-                    cursor: 'pointer',
-                    textAlign: 'left'
+                    cursor: tool.disabled ? 'not-allowed' : 'pointer',
+                    textAlign: 'left',
+                    opacity: tool.disabled ? 0.65 : 1
                   }}
-                  onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.background = '#37373d' }}
+                  onMouseEnter={(e) => {
+                    if (!tool.disabled) (e.currentTarget as HTMLElement).style.background = '#37373d'
+                  }}
                   onMouseLeave={(e) => {
-                    (e.currentTarget as HTMLElement).style.background = tool.id === defaultToolId ? '#37373d' : 'none'
+                    (e.currentTarget as HTMLElement).style.background = !tool.disabled && tool.id === defaultToolId ? '#37373d' : 'none'
                   }}
                 >
                   {tool.name}

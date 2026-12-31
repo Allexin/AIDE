@@ -5,6 +5,9 @@ import { clip } from '../pipeline/events'
 import { failedRun } from '../pipeline/headless/common'
 import type { HeadlessResult, HeadlessRun, HeadlessRunOptions, PermissionProfile } from '../pipeline/headless'
 import { pageText, validatePagination } from '../pipeline/mcp/spill'
+import { readProjectIsolationFlag } from '../config/projectIsolation'
+import { assertToolAllowedInProject, ToolIsolationError, type ToolIsolationCheck } from '../pty/cliTools/isolationGuard'
+import { getToolById } from '../pty/cliTools/registry'
 import type { HistoryBlock, HistoryEntry } from '../pty/cliTools/types'
 import type { SubagentState, SubagentUiItem, TabSubagentsState } from '../../shared/subagentTypes'
 
@@ -391,23 +394,37 @@ export function formatSubagentCompletionMessage(finished: ReadonlyArray<Pick<Sub
 
 type RunOptions = Omit<HeadlessRunOptions, 'env'>
 
+function defaultCheckCliAllowed(projectPath: string, cli: string): ToolIsolationCheck {
+  const tool = getToolById(cli)
+  if (!tool) return { allowed: true }
+  return assertToolAllowedInProject(tool, readProjectIsolationFlag(projectPath))
+}
+
 export class SubagentService {
   private readonly agents = new Map<string, Subagent>()
   private readonly deliveringTabs = new Set<string>()
   private readonly waitingTabs = new Map<string, number>()
   private hooks: SubagentNotificationHooks = {}
+  private readonly checkCliAllowed: (projectPath: string, cli: string) => ToolIsolationCheck
 
   constructor(
     private readonly runRoot: (projectPath: string) => string,
     private readonly start: (cli: string, options: RunOptions) => HeadlessRun,
-    private readonly reportError: (error: unknown, id: string) => void
-  ) {}
+    private readonly reportError: (error: unknown, id: string) => void,
+    checkCliAllowed?: (projectPath: string, cli: string) => ToolIsolationCheck
+  ) {
+    this.checkCliAllowed = checkCliAllowed ?? defaultCheckCliAllowed
+  }
 
   setNotificationHooks(hooks: SubagentNotificationHooks): void {
     this.hooks = hooks
   }
 
   spawn(owner: SubagentOwner, options: { cli: string; task: string; model?: string; permissions?: PermissionProfile; timeoutMs: number }): SubagentSnapshot {
+    const allowed = this.checkCliAllowed(owner.projectPath, options.cli)
+    if (!allowed.allowed) {
+      throw new ToolIsolationError(allowed.reason)
+    }
     this.checkCapacity(owner)
     const owned = this.owned(owner)
     if (owned.length >= MAX_RETAINED_PER_TAB) {
@@ -467,6 +484,8 @@ export class SubagentService {
     const agent = this.get(owner, id)
     if (active(agent)) throw new Error('The subagent is still active. Use subagent_wait or subagent_message.')
     if (!agent.sessionId) throw new Error('The subagent has no session to continue.')
+    const allowed = this.checkCliAllowed(owner.projectPath, agent.cli)
+    if (!allowed.allowed) throw new ToolIsolationError(allowed.reason)
     this.checkCapacity(owner)
     this.run(agent, task)
     this.emitUiState(owner)

@@ -1,7 +1,24 @@
-import { BrowserWindow } from 'electron'
+import type { BrowserWindow } from 'electron'
 import type { PtyManager, SessionTabInfo } from '../pty/ptyManager'
+import { assertToolAllowedInProject, ToolIsolationError, getToolById } from '../pty/cliTools/registry'
+import type { CliTool, UsageInfo } from '../pty/cliTools/types'
 import { orchestrators } from '../pipeline/orchestrators'
 import { tabActivity } from '../pty/tabActivity'
+
+/**
+ * Map a tab create/resume failure from RemoteServer into an HTTP status/body:
+ * explicit §4 isolation refusals return HTTP 403 with their reason, while
+ * operational/spawn failures preserve the existing generic HTTP 500 response.
+ */
+export function mapRemoteTabError(
+  err: unknown,
+  fallbackMessage: string
+): { status: 403 | 500; body: string } {
+  if (err instanceof ToolIsolationError) {
+    return { status: 403, body: err.message }
+  }
+  return { status: 500, body: fallbackMessage }
+}
 
 interface WsClient {
   readonly readyState: number
@@ -19,7 +36,22 @@ export class PtyBridge {
 
   onLockChanged?: (tabId: string, locked: boolean) => void
 
-  constructor(private ptyRegistry: Map<BrowserWindow, PtyManager>) {}
+  constructor(
+    private ptyRegistry: Map<BrowserWindow, PtyManager>,
+    private readonly resolveTool: (id: string) => CliTool | undefined = getToolById
+  ) {}
+
+  private assertRemoteToolAllowed(mgr: PtyManager, toolId?: string): void {
+    if (!toolId) return
+    const isolated = typeof mgr.isIsolated === 'function' ? mgr.isIsolated() : false
+    if (!isolated) return
+    const tool = this.resolveTool(toolId)
+    if (!tool) return
+    const check = assertToolAllowedInProject(tool, isolated)
+    if (!check.allowed) {
+      throw new ToolIsolationError(check.reason)
+    }
+  }
 
   private findManager(tabId: string): PtyManager | null {
     for (const mgr of this.ptyRegistry.values()) {
@@ -113,13 +145,30 @@ export class PtyBridge {
   async createTabForWindow(win: BrowserWindow, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo | null> {
     const mgr = this.ptyRegistry.get(win)
     if (!mgr) return null
+    this.assertRemoteToolAllowed(mgr, toolId)
     return mgr.createNewSessionTab(toolId, activatedTools)
   }
 
   async resumeTabForWindow(win: BrowserWindow, sessionId: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo | null> {
     const mgr = this.ptyRegistry.get(win)
     if (!mgr) return null
+    this.assertRemoteToolAllowed(mgr, toolId)
     return mgr.resumeSessionTab(sessionId, toolId, activatedTools)
+  }
+
+  /**
+   * Resolve CLI usage info for a remote terminal tab, threading the owning
+   * PtyManager's ProjectIsolationContext so isolated tabs never access global
+   * SQLite or host usage caches (REQ-9).
+   */
+  async getUsageForTab(tabId: string): Promise<UsageInfo | null> {
+    const tabs = this.getAllTabs()
+    const tab = tabs.find((t) => t.tabId === tabId) ?? tabs.find((t) => t.locked) ?? tabs[0]
+    if (!tab) return null
+    const mgr = this.findManager(tab.tabId)
+    const isolation = typeof mgr?.getIsolationContext === 'function' ? mgr.getIsolationContext() : undefined
+    const tool = this.resolveTool(tab.toolId)
+    return (await tool?.getUsageInfo?.(undefined, isolation)) ?? null
   }
 
   private _doRelease(tabId: string): void {

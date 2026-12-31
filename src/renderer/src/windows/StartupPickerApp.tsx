@@ -66,7 +66,7 @@ export default function StartupPickerApp(): React.ReactElement {
       </div>
     </div>
     <div style={{ flexShrink: 0, padding: '12px 16px', borderTop: '1px solid #3d3d3d', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: selectedCount > 0 ? '#666' : '#aaa' }}><span>New session CLI:</span><select value={newToolId} disabled={busy || selectedCount > 0} onChange={(event) => setNewToolId(event.target.value)} style={{ background: '#252526', color: '#ddd', border: '1px solid #555', borderRadius: 3, padding: '5px 8px' }}>{data?.tools.map((tool) => <option key={tool.id} value={tool.id}>{tool.name}</option>)}</select></div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: selectedCount > 0 ? '#666' : '#aaa' }}><span>New session CLI:</span><select value={newToolId} disabled={busy || selectedCount > 0} onChange={(event) => setNewToolId(event.target.value)} style={{ background: '#252526', color: '#ddd', border: '1px solid #555', borderRadius: 3, padding: '5px 8px' }}>{data?.tools.map((tool) => <option key={tool.id} value={tool.id} disabled={tool.disabled} title={tool.disabledReason}>{tool.disabled && tool.disabledReason ? `${tool.name} (${tool.disabledReason})` : tool.name}</option>)}</select></div>
       <button disabled={busy || !data} onClick={confirm} style={{ minWidth: 150, padding: '7px 16px', border: 0, borderRadius: 3, background: '#0e639c', color: '#fff', cursor: busy ? 'default' : 'pointer', opacity: busy ? 0.65 : 1 }}>{busy ? 'Starting…' : selectedCount > 0 ? `Restore ${selectedCount} tab${selectedCount === 1 ? '' : 's'}` : 'Start new session'}</button>
     </div>
   </div>

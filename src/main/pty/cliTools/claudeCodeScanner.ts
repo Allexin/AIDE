@@ -2,7 +2,8 @@ import { existsSync, readdirSync, watch, FSWatcher, openSync, readSync, fstatSyn
 import { stat as fsStat, readFile, open } from 'fs/promises'
 import { join } from 'path'
 import { homedir } from 'os'
-import { getCachedMeta, setCachedMeta, pruneCache } from './sessionMetaCache'
+import { getCachedMeta, setCachedMeta, pruneCache, resolveSessionMetaCachePath } from './sessionMetaCache'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { claudeToolView } from './toolViews'
 
@@ -134,9 +135,13 @@ function extractLastUserMessage(lines: string[]): string {
 /** Scan ~/.claude/projects/<encoded>/ for session JSONL files, sorted by mtime (newest first).
  *  All file I/O is async and parallelised across sessions.
  */
-export async function scanSessions(projectPath: string): Promise<DiskSession[]> {
+export async function scanSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<DiskSession[]> {
   const sessionsDir = getSessionsDir(projectPath)
   if (!existsSync(sessionsDir)) return []
+  const cacheFilePath = resolveSessionMetaCachePath(projectPath, isolation)
 
   let jsonlFiles: string[]
   try {
@@ -163,7 +168,7 @@ export async function scanSessions(projectPath: string): Promise<DiskSession[]> 
         // have a different preview, so a finished session is answered from the
         // cache forever and costs only the stat above. An active one changes
         // size on every turn and falls through to the bounded read below.
-        const cached = getCachedMeta(CACHE_NS, fullPath, fileStat.mtimeMs, fileStat.size)
+        const cached = getCachedMeta(CACHE_NS, fullPath, fileStat.mtimeMs, fileStat.size, cacheFilePath)
         if (cached) {
           summary = cached.summary ?? ''
           firstMessage = cached.firstMessage ?? ''
@@ -177,11 +182,18 @@ export async function scanSessions(projectPath: string): Promise<DiskSession[]> 
           summary = extractSummary(tailLines) || extractSummary(headLines)
           firstMessage = extractFirstUserMessage(headLines)
           title = extractLastUserMessage(tailLines) || extractLastUserMessage(headLines)
-          setCachedMeta(CACHE_NS, fullPath, fileStat.mtimeMs, fileStat.size, {
-            summary,
-            firstMessage,
-            title
-          })
+          setCachedMeta(
+            CACHE_NS,
+            fullPath,
+            fileStat.mtimeMs,
+            fileStat.size,
+            {
+              summary,
+              firstMessage,
+              title
+            },
+            cacheFilePath
+          )
         }
       } catch {}
       return { sessionId, summary, firstMessage, title, mtime }
@@ -189,7 +201,7 @@ export async function scanSessions(projectPath: string): Promise<DiskSession[]> 
   )
 
   // Scoped to this project's directory — other projects were not enumerated here.
-  pruneCache(CACHE_NS, seenPaths, sessionsDir)
+  pruneCache(CACHE_NS, seenPaths, sessionsDir, cacheFilePath)
   sessions.sort((a, b) => b.mtime - a.mtime)
   return sessions
 }

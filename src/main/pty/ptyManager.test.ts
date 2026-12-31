@@ -14,7 +14,9 @@ vi.mock('electron', () => ({
 }))
 
 import { PtyManager, buildPtyLaunchEnv } from './ptyManager'
-import { defaultShell, findExecutablePosix, isWindows } from '../platform'
+import { buildPowerShellHistoryInit, defaultShell, findExecutablePosix, isWindows } from '../platform'
+import { resolveProjectIsolationContext, writeProjectIsolationFlag } from '../config/projectIsolation'
+import * as cliRegistry from './cliTools/registry'
 import type { CliTool } from './cliTools/types'
 
 const tempDirs: string[] = []
@@ -157,5 +159,261 @@ describe('PtyManager.submitText delivery and spill-to-file', () => {
     expect(saved).toBe(`${hugeLines}\n`)
 
     mgr.disposeAll()
+  })
+})
+
+describe('Isolated plain-shell / wrapper shell history & PtyManager CLI blocking guards', () => {
+  it('redirects PowerShell history for both plain-shell and CLI wrapper shells and injects HISTFILE + fish_private_mode on POSIX', () => {
+    const historyPath = "E:\\Projects\\O'Brien's App\\.aide\\users\\u1\\shell-history.txt"
+
+    // Windows plain-shell (empty command) wraps with Set-PSReadLineOption -HistorySavePath
+    const psPlain = defaultShell(undefined, { platform: 'win32', shellHistoryPath: historyPath })
+    expect(psPlain.file).toBe('powershell.exe')
+    expect(psPlain.args[0]).toBe('-NoExit')
+    expect(psPlain.args[1]).toBe('-EncodedCommand')
+    const decodedPlain = Buffer.from(psPlain.args[2], 'base64').toString('utf16le')
+    expect(decodedPlain).toBe(buildPowerShellHistoryInit(historyPath))
+    expect(decodedPlain).toContain("Set-PSReadLineOption -HistorySavePath 'E:\\Projects\\O''Brien''s App\\.aide\\users\\u1\\shell-history.txt'")
+
+    // Windows CLI wrapper shell prepends Set-PSReadLineOption before the CLI command
+    const psCli = defaultShell('claude --settings cfg.json', { platform: 'win32', shellHistoryPath: historyPath })
+    const decodedCli = Buffer.from(psCli.args[2], 'base64').toString('utf16le')
+    expect(decodedCli).toBe(`${buildPowerShellHistoryInit(historyPath)}; claude --settings cfg.json`)
+
+    // Standard Windows plain-shell stays untouched (no -EncodedCommand)
+    expect(defaultShell(undefined, { platform: 'win32' })).toEqual({ file: 'powershell.exe', args: [] })
+
+    // Isolated launch env sets isolated-home vars, HISTFILE (bash/zsh), fish_private_mode=1 (fish),
+    // and applies toolIsolationEnv including deleting keys mapped to undefined.
+    const isoCtx = resolveProjectIsolationContext('/work/iso', {
+      isolated: true,
+      platform: 'linux',
+      userDir: '/work/iso/.aide/users/u1'
+    })
+    const launchEnv = buildPtyLaunchEnv(
+      { PATH: '/usr/bin:/bin', HOME: '/home/host', LEAKED_VAR: 'host-secret' },
+      'tab-iso',
+      '/work/iso',
+      undefined,
+      undefined,
+      { platform: 'linux', homeDir: '/home/host', pathDelimiter: ':', dirExists: () => false },
+      isoCtx,
+      { CUSTOM_ISO: 'yes', LEAKED_VAR: undefined }
+    )
+    expect(launchEnv.HOME).toBe(isoCtx.homeDir)
+    expect(launchEnv.XDG_CONFIG_HOME).toBe(isoCtx.xdgConfigHome)
+    expect(launchEnv.TMPDIR).toBe(isoCtx.tmpDir)
+    expect(launchEnv.HISTFILE).toBe(isoCtx.shellHistoryPath)
+    expect(launchEnv.fish_private_mode).toBe('1')
+    expect(launchEnv.CUSTOM_ISO).toBe('yes')
+    expect(launchEnv.LEAKED_VAR).toBeUndefined()
+  })
+
+  it('enforces assertToolAllowedInProject across PtyManager methods and falls back to supported CLI or plain-shell on initial tabs', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-iso-guard-'))
+    tempDirs.push(project)
+    writeProjectIsolationFlag(project, true)
+    const isoCtx = resolveProjectIsolationContext(project, { isolated: true })
+
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() }
+    } as unknown as import('electron').BrowserWindow
+
+    const blockedTool: CliTool = {
+      id: 'blocked-cli',
+      name: 'Blocked CLI',
+      supportsIsolation: false,
+      isolationUnsupportedReason: 'Blocked CLI cannot run isolated.',
+      isInstalled: async () => true,
+      newSessionCommand: () => 'blocked-cli',
+      resumeCommand: (sid) => `blocked-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => () => {},
+      hasAccountSystem: () => false
+    }
+    const supportedTool: CliTool = {
+      id: 'supported-cli',
+      name: 'Supported CLI',
+      supportsIsolation: true,
+      isInstalled: async () => true,
+      newSessionCommand: () => 'supported-cli',
+      resumeCommand: (sid) => `supported-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => () => {},
+      hasAccountSystem: () => false
+    }
+
+    const origGetToolById = cliRegistry.getToolById
+    const getByIdSpy = vi.spyOn(cliRegistry, 'getToolById').mockImplementation((id: string) => {
+      if (id === 'blocked-cli') return blockedTool
+      if (id === 'supported-cli') return supportedTool
+      return origGetToolById(id)
+    })
+    const getDefaultSpy = vi.spyOn(cliRegistry, 'getDefaultTool').mockImplementation(
+      (activated: string[], preferred?: string | null, isolated = false) => {
+        const pool = [blockedTool, supportedTool]
+        if (preferred && activated.includes(preferred)) {
+          const p = pool.find((t) => t.id === preferred)
+          if (p && cliRegistry.assertToolAllowedInProject(p, isolated).allowed) return p
+        }
+        const first = pool.find(
+          (t) => activated.includes(t.id) && cliRegistry.assertToolAllowedInProject(t, isolated).allowed
+        )
+        return first ?? origGetToolById('plain-shell')!
+      }
+    )
+
+    spawnMock.mockImplementation(() => createMockPty().pty)
+
+    const mgr = new PtyManager(fakeWin, project, {}, true, isoCtx)
+    try {
+      // Explicit new/resume/prompt with unsupported CLI throws
+      await expect(mgr.createNewSessionTab('blocked-cli', ['blocked-cli', 'supported-cli'])).rejects.toThrow(
+        'Blocked CLI cannot run isolated.'
+      )
+      await expect(mgr.resumeSessionTab('s1', 'blocked-cli', ['blocked-cli', 'supported-cli'])).rejects.toThrow(
+        'Blocked CLI cannot run isolated.'
+      )
+      await expect(mgr.createNewSessionWithPrompt('hi', 'blocked-cli', ['blocked-cli', 'supported-cli'])).rejects.toThrow(
+        'Blocked CLI cannot run isolated.'
+      )
+
+      // Initial tab with unsupported requested tool falls back to first supported activated CLI
+      const initSupported = await mgr.createInitialTabs(
+        [{ sessionId: 'old-blocked', title: 'Old', toolId: 'blocked-cli' }],
+        'blocked-cli',
+        ['blocked-cli', 'supported-cli']
+      )
+      expect(initSupported.tabs).toHaveLength(1)
+      expect(initSupported.tabs[0].toolId).toBe('supported-cli')
+
+      // Initial tab when ALL activated CLIs are unsupported falls back to plain-shell
+      const initPlain = await mgr.createInitialTabs([], 'blocked-cli', ['blocked-cli'])
+      expect(initPlain.tabs).toHaveLength(1)
+      expect(initPlain.tabs[0].toolId).toBe('plain-shell')
+    } finally {
+      mgr.disposeAll()
+      getByIdSpy.mockRestore()
+      getDefaultSpy.mockRestore()
+    }
+  })
+
+  it('dead-session restore fallback picks first supported CLI or plain-shell in isolated projects', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-dead-fallback-'))
+    tempDirs.push(project)
+    writeProjectIsolationFlag(project, true)
+    const isoCtx = resolveProjectIsolationContext(project, { isolated: true })
+
+    const sentEvents: Array<{ channel: string; data: unknown }> = []
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn((channel: string, data: unknown) => {
+          sentEvents.push({ channel, data })
+        })
+      }
+    } as unknown as import('electron').BrowserWindow
+
+    const blockedTool: CliTool = {
+      id: 'blocked-cli',
+      name: 'Blocked CLI',
+      supportsIsolation: false,
+      isolationUnsupportedReason: 'Blocked CLI cannot run isolated.',
+      isInstalled: async () => true,
+      newSessionCommand: () => 'blocked-cli',
+      resumeCommand: (sid) => `blocked-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => () => {},
+      hasAccountSystem: () => false
+    }
+    const deadRestoringTool: CliTool = {
+      id: 'supported-cli',
+      name: 'Supported CLI',
+      supportsIsolation: true,
+      isInstalled: async () => true,
+      newSessionCommand: () => 'supported-cli',
+      resumeCommand: (sid) => `supported-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => () => {},
+      hasAccountSystem: () => false,
+      checkStartupHealth: (buf) => (buf.includes('SESSION_DEAD') ? 'dead' : 'pending')
+    }
+
+    const origGetToolById = cliRegistry.getToolById
+    const getByIdSpy = vi.spyOn(cliRegistry, 'getToolById').mockImplementation((id: string) => {
+      if (id === 'blocked-cli') return blockedTool
+      if (id === 'supported-cli') return deadRestoringTool
+      return origGetToolById(id)
+    })
+    const getDefaultSpy = vi.spyOn(cliRegistry, 'getDefaultTool').mockImplementation(
+      (activated: string[], preferred?: string | null, isolated = false) => {
+        const pool = [blockedTool, deadRestoringTool]
+        if (preferred && activated.includes(preferred)) {
+          const p = pool.find((t) => t.id === preferred)
+          if (p && cliRegistry.assertToolAllowedInProject(p, isolated).allowed) return p
+        }
+        const first = pool.find(
+          (t) => activated.includes(t.id) && cliRegistry.assertToolAllowedInProject(t, isolated).allowed
+        )
+        return first ?? origGetToolById('plain-shell')!
+      }
+    )
+
+    const onDataCallbacks: Array<(data: string) => void> = []
+    spawnMock.mockImplementation(() => {
+      const pty = createMockPty().pty
+      pty.onData = (cb: (data: string) => void) => {
+        onDataCallbacks.push(cb)
+      }
+      return pty
+    })
+
+    const mgr = new PtyManager(fakeWin, project, {}, true, isoCtx)
+    try {
+      // Case 1: Restore a supported session that turns out dead while blocked-cli is first in activatedTools
+      // -> dead-session fallback skips blocked-cli and opens supported-cli.
+      await mgr.createInitialTabs(
+        [{ sessionId: 'dead-sess-1', title: 'Dead', toolId: 'supported-cli' }],
+        undefined,
+        ['blocked-cli', 'supported-cli']
+      )
+      onDataCallbacks[0]('SESSION_DEAD')
+      const fallbackTab1 = sentEvents.find((e) => e.channel === 'terminal:new-tab')?.data as { toolId: string } | undefined
+      expect(fallbackTab1?.toolId).toBe('supported-cli')
+
+      // Case 2: Restore a plain-shell or supported session that turns out dead when ONLY blocked-cli is activated
+      // -> dead-session fallback falls back to plain-shell.
+      sentEvents.length = 0
+      onDataCallbacks.length = 0
+      const mgr2 = new PtyManager(fakeWin, project, {}, true, isoCtx)
+      try {
+        // Use a custom plain-shell-like restorable entry with only blocked-cli activated
+        const deadPlainTool: CliTool = {
+          ...deadRestoringTool,
+          id: 'plain-shell',
+          name: 'Terminal'
+        }
+        getByIdSpy.mockImplementation((id: string) => {
+          if (id === 'blocked-cli') return blockedTool
+          if (id === 'plain-shell') return deadPlainTool
+          return origGetToolById(id)
+        })
+        await mgr2.createInitialTabs(
+          [{ sessionId: 'dead-sess-2', title: 'Dead', toolId: 'plain-shell' }],
+          undefined,
+          ['blocked-cli']
+        )
+        onDataCallbacks[0]('SESSION_DEAD')
+        const fallbackTab2 = sentEvents.find((e) => e.channel === 'terminal:new-tab')?.data as { toolId: string } | undefined
+        expect(fallbackTab2?.toolId).toBe('plain-shell')
+      } finally {
+        mgr2.disposeAll()
+      }
+    } finally {
+      mgr.disposeAll()
+      getByIdSpy.mockRestore()
+      getDefaultSpy.mockRestore()
+    }
   })
 })

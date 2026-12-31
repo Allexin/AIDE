@@ -31,6 +31,7 @@ import {
   watchCodexSessions
 } from './codexScanner'
 import { getCodexUsageInfo } from './codexUsage'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { codexHeadless } from '../../pipeline/headless/codexHeadless'
 import { cliLog } from './cliLogger'
 import { tuiReadyForInput } from './startupHealth'
@@ -376,8 +377,8 @@ export const codexTool: CliTool = {
 
   // ── Sessions ──────────────────────────────────────────────────────────────
 
-  async scanSessions(projectPath: string): Promise<CliSession[]> {
-    const sessions = await scanCodexSessions(projectPath)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
+    const sessions = await scanCodexSessions(projectPath, isolation)
     return sessions.map((session) => ({
       sessionId: session.sessionId,
       slug: session.title || TOOL_NAME,
@@ -386,11 +387,15 @@ export const codexTool: CliTool = {
     }))
   },
 
-  watchForNewSessions(projectPath: string, onNew: (session: CliSession) => void): () => void {
+  watchForNewSessions(
+    projectPath: string,
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
     // Establish the baseline synchronously before Codex is started. Otherwise a
     // newly-created rollout can be absorbed by the asynchronous baseline scan
     // and never reported to PtyManager.
-    const knownIds = scanCodexSessionIdsSync(projectPath)
+    const knownIds = scanCodexSessionIdsSync(projectPath, isolation)
 
     return watchCodexSessions(projectPath, knownIds, (session) => {
       onNew({
@@ -399,7 +404,7 @@ export const codexTool: CliTool = {
         firstMessage: session.firstMessage || undefined,
         lastModified: new Date(session.mtime)
       })
-    })
+    }, isolation)
   },
 
   async getSessionPreview(projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
@@ -590,7 +595,7 @@ export const codexTool: CliTool = {
     }
   },
 
-  async getUsageInfo(cacheMaxAgeMs?: number): Promise<UsageInfo | null> {
-    return getCodexUsageInfo(cacheMaxAgeMs)
+  async getUsageInfo(cacheMaxAgeMs?: number, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {
+    return getCodexUsageInfo(cacheMaxAgeMs, isolation)
   }
 }

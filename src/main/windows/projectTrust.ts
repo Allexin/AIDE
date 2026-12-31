@@ -1,10 +1,12 @@
 import { dialog, type BrowserWindow } from 'electron'
-import { existsSync, mkdirSync, readdirSync, rmdirSync } from 'fs'
+import { existsSync, mkdirSync, rmdirSync } from 'fs'
 import { basename, join, resolve } from 'path'
 import {
   ensureAideGitExclude,
   ensureIsolationDirectories,
   hasAideProjectMarker,
+  hasInFlightIsolationMarker,
+  isAideMidInitialization,
   readProjectIsolationFlag,
   redactProjectPathForDiagnostics,
   resolveProjectIsolationContext,
@@ -12,6 +14,8 @@ import {
   type ProjectIsolationContext
 } from '../config/projectIsolation'
 import { ensureAideDirectory } from '../config/projectConfig'
+
+export { hasInFlightIsolationMarker, isAideMidInitialization }
 
 export type ProjectTrustDecision = 'standard' | 'isolated' | 'cancel'
 
@@ -144,34 +148,6 @@ async function defaultShowTrustDialog(
 
 const MID_INIT_ERROR =
   'This project is currently being initialized by another process. Please try opening it again.'
-
-/**
- * Returns true if `<projectDir>/.aide/` contains an in-flight atomic marker
- * temp file (`project.json.*.tmp`) written by `writeProjectIsolationFlag`.
- */
-export function hasInFlightIsolationMarker(projectDir: string): boolean {
-  try {
-    const entries = readdirSync(join(projectDir, '.aide'))
-    return entries.some((name) => name.startsWith('project.json.') && name.endsWith('.tmp'))
-  } catch {
-    return false
-  }
-}
-
-/**
- * Detects whether an existing `.aide/` directory appears to be mid-initialization
- * by another process (empty directory just created by `mkdir`, or an in-flight
- * atomic temp file `project.json.*.tmp` before rename completes).
- */
-export function isAideMidInitialization(projectDir: string): boolean {
-  try {
-    const entries = readdirSync(join(projectDir, '.aide'))
-    if (entries.length === 0) return true
-    return entries.some((name) => name.startsWith('project.json.') && name.endsWith('.tmp'))
-  } catch {
-    return false
-  }
-}
 
 /**
  * Determines whether a folder can be opened and in which environment mode.

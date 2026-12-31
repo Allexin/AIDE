@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync, watch as fsWatch, writeFileSync, mkdirSync, copyFileSync, unlinkSync } from 'fs'
 import { homedir, platform } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import type { CliTool, CliSession, UsageInfo, HistoryEntry, SettingsField } from './types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { cliLog } from './cliLogger'
 import { findExecutable } from '../../platform'
@@ -61,30 +62,39 @@ function countAssistantToday(filePath: string, date: string): number {
 }
 
 /** Load cache from disk, or return a fresh empty cache for today. */
-function loadUsageCache(): UsageCache {
+function loadUsageCache(cachePath: string = USAGE_CACHE_PATH): UsageCache {
   const today = todayUtc()
   try {
-    const raw = JSON.parse(readFileSync(USAGE_CACHE_PATH, 'utf-8')) as UsageCache
+    const raw = JSON.parse(readFileSync(cachePath, 'utf-8')) as UsageCache
     if (raw.date === today) return raw
   } catch { /* missing or malformed → fresh cache */ }
   return { date: today, total: 0, files: {}, updatedAt: 0 }
 }
 
 /** Persist cache to disk. */
-function saveUsageCache(cache: UsageCache): void {
+function saveUsageCache(cache: UsageCache, cachePath: string = USAGE_CACHE_PATH): void {
   try {
-    mkdirSync(join(homedir(), '.qwen'), { recursive: true })
-    writeFileSync(USAGE_CACHE_PATH, JSON.stringify(cache), 'utf-8')
+    mkdirSync(dirname(cachePath), { recursive: true })
+    writeFileSync(cachePath, JSON.stringify(cache), 'utf-8')
   } catch (e) {
     cliLog(LOG_CH, `[usage] failed to save cache: ${e}`)
   }
 }
 
-/** Scan all Qwen project chat dirs and return a fresh count for today. */
-function computeUsageToday(): number {
-  const cache = loadUsageCache()
+/** Scan Qwen project chat dirs and return a fresh count for today. */
+function computeUsageToday(isolation?: ProjectIsolationContext | null): number {
+  const isolated = Boolean(isolation?.isolated)
+  const cachePath =
+    isolated && isolation?.usageCacheDir
+      ? join(isolation.usageCacheDir, 'qwen-usage.json')
+      : USAGE_CACHE_PATH
+  const projectsDir =
+    isolated && isolation?.homeDir
+      ? join(isolation.homeDir, '.qwen', 'projects')
+      : join(homedir(), '.qwen', 'projects')
+
+  const cache = loadUsageCache(cachePath)
   const today = cache.date
-  const projectsDir = join(homedir(), '.qwen', 'projects')
 
   if (!existsSync(projectsDir)) {
     return 0
@@ -121,7 +131,7 @@ function computeUsageToday(): number {
   if (changed) {
     cache.total = Object.values(cache.files).reduce((s, e) => s + e.count, 0)
     cache.updatedAt = Date.now()
-    saveUsageCache(cache)
+    saveUsageCache(cache, cachePath)
   }
 
   return cache.total
@@ -399,9 +409,9 @@ export const qwenCodeTool: CliTool = {
     updateToolConfig(TOOL_ID, values)
   },
 
-  async getUsageInfo(): Promise<UsageInfo | null> {
+  async getUsageInfo(_cacheMaxAgeMs?: number, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {
     try {
-      const used = computeUsageToday()
+      const used = computeUsageToday(isolation)
       const dailyLimit = (getToolConfig(TOOL_ID).dailyLimit as number) ?? DEFAULT_DAILY_LIMIT
       const hasLimit = dailyLimit > 0
 

@@ -1,12 +1,14 @@
 import { app } from 'electron'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
 import { isAbsolute, join, resolve } from 'path'
 import { randomBytes } from 'crypto'
 import {
   hasAideProjectMarker,
+  hasInFlightIsolationMarker,
   readProjectIsolationFlag,
   redactProjectPathForDiagnostics
 } from '../config/projectIsolation'
+import { normalizePathForCompare } from '../platform'
 
 /**
  * Append-only diagnostics recorder for the main process.
@@ -62,13 +64,115 @@ let marker: SessionMarker | null = null
 let heartbeat: NodeJS.Timeout | null = null
 let ready = false
 
+/** Active isolated project roots registered for automatic diagnostics path redaction. */
+const isolatedDiagnosticPaths = new Map<string, string>()
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+interface CompiledIsolatedPathRule {
+  pattern: RegExp
+  replacement: string
+}
+
+function compileIsolatedPathRules(
+  paths: Iterable<string>,
+  platform: NodeJS.Platform = process.platform
+): CompiledIsolatedPathRule[] {
+  const unique = new Map<string, string>()
+  for (const raw of paths) {
+    if (!raw) continue
+    const key = normalizePathForCompare(raw, platform)
+    if (!key || unique.has(key)) continue
+    unique.set(key, raw)
+  }
+  const sorted = [...unique.values()].sort((a, b) => b.length - a.length)
+  const flags = platform === 'win32' || platform === 'darwin' ? 'gi' : 'g'
+  const rules: CompiledIsolatedPathRule[] = []
+  for (const rawPath of sorted) {
+    const cleaned = rawPath.replace(/[\\/]+$/, '')
+    if (!cleaned) continue
+    const segments = cleaned.split(/[\\/]+/).map(escapeRegex)
+    const sep = platform === 'win32' ? '[\\\\/]+' : '/+'
+    const pattern = new RegExp(`${segments.join(sep)}(?=$|[\\\\/\\s'"\`,;:\\)\\]\\}])`, flags)
+    rules.push({
+      pattern,
+      replacement: redactProjectPathForDiagnostics(rawPath, true, platform)
+    })
+  }
+  return rules
+}
+
+function redactStringWithRules(value: string, rules: readonly CompiledIsolatedPathRule[]): string {
+  let next = value
+  for (const rule of rules) {
+    next = next.replace(rule.pattern, rule.replacement)
+  }
+  return next
+}
+
+function redactValueWithRules(
+  value: unknown,
+  rules: readonly CompiledIsolatedPathRule[],
+  seen: WeakMap<object, unknown>
+): unknown {
+  if (typeof value === 'string') {
+    return redactStringWithRules(value, rules)
+  }
+  if (!value || typeof value !== 'object') return value
+  if (seen.has(value)) return seen.get(value)
+  if (Array.isArray(value)) {
+    const copy: unknown[] = []
+    seen.set(value, copy)
+    for (const item of value) {
+      copy.push(redactValueWithRules(item, rules, seen))
+    }
+    return copy
+  }
+  const out: Record<string, unknown> = {}
+  seen.set(value, out)
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = redactValueWithRules(v, rules, seen)
+  }
+  return out
+}
+
+/**
+ * Redacts all occurrences of `isolatedPaths` inside diagnostic payloads
+ * (strings, nested objects, arrays) to `[isolated:<8-char-sha256>]`.
+ */
+export function redactDataForIsolatedPaths(
+  data: Record<string, unknown> | undefined,
+  isolatedPaths: Iterable<string>,
+  platform: NodeJS.Platform = process.platform
+): Record<string, unknown> | undefined {
+  if (!data) return data
+  const rules = compileIsolatedPathRules(isolatedPaths, platform)
+  if (rules.length === 0) return data
+  return redactValueWithRules(data, rules, new WeakMap<object, unknown>()) as Record<string, unknown>
+}
+
+/** Register an open isolated project path so all `logEvent` payloads redact it automatically. */
+export function registerIsolatedDiagnosticPath(projectPath: string): void {
+  if (!projectPath) return
+  isolatedDiagnosticPaths.set(normalizePathForCompare(projectPath), projectPath)
+}
+
+/** Unregister an isolated project path when its window closes. */
+export function unregisterIsolatedDiagnosticPath(projectPath: string): void {
+  if (!projectPath) return
+  isolatedDiagnosticPaths.delete(normalizePathForCompare(projectPath))
+}
+
 function ensureDir(): string {
-  if (!dir) {
-    dir = join(app.getPath('userData'), 'diagnostics')
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  const targetDir = join(app.getPath('userData'), 'diagnostics')
+  if (dir !== targetDir) {
+    dir = targetDir
     logPath = join(dir, 'events.jsonl')
     markerPath = join(dir, 'session.json')
   }
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   return dir
 }
 
@@ -89,13 +193,17 @@ function rotateIfNeeded(): void {
  */
 export function logEvent(kind: string, data?: Record<string, unknown>, level: EventLevel = 'info'): void {
   if (!ready) return
+  const safeData =
+    data && isolatedDiagnosticPaths.size > 0
+      ? redactDataForIsolatedPaths(data, isolatedDiagnosticPaths.values())
+      : data
   const event: DiagEvent = {
     ts: new Date().toISOString(),
     sid: sessionId,
     pid: process.pid,
     level,
     kind,
-    ...(data && Object.keys(data).length > 0 ? { data } : {})
+    ...(safeData && Object.keys(safeData).length > 0 ? { data: safeData } : {})
   }
   try {
     appendFileSync(logPath, `${JSON.stringify(event)}\n`, 'utf8')
@@ -155,15 +263,6 @@ export interface SanitizeStartupPathOptions {
 
 const REDACTED_PATH = '[redacted]'
 
-function defaultHasInFlightMarker(candidate: string): boolean {
-  try {
-    const entries = readdirSync(join(candidate, '.aide'))
-    return entries.some((name) => name.startsWith('project.json.') && name.endsWith('.tmp'))
-  } catch {
-    return false
-  }
-}
-
 /**
  * Sanitizes a candidate project path for early startup diagnostics before any
  * first-open trust decision has been made:
@@ -183,7 +282,7 @@ export function sanitizeDiagnosticProjectPath(
   if (!rawPath) return rawPath
   const hasMarker = opts.hasMarker ?? hasAideProjectMarker
   const readFlag = opts.readIsolationFlag ?? readProjectIsolationFlag
-  const hasInFlightMarker = opts.hasInFlightMarker ?? defaultHasInFlightMarker
+  const hasInFlightMarker = opts.hasInFlightMarker ?? hasInFlightIsolationMarker
   const candidate = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath)
 
   if (!hasMarker(candidate)) {

@@ -41,6 +41,7 @@ import {
 import { tuiReadyForInput } from './startupHealth'
 import { tabActivity } from '../tabActivity'
 import type { CliSession, CliTool, CompactionSource, HistoryEntry, LaunchAdditions, LaunchContext, SettingsField, TabReadyContext, UsageInfo } from './types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 
 const TOOL_ID = 'antigravity'
 const TOOL_NAME = 'Google Antigravity'
@@ -183,6 +184,7 @@ const inactivityByTab = new Map<string, InactivityState>()
 const hookDrivenTabs = new Set<string>()
 const lastAgentStateByTab = new Map<string, string>()
 const lastConfirmPendingByTab = new Map<string, boolean>()
+const isolationByTab = new Map<string, ProjectIsolationContext>()
 
 /** Live login metadata observed from Antigravity's `title` JSON state payloads. */
 let cachedEmail: string | null = null
@@ -312,13 +314,19 @@ export const antigravityTool: CliTool = {
       cliLog(LOG_CH, `[mcp] ${err instanceof Error ? err.message : String(err)}`)
     }
 
+    if (ctx.isolation) {
+      isolationByTab.set(ctx.tabId, ctx.isolation)
+    } else {
+      isolationByTab.delete(ctx.tabId)
+    }
     const env: Record<string, string> = { AIDE_PROJECT: ctx.projectPath }
     try {
       const settingsPath = writeAntigravityTabSettings(
         ctx.tabId,
         ctx.projectPath,
         ctx.hook,
-        ctx.mcpServers.map((s) => s.name)
+        ctx.mcpServers.map((s) => s.name),
+        ctx.isolation
       )
       return settingsPath ? { args: ` --settings ${shellLiteral(settingsPath)}`, env } : { env }
     } catch (err) {
@@ -343,15 +351,23 @@ export const antigravityTool: CliTool = {
     hookDrivenTabs.add(binding.tabId)
     clearFallbackInactivity(binding.tabId)
 
-    if (typeof payload.email === 'string' && payload.email.trim()) {
-      cachedEmail = payload.email.trim()
-      recordAntigravityEmail(cachedEmail)
-    }
-    if (typeof payload.plan_tier === 'string' && payload.plan_tier.trim()) {
-      cachedPlanTier = payload.plan_tier.trim()
-    }
-    if (payload.quota) {
-      recordAntigravityHookQuota(payload.quota, cachedPlanTier, cachedEmail)
+    const tabIso = isolationByTab.get(binding.tabId)
+    const hookEmail = typeof payload.email === 'string' && payload.email.trim() ? payload.email.trim() : null
+    const hookPlanTier = typeof payload.plan_tier === 'string' && payload.plan_tier.trim() ? payload.plan_tier.trim() : null
+    if (tabIso?.isolated) {
+      if (hookEmail) recordAntigravityEmail(hookEmail, tabIso)
+      if (payload.quota) recordAntigravityHookQuota(payload.quota, hookPlanTier, hookEmail, tabIso)
+    } else {
+      if (hookEmail) {
+        cachedEmail = hookEmail
+        recordAntigravityEmail(cachedEmail)
+      }
+      if (hookPlanTier) {
+        cachedPlanTier = hookPlanTier
+      }
+      if (payload.quota) {
+        recordAntigravityHookQuota(payload.quota, cachedPlanTier, cachedEmail)
+      }
     }
 
     const state = typeof payload.agent_state === 'string' ? payload.agent_state : ''
@@ -427,6 +443,7 @@ export const antigravityTool: CliTool = {
     hookDrivenTabs.delete(tabId)
     lastAgentStateByTab.delete(tabId)
     lastConfirmPendingByTab.delete(tabId)
+    isolationByTab.delete(tabId)
     cleanupAntigravityTabSettings(tabId)
   },
 
@@ -591,7 +608,7 @@ export const antigravityTool: CliTool = {
     return cachedEmail ?? getCachedAntigravityEmail()
   },
 
-  async getUsageInfo(cacheMaxAgeMs?: number): Promise<UsageInfo | null> {
-    return getAntigravityUsageInfo(cacheMaxAgeMs, this.getEnvOverrides?.() ?? {})
+  async getUsageInfo(cacheMaxAgeMs?: number, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {
+    return getAntigravityUsageInfo(cacheMaxAgeMs, this.getEnvOverrides?.() ?? {}, isolation)
   }
 }

@@ -19,6 +19,7 @@ import {
 } from '../../../../shared/terminalFont'
 import { usePanelStore } from '../../store/usePanelStore'
 import { useSessionStore } from '../../store/useSessionStore'
+import { buildProjectSelectableTools, type SelectableToolEntry } from '../../../../shared/cliToolSelection'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
 import { useEditorStore } from '../../store/useEditorStore'
 import RunStateBanner from '../pipeline/RunStateBanner'
@@ -611,10 +612,23 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
 
   const [deadSessionDialog, setDeadSessionDialog] = useState(false)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const [addMenuTools, setAddMenuTools] = useState<SelectableToolEntry[]>([])
   const addMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!addMenuOpen) return
+    let cancelled = false
+    Promise.all([
+      window.editorApi.getCliTools(),
+      window.editorApi.getActivatedTools()
+    ]).then(([allTools, activated]) => {
+      if (cancelled) return
+      const tools = buildProjectSelectableTools(allTools, activated)
+      if (!tools.some((t) => t.id === 'plain-shell')) {
+        tools.push({ id: 'plain-shell', name: 'Terminal', disabled: false })
+      }
+      setAddMenuTools(tools)
+    }).catch(() => {})
     const onDown = (e: MouseEvent): void => {
       if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) setAddMenuOpen(false)
     }
@@ -624,6 +638,7 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
     return () => {
+      cancelled = true
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
     }
@@ -957,6 +972,26 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
                   window.editorApi.terminalOpenSessionPicker()
                 }}
               />
+              {addMenuTools.length > 0 && (
+                <>
+                  <div style={{ height: 1, background: '#3d3d3d', margin: '4px 0' }} />
+                  {addMenuTools.map((tool) => (
+                    <AddMenuItem
+                      key={tool.id}
+                      label={`New ${tool.name}`}
+                      disabled={tool.disabled}
+                      title={tool.disabledReason}
+                      onClick={() => {
+                        if (tool.disabled) return
+                        setAddMenuOpen(false)
+                        window.editorApi.terminalCreateNew(tool.id).then((tab) => {
+                          if (tab) addTab(tab)
+                        }).catch(() => {})
+                      }}
+                    />
+                  ))}
+                </>
+              )}
               <div style={{ height: 1, background: '#3d3d3d', margin: '4px 0' }} />
               <AddMenuItem
                 label="File Viewer"
@@ -1664,22 +1699,35 @@ function TabOverflowMenuItem({
   )
 }
 
-function AddMenuItem({ label, onClick }: { label: string; onClick: () => void }): React.ReactElement {
+function AddMenuItem({
+  label,
+  onClick,
+  disabled = false,
+  title
+}: {
+  label: string
+  onClick: () => void
+  disabled?: boolean
+  title?: string
+}): React.ReactElement {
   const [hovered, setHovered] = useState(false)
   return (
     <button
-      onClick={onClick}
-      onMouseEnter={() => setHovered(true)}
+      disabled={disabled}
+      title={title}
+      onClick={disabled ? undefined : onClick}
+      onMouseEnter={() => { if (!disabled) setHovered(true) }}
       onMouseLeave={() => setHovered(false)}
       style={{
         display: 'block',
         width: '100%',
         textAlign: 'left',
         padding: '6px 12px',
-        background: hovered ? '#094771' : 'transparent',
-        color: hovered ? '#ffffff' : '#d4d4d4',
+        background: !disabled && hovered ? '#094771' : 'transparent',
+        color: disabled ? '#666666' : hovered ? '#ffffff' : '#d4d4d4',
         border: 'none',
-        cursor: 'pointer',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.65 : 1,
         fontSize: 12,
         fontFamily: 'inherit',
         whiteSpace: 'nowrap'

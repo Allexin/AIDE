@@ -4,7 +4,7 @@ import { BrowserWindow } from 'electron'
 import { join } from 'path'
 import { appendFileSync } from 'fs'
 import type { CliTool, LaunchAdditions, LaunchMcpServer } from './cliTools/types'
-import { getToolById, getDefaultTool } from './cliTools/registry'
+import { assertToolAllowedInProject, ToolIsolationError, getToolById, getDefaultTool } from './cliTools/registry'
 import { cliLog } from './cliTools/cliLogger'
 import { getHookServer } from '../hooks/hookServer'
 import type { HookBinding } from '../hooks/hookServer'
@@ -16,6 +16,13 @@ import {
 } from '../platform'
 import { getDefaultToolId, type SavedSessionEntry } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
+import {
+  buildBaseIsolationEnv,
+  ensureIsolationDirectories,
+  redactProjectPathForDiagnostics,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
 import { logEvent, countPtyData } from '../diagnostics'
 import { getProjectUserPath } from '../config/projectUserData'
 import {
@@ -79,7 +86,9 @@ export function buildPtyLaunchEnv(
   projectPath: string,
   toolEnv?: Record<string, string>,
   launchEnv?: Record<string, string>,
-  platformOpts?: EnsurePosixLocalBinOptions
+  platformOpts?: EnsurePosixLocalBinOptions,
+  isolationCtx?: ProjectIsolationContext | null,
+  toolIsolationEnv?: Record<string, string | undefined>
 ): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -90,10 +99,26 @@ export function buildPtyLaunchEnv(
   // AIDE's own PWD (inherited from whatever started it) would win over the PTY's cwd
   // for CLIs that read PWD, such as OpenCode; PowerShell does not set it.
   env.PWD = projectPath
+  const platform = platformOpts?.platform ?? process.platform
+  if (isolationCtx?.isolated) {
+    Object.assign(env, buildBaseIsolationEnv(isolationCtx, platform))
+    // Redirect POSIX interactive shell history inside `.aide/users/<userHash>/`
+    // (bash/zsh honor `HISTFILE`; fish honors `fish_private_mode=1`).
+    if (isolationCtx.shellHistoryPath) {
+      env.HISTFILE = isolationCtx.shellHistoryPath
+    }
+    env.fish_private_mode = '1'
+  }
   if (toolEnv) Object.assign(env, toolEnv)
+  if (isolationCtx?.isolated && toolIsolationEnv) {
+    for (const [key, value] of Object.entries(toolIsolationEnv)) {
+      if (value === undefined) delete env[key]
+      else env[key] = value
+    }
+  }
   if (launchEnv) Object.assign(env, launchEnv)
   const resolved = ensurePosixLocalBinInPath(env, platformOpts)
-  if ((platformOpts?.platform ?? process.platform) !== 'win32') {
+  if (platform !== 'win32') {
     resolved.AIDE_PTY_PATH = resolved.PATH
   }
   return resolved
@@ -105,6 +130,7 @@ export class PtyManager {
   private readonly projectPath: string
   private startupOptions: StartupTerminalOptions
   private readonly globalProjectStateEnabled: boolean
+  private readonly isolationCtx: ProjectIsolationContext
   private activatedTools: string[] = []
 
   private titleBufs = new Map<string, string>()
@@ -131,12 +157,14 @@ export class PtyManager {
     win: BrowserWindow,
     projectPath: string,
     startupOptions: StartupTerminalOptions = {},
-    globalProjectStateEnabled = true
+    globalProjectStateEnabled = true,
+    isolationCtx?: ProjectIsolationContext
   ) {
     this.win = win
     this.projectPath = projectPath
     this.startupOptions = startupOptions
     this.globalProjectStateEnabled = globalProjectStateEnabled
+    this.isolationCtx = isolationCtx ?? resolveProjectIsolationContext(projectPath)
   }
 
   consumeStartupOptions(): StartupTerminalOptions {
@@ -147,6 +175,14 @@ export class PtyManager {
 
   isGlobalProjectStateEnabled(): boolean {
     return this.globalProjectStateEnabled
+  }
+
+  isIsolated(): boolean {
+    return this.isolationCtx.isolated
+  }
+
+  getIsolationContext(): ProjectIsolationContext {
+    return this.isolationCtx
   }
 
   private debugLog(msg: string): void {
@@ -170,7 +206,9 @@ export class PtyManager {
 
       const valid = restorable.filter((entry) => {
         const tool = getToolById(entry.toolId)
-        return !!tool && (tool.id === 'plain-shell' || activatedTools.includes(tool.id))
+        if (!tool) return false
+        if (tool.id !== 'plain-shell' && !activatedTools.includes(tool.id)) return false
+        return assertToolAllowedInProject(tool, this.isolationCtx.isolated).allowed
       })
       if (valid.length > 0) {
         const tabInfos: SessionTabInfo[] = []
@@ -181,7 +219,7 @@ export class PtyManager {
           const tool = getToolById(entry.toolId)!
           if (!toolsPrepared.has(tool.id)) {
             toolsPrepared.add(tool.id)
-            await tool.prepareProject?.(this.projectPath)
+            await tool.prepareProject?.(this.projectPath, this.isolationCtx)
           }
         }
 
@@ -200,7 +238,7 @@ export class PtyManager {
     }
 
     const defaultTool = this.resolveInitialTool(newToolId, activatedTools)
-    await defaultTool.prepareProject?.(this.projectPath)
+    await defaultTool.prepareProject?.(this.projectPath, this.isolationCtx)
     const info = this.spawnNewSessionTab(defaultTool)
     return { tabs: [info], activeSessionId: null }
   }
@@ -208,10 +246,30 @@ export class PtyManager {
   private resolveInitialTool(toolId: string | undefined, activatedTools: string[]): CliTool {
     if (toolId) {
       const tool = getToolById(toolId)
-      if (tool) return tool
-      cliLog('startup', `Unknown CLI tool id "${toolId}". Falling back to the default CLI.`)
+      if (tool) {
+        const check = assertToolAllowedInProject(tool, this.isolationCtx.isolated)
+        if (check.allowed) return tool
+        cliLog('startup', `${check.reason} Falling back to the first supported CLI or plain-shell.`)
+      } else {
+        cliLog('startup', `Unknown CLI tool id "${toolId}". Falling back to the default CLI.`)
+      }
     }
-    return getDefaultTool(activatedTools, getDefaultToolId())
+    return getDefaultTool(activatedTools, getDefaultToolId(), this.isolationCtx.isolated)
+  }
+
+  private resolveExplicitOrDefaultTool(toolId: string | undefined, activatedTools: string[]): CliTool {
+    if (toolId) {
+      const tool = getToolById(toolId)
+      if (tool) {
+        const check = assertToolAllowedInProject(tool, this.isolationCtx.isolated)
+        if (!check.allowed) throw new ToolIsolationError(check.reason)
+        return tool
+      }
+    }
+    const fallback = getDefaultTool(activatedTools, getDefaultToolId(), this.isolationCtx.isolated)
+    const check = assertToolAllowedInProject(fallback, this.isolationCtx.isolated)
+    if (!check.allowed) throw new ToolIsolationError(check.reason)
+    return fallback
   }
 
   private handleRestoreDeadSessions(tabIds: string[], activatedTools: string[]): void {
@@ -227,7 +285,7 @@ export class PtyManager {
       }
 
       if (dead.size === tabIds.length) {
-        const defaultTool = getDefaultTool(activatedTools, getDefaultToolId())
+        const defaultTool = getDefaultTool(activatedTools, getDefaultToolId(), this.isolationCtx.isolated)
         const info = this.spawnNewSessionTab(defaultTool)
         this.send('terminal:new-tab', { tabId: info.tabId, sessionId: info.sessionId, toolId: info.toolId, toolName: info.toolName })
       }
@@ -254,22 +312,22 @@ export class PtyManager {
 
   async createNewSessionTab(toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
     await waitForPosixShellPathHydration()
-    const tool = (toolId ? getToolById(toolId) : undefined) ?? getDefaultTool(activatedTools, getDefaultToolId())
-    await tool.prepareProject?.(this.projectPath)
+    const tool = this.resolveExplicitOrDefaultTool(toolId, activatedTools)
+    await tool.prepareProject?.(this.projectPath, this.isolationCtx)
     return this.spawnNewSessionTab(tool)
   }
 
   async resumeSessionTab(sessionId: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
     await waitForPosixShellPathHydration()
-    const tool = (toolId ? getToolById(toolId) : undefined) ?? getDefaultTool(activatedTools, getDefaultToolId())
-    await tool.prepareProject?.(this.projectPath)
+    const tool = this.resolveExplicitOrDefaultTool(toolId, activatedTools)
+    await tool.prepareProject?.(this.projectPath, this.isolationCtx)
     return this.spawnResumeTab(sessionId, false, tool)
   }
 
   async createNewSessionWithPrompt(prompt: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
     await waitForPosixShellPathHydration()
-    const tool = (toolId ? getToolById(toolId) : undefined) ?? getDefaultTool(activatedTools, getDefaultToolId())
-    await tool.prepareProject?.(this.projectPath)
+    const tool = this.resolveExplicitOrDefaultTool(toolId, activatedTools)
+    await tool.prepareProject?.(this.projectPath, this.isolationCtx)
     const tabInfo = this.spawnNewSessionTab(tool)
 
     this.waitForReady(tabInfo.tabId).then((result) => {
@@ -429,7 +487,7 @@ export class PtyManager {
     if (old.length === 0) return []
 
     const tool = old[0].tool
-    await tool.prepareProject?.(this.projectPath)
+    await tool.prepareProject?.(this.projectPath, this.isolationCtx)
 
     const replaced: Array<{ oldTabId: string; newTabId: string }> = []
     for (const tab of old) {
@@ -504,11 +562,15 @@ export class PtyManager {
 
   private ensureToolWatcher(tool: CliTool): void {
     if (this.toolWatchers.has(tool.id)) return
-    const unsub = tool.watchForNewSessions(this.projectPath, (session) => {
-      this.sessionAssignQueue = this.sessionAssignQueue.then(() =>
-        this.assignNewSession(session.sessionId, tool)
-      )
-    })
+    const unsub = tool.watchForNewSessions(
+      this.projectPath,
+      (session) => {
+        this.sessionAssignQueue = this.sessionAssignQueue.then(() =>
+          this.assignNewSession(session.sessionId, tool)
+        )
+      },
+      this.isolationCtx
+    )
     this.toolWatchers.set(tool.id, unsub)
   }
 
@@ -580,7 +642,13 @@ export class PtyManager {
     if (hs && hook) hs.register(tabId, (b) => this.handleHookBinding(b))
     const mcpServers = launchMcpProvider?.(tool, tabId, this.projectPath) ?? []
     try {
-      return tool.prepareLaunch({ tabId, projectPath: this.projectPath, hook, mcpServers })
+      return tool.prepareLaunch({
+        tabId,
+        projectPath: this.projectPath,
+        hook,
+        mcpServers,
+        isolation: this.isolationCtx
+      })
     } catch (err) {
       cliLog('PTY', `${tool.name}: preparing the launch of ${tabId} failed: ${err instanceof Error ? err.message : String(err)}`)
       return {}
@@ -597,7 +665,7 @@ export class PtyManager {
   private spawnNewSessionTab(tool: CliTool): SessionTabInfo {
     const tabId = nextTabId()
     const additions = this.prepareLaunch(tabId, tool)
-    const pty = this.spawnPty(tabId, tool, this.launchCommand(tool.newSessionCommand(), additions), additions.env)
+    const pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.newSessionCommand(), additions), additions.env)
     const tab: PtyTab = { tabId, sessionId: null, pty, tool, toolId: tool.id, toolName: tool.name }
     this.tabs.set(tabId, tab)
 
@@ -610,7 +678,7 @@ export class PtyManager {
   private spawnResumeTab(sessionId: string, silent = false, tool: CliTool): SessionTabInfo {
     const tabId = nextTabId()
     const additions = this.prepareLaunch(tabId, tool)
-    const pty = this.spawnPty(tabId, tool, this.launchCommand(tool.resumeCommand(sessionId), additions), additions.env)
+    const pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.resumeCommand(sessionId), additions), additions.env)
     const tab: PtyTab = { tabId, sessionId, pty, tool, toolId: tool.id, toolName: tool.name }
     this.tabs.set(tabId, tab)
 
@@ -649,17 +717,29 @@ export class PtyManager {
   }
 
   /** The CLI's command line with what AIDE adds to the launch, or undefined for a plain shell. */
-  private launchCommand(cmd: string, additions: LaunchAdditions): string | undefined {
-    return cmd ? `${cmd}${additions.args ?? ''}` : undefined
+  private launchCommand(tool: CliTool, cmd: string, additions: LaunchAdditions): string | undefined {
+    if (!cmd) return undefined
+    const isolationArgs = this.isolationCtx.isolated
+      ? (tool.getIsolationExtraArgs?.(this.isolationCtx) ?? '')
+      : ''
+    return `${cmd}${isolationArgs}${additions.args ?? ''}`
   }
 
   private spawnPty(tabId: string, tool?: CliTool, command?: string, launchEnv?: Record<string, string>): nodePty.IPty {
+    if (this.isolationCtx.isolated) {
+      ensureIsolationDirectories(this.isolationCtx)
+    }
+    const toolIsolationEnv =
+      this.isolationCtx.isolated ? tool?.getIsolationEnvOverrides?.(this.isolationCtx) : undefined
     const env = buildPtyLaunchEnv(
       process.env,
       tabId,
       this.projectPath,
       tool?.getEnvOverrides?.(),
-      launchEnv
+      launchEnv,
+      undefined,
+      this.isolationCtx,
+      toolIsolationEnv
     )
 
     // Register per-tab signal handler so the tool can emit events (e.g. 'completeAndWait')
@@ -668,7 +748,10 @@ export class PtyManager {
       this.send('terminal:tab-event', { tabId, event })
     })
 
-    const { file: shellFile, args: shellArgs } = defaultShell(command)
+    const { file: shellFile, args: shellArgs } = defaultShell(
+      command,
+      this.isolationCtx.isolated ? { shellHistoryPath: this.isolationCtx.shellHistoryPath } : {}
+    )
     const pty = nodePty.spawn(shellFile, shellArgs, {
       name: 'xterm-256color',
       cols: 80,
@@ -689,7 +772,12 @@ export class PtyManager {
         this.send('cli:log', { channel: `pty-raw[${tabId}]`, message: escaped })
       }
     })
-    logEvent('pty-spawn', { tabId, shell: shellFile, cwd: this.projectPath, pid: pty.pid })
+    logEvent('pty-spawn', {
+      tabId,
+      shell: shellFile,
+      cwd: redactProjectPathForDiagnostics(this.projectPath, this.isolationCtx.isolated),
+      pid: pty.pid
+    })
     pty.onExit(({ exitCode, signal }) => {
       // An exit code or signal here is the difference between "the CLI finished"
       // and "the CLI was killed", which the tab-exited event alone cannot tell.

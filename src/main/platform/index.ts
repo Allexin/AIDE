@@ -41,6 +41,23 @@ const POSIX_SHELLS = new Set(['bash', 'zsh', 'sh', 'dash', 'ash', 'ksh', 'mksh']
 export interface DefaultShellOptions {
   platform?: NodeJS.Platform
   shell?: string
+  /**
+   * When set (isolated projects), redirects interactive shell history to this
+   * project-local path on Windows PowerShell via `Set-PSReadLineOption -HistorySavePath`
+   * (applied to both plain-shell and CLI wrapper shells). POSIX shells receive
+   * `HISTFILE` and `fish_private_mode=1` through the PTY environment.
+   */
+  shellHistoryPath?: string
+}
+
+/**
+ * Build the PowerShell initialization command that redirects PSReadLine command
+ * history to a project-local file without failing when PSReadLine is unavailable.
+ */
+export function buildPowerShellHistoryInit(shellHistoryPath: string): string {
+  // PowerShell treats ASCII `'` and typographic single quotes (U+2018..U+201B) as delimiters.
+  const escaped = shellHistoryPath.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')
+  return `if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) { Set-PSReadLineOption -HistorySavePath '${escaped}' }`
 }
 
 /** Interactive login shell for the integrated terminal. With `command`, the shell runs it
@@ -49,8 +66,14 @@ export interface DefaultShellOptions {
 export function defaultShell(command?: string, opts: DefaultShellOptions = {}): { file: string; args: string[] } {
   const platform = opts.platform ?? process.platform
   if (platform === 'win32') {
+    const historyInit = opts.shellHistoryPath ? buildPowerShellHistoryInit(opts.shellHistoryPath) : ''
+    const effectiveCommand = historyInit
+      ? (command ? `${historyInit}; ${command}` : historyInit)
+      : command
     // -EncodedCommand (UTF-16LE base64) sidesteps command-line quoting entirely.
-    const args = command ? ['-NoExit', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')] : []
+    const args = effectiveCommand
+      ? ['-NoExit', '-EncodedCommand', Buffer.from(effectiveCommand, 'utf16le').toString('base64')]
+      : []
     return { file: 'powershell.exe', args }
   }
   const rawShell = 'shell' in opts ? opts.shell : process.env.SHELL

@@ -1,5 +1,6 @@
 import { getToolById } from '../pty/cliTools/registry'
 import { clearAccountExhausted, getActiveAccount, listAccounts, setActiveAccount, updateAccount } from '../config/accountStorage'
+import type { ProjectIsolationContext } from '../config/projectIsolation'
 
 /**
  * Account switching without a user in the loop (the pipeline account pool).
@@ -40,25 +41,35 @@ export async function currentAccount(toolId: string): Promise<string | null> {
  * when the CLI is logged in to that account: another login's credentials would
  * overwrite the record and lose the account.
  */
-export async function saveActiveCredentials(toolId: string): Promise<void> {
+export async function saveActiveCredentials(
+  toolId: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<void> {
   const tool = getToolById(toolId)
   const activeId = getActiveAccount(toolId)
   if (!activeId || !tool?.exportCredentials || !tool.getLoginIdentifier) return
   // The revision is read before the credentials, so a concurrent rotation wins over this snapshot.
   const saved = listAccounts(toolId).find((account) => account.id === activeId)
   if (!saved) return
-  const [credentials, identifier] = await Promise.all([tool.exportCredentials(), tool.getLoginIdentifier()])
+  const [credentials, identifier] = await Promise.all([
+    tool.exportCredentials(isolation ?? undefined),
+    tool.getLoginIdentifier(isolation ?? undefined)
+  ])
   if (!credentials || identifier !== saved.identifier) return
   updateAccount(toolId, activeId, identifier, credentials, saved.revision)
 }
 
 /** Put a saved account's credentials into the CLI and make it the active account. */
-export async function loadSavedAccount(toolId: string, accountId: string): Promise<boolean> {
+export async function loadSavedAccount(
+  toolId: string,
+  accountId: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<boolean> {
   const tool = getToolById(toolId)
   const stored = listAccounts(toolId).find((account) => account.id === accountId)
   if (!tool?.importCredentials || !stored) return false
-  await saveActiveCredentials(toolId)
-  await tool.importCredentials(stored.credentials)
+  await saveActiveCredentials(toolId, isolation)
+  await tool.importCredentials(stored.credentials, isolation ?? undefined)
   setActiveAccount(toolId, accountId)
   switchedAt.set(toolId, Date.now())
   return true

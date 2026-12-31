@@ -22,6 +22,7 @@ import { webViewService } from '../webView/webViewService'
 import { featureEnabled } from '../config/features'
 import { normalizePathForCompare } from '../platform'
 import type { OpenProjectOptions, OpenProjectResult } from '../windows/editor'
+import { runMenuLoadAccount } from './menuTarget'
 import { resolveProjectTrust, type ConfirmedProjectMode } from '../windows/projectTrust'
 
 // Injected by setupMenu — avoids circular dep with windows/editor.ts
@@ -383,23 +384,29 @@ export function rebuildMenu(): void {
       for (const acc of accs) {
         toolSubmenu.push({
           label: accountText(acc.name),
-          click: async (): Promise<void> => {
+          click: async (_menuItem, browserWindow): Promise<void> => {
             const t = getToolById(tool.id)
             if (!t?.importCredentials) return
             const stored = listAccounts(tool.id).find((a) => a.id === acc.id)
             if (!stored) return
-            const proceed = await autoSaveCurrentCredentials(tool.id)
-            if (!proceed) return
+            let result: { loaded: boolean; targetWin: BrowserWindow | null }
             try {
-              await t.importCredentials(stored.credentials)
+              result = await runMenuLoadAccount({
+                openProjects: openProjectsRef,
+                clickWindow: browserWindow as BrowserWindow | undefined,
+                focusedWindow: BrowserWindow.getFocusedWindow(),
+                autoSaveCurrent: () => autoSaveCurrentCredentials(tool.id),
+                importCredentials: (isolationCtx) => t.importCredentials!(stored.credentials, isolationCtx)
+              })
             } catch (err) {
               dialog.showErrorBox(accountText(`${tool.name}: loading "${acc.name}" failed`), accountText(err instanceof Error ? err.message : String(err)))
               return
             }
+            if (!result.loaded) return
             setActiveAccount(tool.id, acc.id)
             accountLoadedByUser(tool.id, acc.id)
             broadcastAccountsChanged()
-            await offerRestartAfterAccountChange(tool.id, getEditorWindow())
+            await offerRestartAfterAccountChange(tool.id, result.targetWin ?? getEditorWindow())
           }
         })
       }

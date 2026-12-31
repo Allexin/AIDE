@@ -2,6 +2,7 @@ import http from 'http'
 import { hostname } from 'os'
 import { basename } from 'path'
 import { logEvent } from '../diagnostics'
+import { readProjectIsolationFlag } from '../config/projectIsolation'
 import type { CliTool, AgentDeliverOutcome, AgentDeliverSender } from '../pty/cliTools/types'
 import type { SessionTabInfo } from '../pty/ptyManager'
 import { tabActivity } from '../pty/tabActivity'
@@ -72,6 +73,7 @@ export interface AgentDeliverRequest {
 /** Minimal slice of PtyManager needed by AgentMessagingService (easy to fake in tests). */
 export interface AgentPtyManager {
   getProjectPath(): string
+  isIsolated?(): boolean
   getTabs(): SessionTabInfo[]
   getTabTool(tabId: string): CliTool | null
   isTabReady(tabId: string): boolean
@@ -88,6 +90,8 @@ export interface AgentActivitySource {
 export interface AgentMessagingDeps {
   managers: () => Iterable<AgentPtyManager>
   agentsEnabled: (projectPath: string) => boolean
+  /** Optional isolation predicate; defaults to checking `mgr.isIsolated()` or `.aide/project.json`. */
+  isProjectIsolated?: (projectPath: string) => boolean
   runtimeDir: () => string
   localPort?: () => number
   activity?: AgentActivitySource
@@ -301,14 +305,36 @@ export class AgentMessagingService {
     }
   }
 
-  /** List all agent tabs open in this AIDE process (for local queries and GET /agents). */
+  private isProjectIsolated(projectPath: string, mgr?: AgentPtyManager | null): boolean {
+    if (this.deps.isProjectIsolated) return this.deps.isProjectIsolated(projectPath)
+    const targetMgr = mgr ?? this.findLocalManagerByPath(projectPath)
+    if (targetMgr?.isIsolated) return targetMgr.isIsolated()
+    return readProjectIsolationFlag(projectPath)
+  }
+
+  /**
+   * List agent tabs open in this AIDE process.
+   * - Cross-project / peer callers (`callerProjectPath === undefined`, used by `GET /agents`
+   *   and `GET /api/peers/agents`) never see isolated projects (REQ-9).
+   * - Callers inside an isolated project only see their own project's agents.
+   * - Callers inside a standard project see standard projects and never isolated projects.
+   */
   listLocal(callerProjectPath?: string, callerTabId?: string | null): AgentInfo[] {
     const result: AgentInfo[] = []
+    const callerIsolated = callerProjectPath !== undefined ? this.isProjectIsolated(callerProjectPath) : false
     for (const mgr of this.deps.managers()) {
       const projectPath = mgr.getProjectPath()
       if (!this.deps.agentsEnabled(projectPath)) continue
-      const projectName = basename(projectPath) || projectPath
       const isSame = callerProjectPath !== undefined && samePath(projectPath, callerProjectPath)
+      const projectIsolated = this.isProjectIsolated(projectPath, mgr)
+      if (callerProjectPath === undefined) {
+        if (projectIsolated) continue
+      } else if (callerIsolated) {
+        if (!isSame) continue
+      } else if (projectIsolated) {
+        continue
+      }
+      const projectName = basename(projectPath) || projectPath
       for (const tab of mgr.getTabs()) {
         if (tab.toolId === 'plain-shell') continue
         const ready = mgr.isTabReady(tab.tabId)
@@ -337,6 +363,9 @@ export class AgentMessagingService {
    */
   async listMachineAgents(callerProjectPath?: string, callerTabId?: string | null): Promise<AgentInfo[]> {
     const local = this.listLocal(callerProjectPath, callerTabId)
+    if (callerProjectPath !== undefined && this.isProjectIsolated(callerProjectPath)) {
+      return local
+    }
     const localPeers = await this.fetchLocalProcessPeers()
     return [...local, ...localPeers]
   }
@@ -344,6 +373,8 @@ export class AgentMessagingService {
   /**
    * List agents for an MCP caller (`scope`: 'project' by default, or 'all' across
    * all open AIDE windows on this machine plus configured outbound remote peers).
+   * Isolated projects stay scoped to their own project and are excluded from
+   * cross-project `scope: 'all'` discovery (REQ-9).
    * Returns unreachable remote peers separately without failing the call.
    */
   async listAgentsWithPeers(
@@ -352,7 +383,7 @@ export class AgentMessagingService {
     scope: 'project' | 'all' = 'project'
   ): Promise<AgentListResult> {
     const local = this.listLocal(callerProjectPath, callerTabId)
-    if (scope === 'project') {
+    if (scope === 'project' || this.isProjectIsolated(callerProjectPath)) {
       return { agents: local.filter((agent) => agent.sameProject), unreachablePeers: [] }
     }
 
@@ -390,6 +421,16 @@ export class AgentMessagingService {
     const target = parseAgentTarget(to, callerProjectPath)
     if (!target) {
       return { status: 'rejected', to, reason: 'Invalid target agent id.' }
+    }
+
+    if (this.isProjectIsolated(callerProjectPath)) {
+      if (target.peer || target.projectKey !== projectRuntimeKey(callerProjectPath)) {
+        return {
+          status: 'rejected',
+          to,
+          reason: 'Cross-project agent messaging is disabled for Isolated projects.'
+        }
+      }
     }
 
     const from = this.describeSender(callerProjectPath, callerTabId)
@@ -469,6 +510,19 @@ export class AgentMessagingService {
     const mgr = this.findLocalManagerByPath(req.targetProjectPath)
     if (!mgr) {
       return { status: 'rejected', to, reason: 'Target project is not open in this AIDE window.' }
+    }
+    if (this.isProjectIsolated(req.targetProjectPath, mgr)) {
+      const sameLocalProject =
+        !req.from.host &&
+        Boolean(req.from.projectPath) &&
+        samePath(req.from.projectPath, req.targetProjectPath)
+      if (!sameLocalProject) {
+        return {
+          status: 'rejected',
+          to,
+          reason: `Target agent "${to}" is in an Isolated project and cannot receive cross-project messages.`
+        }
+      }
     }
     const tab = mgr.getTabs().find((t) => t.tabId === req.tabId)
     if (!tab || tab.toolId === 'plain-shell') {

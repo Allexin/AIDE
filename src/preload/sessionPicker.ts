@@ -27,7 +27,7 @@ interface SessionPickerAPI {
   resumeSession: (sessionId: string, toolId: string) => Promise<void>
   newSession: (toolId?: string) => Promise<void>
   getActivatedTools: () => Promise<string[]>
-  getCliTools: () => Promise<{ id: string; name: string }[]>
+  getCliTools: () => Promise<import('../shared/cliToolSelection').CliToolOptionItem[]>
   getDefaultToolId: () => Promise<string | null>
   openHistory: (sessionId: string, toolId: string, sessionTitle: string) => void
 }

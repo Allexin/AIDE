@@ -21,6 +21,8 @@ export interface SubagentToolEnvironment {
   liveTab(projectPath: string, tabId: string): boolean
   installedClis(): Promise<SubagentCliCapability[]>
   enabledClis?(): string[]
+  /** Optional §4 isolation guard checked during discovery and before spawning. */
+  checkCliAllowed?(projectPath: string, cli: string): { allowed: true } | { allowed: false; reason: string }
 }
 
 export const WAIT_RESPONSE_BUDGET_CHARS = 24_000
@@ -361,7 +363,8 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
         if (args.cli === undefined && args.task === undefined) {
           const installed = await runtime.installedClis()
           const enabled = runtime.enabledClis?.()
-          const clis = enabled ? installed.filter((cli) => enabled.includes(cli.id)) : installed
+          const clis = (enabled ? installed.filter((cli) => enabled.includes(cli.id)) : installed)
+            .filter((cli) => runtime.checkCliAllowed ? runtime.checkCliAllowed(owner.projectPath, cli.id).allowed : true)
           return data({ clis })
         }
         const permissions = args.permissions
@@ -369,6 +372,10 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
           throw new Error('"permissions" must be "read-only" or "write".')
         }
         const cli = requiredText(args.cli, 'cli', 64)
+        const isoCheck = runtime.checkCliAllowed?.(owner.projectPath, cli)
+        if (isoCheck && !isoCheck.allowed) {
+          throw new Error(isoCheck.reason)
+        }
         const enabled = runtime.enabledClis?.()
         if (enabled && !enabled.includes(cli)) {
           throw new Error(`CLI "${cli}" is not enabled in AIDE Settings (enabled headless CLIs: ${enabled.length ? enabled.join(', ') : 'none'}).`)

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
-import { tmpdir } from 'os'
+import { resolveProjectIsolationContext, resolveProjectTmpDir } from '../config/projectIsolation'
+import { assertToolAllowedInProject } from '../pty/cliTools/isolationGuard'
 import { getToolById } from '../pty/cliTools/registry'
 import { runShellCommand, type ProcessResult } from './processRunner'
 import { commandRefs } from './engine/expressions'
@@ -120,6 +121,7 @@ export async function smokeTestMachine(
     if (step.type === 'commit' && step.review === 'agent') cliIds.add(step.reviewer?.cli ?? machine.defaults?.cli ?? '')
   }
 
+  const isolationCtx = resolveProjectIsolationContext(projectPath)
   const clis: SmokeCliResult[] = []
   for (const cli of [...cliIds].filter(Boolean)) {
     if (signal?.aborted) {
@@ -129,6 +131,11 @@ export async function smokeTestMachine(
     const tool = getToolById(cli)
     if (!tool) {
       clis.push({ cli, ok: false, status: 'failed', error: `CLI "${cli}" is not registered in AIDE.` })
+      continue
+    }
+    const isoCheck = assertToolAllowedInProject(tool, isolationCtx.isolated)
+    if (!isoCheck.allowed) {
+      clis.push({ cli, name: tool.name, ok: false, status: 'failed', error: isoCheck.reason })
       continue
     }
     if (!tool.headless) {
@@ -153,10 +160,11 @@ export async function smokeTestMachine(
       continue
     }
 
-    const runDir = mkdtempSync(join(tmpdir(), 'aide-smoke-'))
+    const runDir = mkdtempSync(join(resolveProjectTmpDir(projectPath, isolationCtx), 'aide-smoke-'))
     const run = startHeadless(tool, {
       cwd: projectPath,
       runDir,
+      isolation: isolationCtx,
       prompt: 'Reply with the single word "ok" in the reply field. Do nothing else.',
       permissions: 'read-only',
       outputSchema: PING_SCHEMA,

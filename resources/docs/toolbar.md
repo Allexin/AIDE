@@ -43,6 +43,7 @@ When both files exist, buttons are merged. If a button `id` appears in both file
 | `cwd` | string | No | Working directory for the command |
 | `autoClear` | boolean | No | Clear log channels on each run (default: `true`) |
 | `sound` | boolean | No | Play a completion sound when the process exits (default: `true`) |
+| `useHostProfile` | boolean | No | In Isolated projects, opt out of `isolated-home` and run with the host user's normal profile (default: `false`) |
 | `channels` | object | No | Log channel configuration (see below) |
 
 ## Variables
@@ -240,6 +241,25 @@ Notes can overlap (set same `delay`) for chords, or be staggered for an arpeggio
 > **Note for AI assistants:** After editing `aide-config.json`, always tell the user that **AIDE must be restarted** for the new melody to take effect — the sound config is loaded once on startup and is not watched for changes.
 
 > **Requires restart:** Changes to `aide-config.json` are loaded once at startup. Restart AIDE after editing the melody.
+
+## Isolated Projects (`useHostProfile`)
+
+When a project runs in **Isolated Environment** mode, toolbar button processes run inside the project's `isolated-home` by default (`USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`, `TMP`, `TEMP`, `TMPDIR` point under `.aide/users/<user>/isolated-home/`). This prevents build tools, scripts, and caches from writing into the host user profile.
+
+If a specific button needs access to tools or credentials stored in the host user's profile (for example host `git`, `ssh`, `cargo`, or `rustup` settings), opt it out explicitly by setting `"useHostProfile": true`:
+
+```json
+{
+  "id": "deploy",
+  "icon": "🚀",
+  "tooltip": "Deploy (uses host SSH profile)",
+  "command": "npm run deploy",
+  "cwd": "${projectRoot}",
+  "useHostProfile": true
+}
+```
+
+In Standard projects, `useHostProfile` has no effect because buttons already run with the host user's profile.
 
 ## Project Type
 

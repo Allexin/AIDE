@@ -3,6 +3,12 @@ import { ChildProcess, spawn } from 'child_process'
 import type { ToolbarButton } from '../config/toolbarConfig'
 import { findUnrealEngineDir, findUnrealVersionSelector } from '../unreal/engineFinder'
 import { getProjectUserDirectory } from '../config/projectUserData'
+import {
+  buildBaseIsolationEnv,
+  ensureIsolationDirectories,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
 
 interface RunningProcess {
   proc: ChildProcess
@@ -221,10 +227,32 @@ export function getRunningCount(win: BrowserWindow): number {
   return getMap(win).size
 }
 
+/**
+ * Build the child-process environment for a toolbar button.
+ * - Standard projects (`!isolationCtx?.isolated`): returns `undefined` (inherit host env).
+ * - Isolated projects with `button.useHostProfile === true`: returns `undefined` (explicit opt-out).
+ * - Isolated projects by default: merges `buildBaseIsolationEnv(isolationCtx)` over `baseEnv`.
+ */
+export function buildToolbarProcessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  button: Pick<ToolbarButton, 'useHostProfile'>,
+  isolationCtx?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv | undefined {
+  if (!isolationCtx?.isolated || button.useHostProfile === true) {
+    return undefined
+  }
+  return {
+    ...baseEnv,
+    ...buildBaseIsolationEnv(isolationCtx, platform)
+  }
+}
+
 export function spawnButtonProcess(
   win: BrowserWindow,
   button: ToolbarButton,
-  projectRoot: string
+  projectRoot: string,
+  isolationCtx?: ProjectIsolationContext | null
 ): void {
   const map = getMap(win)
   if (map.has(button.id)) return // already running
@@ -249,11 +277,23 @@ export function spawnButtonProcess(
     cwd = cwd.replace(/\$\{unrealVersionSelector\}/g, uvs)
   }
 
+  const effectiveIsolation =
+    isolationCtx !== undefined ? isolationCtx : resolveProjectIsolationContext(projectRoot)
+  if (effectiveIsolation?.isolated && button.useHostProfile !== true) {
+    try {
+      ensureIsolationDirectories(effectiveIsolation)
+    } catch {
+      // Best-effort; spawn still proceeds with the configured env.
+    }
+  }
+  const env = buildToolbarProcessEnv(process.env, button, effectiveIsolation)
+
   const proc = spawn(command, [], {
     cwd,
     shell: true,
     windowsHide: true,
-    detached: process.platform !== 'win32'
+    detached: process.platform !== 'win32',
+    ...(env ? { env } : {})
   })
 
   map.set(button.id, { proc, button })

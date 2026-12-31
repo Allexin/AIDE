@@ -774,4 +774,90 @@ describe('AgentMessagingService (remote peers & MCP tools)', () => {
     expect(mgr.submitted[1].text).not.toContain('@prod-box')
     expect(mgr.submitted[1].text).toContain('agent_list(scope: "all")')
   })
+
+  it('excludes isolated projects from cross-project agent_list(scope: "all") and peers while keeping intra-project messaging working', async () => {
+    const runtimeDir = join(tempRoot, 'runtime-iso')
+    const stdProj = join(tempRoot, 'std-proj')
+    const isoProj = join(tempRoot, 'iso-proj')
+    const act = new FakeActivity()
+    act.idle.add('std-1')
+    act.idle.add('iso-1')
+    act.idle.add('iso-2')
+
+    const stdMgr = new FakePtyManager(stdProj, [
+      { tabId: 'std-1', sessionId: 's1', toolId: 'claude-code', toolName: 'Claude Code', title: 'Standard Worker' }
+    ])
+    const isoMgr = new FakePtyManager(isoProj, [
+      { tabId: 'iso-1', sessionId: 'i1', toolId: 'claude-code', toolName: 'Claude Code', title: 'Isolated One' },
+      { tabId: 'iso-2', sessionId: 'i2', toolId: 'codex', toolName: 'Codex', title: 'Isolated Two' }
+    ])
+
+    const fetchRemotePeerAgents = vi.fn(async () => [
+      {
+        id: 'peerkey:tab-9',
+        tabId: 'tab-9',
+        projectPath: '/remote/app',
+        projectName: 'app',
+        sameProject: false,
+        toolId: 'codex',
+        toolName: 'Codex',
+        title: 'Remote Worker',
+        status: 'idle' as const,
+        hasUserDraft: false,
+        isSelf: false
+      }
+    ])
+
+    const svc = new AgentMessagingService({
+      managers: () => [stdMgr, isoMgr],
+      agentsEnabled: () => true,
+      isProjectIsolated: (p) => p === isoProj,
+      runtimeDir: () => runtimeDir,
+      activity: act,
+      listOutboundPeers: () => [{ id: 'p1', name: 'remote-pc', url: 'http://127.0.0.1:3847', token: 't', addedAt: '' }],
+      fetchRemotePeerAgents
+    })
+
+    // 1. Cross-process GET /agents (listLocal with no caller) and remote peer listing (listMachineAgents) exclude isolated project
+    expect(svc.listLocal().map((a) => a.tabId)).toEqual(['std-1'])
+    expect((await svc.listMachineAgents()).map((a) => a.tabId)).toEqual(['std-1'])
+
+    // 2. Standard project calling agent_list(scope: 'all') sees standard + remote peer, NEVER isolated project
+    const stdAll = await svc.listAgentsWithPeers(stdProj, 'std-1', 'all')
+    expect(stdAll.agents.map((a) => a.tabId)).toEqual(['std-1', 'tab-9'])
+    expect(fetchRemotePeerAgents).toHaveBeenCalledTimes(1)
+
+    // 3. Isolated project calling agent_list(scope: 'project') sees both of its own tabs
+    const isoProject = await svc.listAgentsWithPeers(isoProj, 'iso-1', 'project')
+    expect(isoProject.agents.map((a) => a.tabId)).toEqual(['iso-1', 'iso-2'])
+
+    // 4. Isolated project calling agent_list(scope: 'all') stays scoped to its own project and does not query peers
+    fetchRemotePeerAgents.mockClear()
+    const isoAll = await svc.listAgentsWithPeers(isoProj, 'iso-1', 'all')
+    expect(isoAll.agents.map((a) => a.tabId)).toEqual(['iso-1', 'iso-2'])
+    expect(fetchRemotePeerAgents).not.toHaveBeenCalled()
+
+    // 5. Intra-project agent_send within isolated project works
+    const intra = await svc.sendMessage(isoProj, 'iso-1', 'iso-2', 'Hello teammate')
+    expect(intra.status).toBe('delivered')
+    expect(isoMgr.submitted).toHaveLength(1)
+    expect(isoMgr.submitted[0].tabId).toBe('iso-2')
+
+    // 6. Cross-project send into isolated project is rejected (both from local standard project and remote peer)
+    const intoIso = await svc.sendMessage(stdProj, 'std-1', formatAgentId(isoProj, 'iso-2'), 'Sneak in')
+    expect(intoIso.status).toBe('rejected')
+    expect(intoIso.reason).toMatch(/isolated/i)
+
+    const remoteIntoIso = await svc.deliverFromRemotePeer(
+      { target: formatAgentId(isoProj, 'iso-2'), message: 'Remote sneak', from: { id: 'r:tab-1' } },
+      'remote-pc'
+    )
+    expect(remoteIntoIso.status).toBe('rejected')
+    expect(remoteIntoIso.reason).toMatch(/isolated/i)
+
+    // 7. Cross-project send out of isolated project is rejected
+    const outOfIso = await svc.sendMessage(isoProj, 'iso-1', formatAgentId(stdProj, 'std-1'), 'Leak out')
+    expect(outOfIso.status).toBe('rejected')
+    expect(outOfIso.reason).toMatch(/isolated/i)
+  })
 })

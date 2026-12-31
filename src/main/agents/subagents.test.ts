@@ -918,4 +918,44 @@ describe('headless subagents', () => {
     expect(JSON.parse(unsupported.content[0].text)).toMatchObject({ status: 'unavailable' })
     expect(dirname(service.status(owner, a1.id).resultPath!)).toContain(a1.id)
   })
+
+  it('blocks unsupported CLIs in isolated projects for both discovery and spawn', async () => {
+    const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
+    const checkCliAllowed = (_projectPath: string, cli: string) =>
+      cli === 'blocked-cli'
+        ? { allowed: false as const, reason: 'Blocked CLI does not support isolation.' }
+        : { allowed: true as const }
+
+    const service = new SubagentService(() => runRoot, start, vi.fn(), checkCliAllowed)
+
+    // Direct SubagentService.spawn rejects before starting any process
+    expect(() =>
+      service.spawn(owner, { cli: 'blocked-cli', task: 'inspect repo', timeoutMs: 5000 })
+    ).toThrow('Blocked CLI does not support isolation.')
+    expect(start).not.toHaveBeenCalled()
+
+    // MCP subagent_spawn discovery omits blocked CLIs and launch reports the isolation reason
+    const tools = buildSubagentTools(() => ({
+      service,
+      liveTab: () => true,
+      installedClis: async () => [
+        { id: 'codex', name: 'Codex', supportsMessage: false, supportsResume: true },
+        { id: 'blocked-cli', name: 'Blocked CLI', supportsMessage: false, supportsResume: false }
+      ],
+      enabledClis: () => ['codex', 'blocked-cli'],
+      checkCliAllowed
+    }))
+    const spawnTool = tools.find((t) => t.name === 'subagent_spawn')!
+    const ctx = { projectPath: owner.projectPath, connectionId: 'c1', tabId: owner.tabId, clientInfo: null, signal: new AbortController().signal, onEventHandedOut: () => {} }
+
+    const discovery = await spawnTool.handler({}, ctx)
+    expect(JSON.parse(discovery.text)).toEqual({
+      clis: [{ id: 'codex', name: 'Codex', supportsMessage: false, supportsResume: true }]
+    })
+
+    await expect(
+      spawnTool.handler({ cli: 'blocked-cli', task: 'inspect' }, ctx)
+    ).rejects.toThrow('Blocked CLI does not support isolation.')
+    expect(start).not.toHaveBeenCalled()
+  })
 })

@@ -16,11 +16,13 @@ import { join } from 'path'
 import { listProcesses, waitForPosixShellPathHydration } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import type { CliTool, CliSession, UsageInfo, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import type { HookBinding } from '../../hooks/hookServer'
 import { tabActivity } from '../tabActivity'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { cliLog } from './cliLogger'
 import { tuiReadyForInput } from './startupHealth'
+import { launchFilesDir } from './launchFiles'
 import { buildOpenCodeHookUrl, ensureOpenCodeHookPlugin, openCodeLaunchConfigContent } from './openCodeHooks'
 import {
   scanOpenCodeSessions,
@@ -187,7 +189,7 @@ export const openCodeTool: CliTool = {
     let hookUrl: string | null = null
     if (ctx.hook) {
       try {
-        pluginDir = ensureOpenCodeHookPlugin()
+        pluginDir = ensureOpenCodeHookPlugin(launchFilesDir(ctx.isolation))
         hookUrl = buildOpenCodeHookUrl(ctx.tabId, ctx.hook)
       } catch (err) {
         cliLog(LOG_CH, `[hooks] failed to prepare hook plugin for ${ctx.tabId}: ${err instanceof Error ? err.message : String(err)}`)
@@ -433,9 +435,9 @@ export const openCodeTool: CliTool = {
     await clearOpenCodeCredentials()
   },
 
-  async importCredentials(saved: Record<string, unknown>): Promise<void> {
+  async importCredentials(saved: Record<string, unknown>, isolation?: ProjectIsolationContext): Promise<void> {
     if (!Array.isArray(saved.credentials)) return
-    await importOpenCodeAccount({ credentials: saved.credentials as OpenCodeCredential[] })
+    await importOpenCodeAccount({ credentials: saved.credentials as OpenCodeCredential[] }, { isolation })
   },
 
   // ── Usage info ───────────────────────────────────────────────────────────

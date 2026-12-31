@@ -764,7 +764,7 @@ export default function SettingsApp(): React.ReactElement {
   const [sessions, setSessions] = useState<SessionsConfig>({ maxSessionsInPicker: 20, maxRecentProjects: 20 })
   const [remote, setRemote] = useState<RemoteConfig>({ enabled: false, remoteHost: '', buttonSize: 'medium', buttonRows: [] })
   const [initialRemoteEnabled, setInitialRemoteEnabled] = useState(false)
-  const [activatedTools, setActivatedTools] = useState<{ id: string; name: string }[]>([])
+  const [activatedTools, setActivatedTools] = useState<import('../../../shared/cliToolSelection').CliToolOptionItem[]>([])
   const [selectedToolId, setSelectedToolId] = useState('')
   const [toolSettings, setToolSettings] = useState<ToolSettingsEntry[]>([])
   const [accountTools, setAccountTools] = useState<AccountToolEntry[]>([])
@@ -801,7 +801,8 @@ export default function SettingsApp(): React.ReactElement {
     })
     window.settingsApi.getActivatedTools().then((tools) => {
       setActivatedTools(tools)
-      if (tools.length > 0) setSelectedToolId(tools[0].id)
+      const firstEnabled = tools.find((t) => !t.disabledInProject)
+      setSelectedToolId(firstEnabled?.id ?? '')
     })
     window.settingsApi.getToolSettings().then(setToolSettings)
     window.settingsApi.getAccountTools().then(async (tools) => {
@@ -873,6 +874,8 @@ export default function SettingsApp(): React.ReactElement {
 
   const handleAskAiRemote = (): void => {
     if (!selectedToolId) return
+    const selected = activatedTools.find((t) => t.id === selectedToolId)
+    if (!selected || selected.disabledInProject) return
     void window.settingsApi.askAiAboutRemote(selectedToolId)
   }
 
@@ -1233,14 +1236,26 @@ export default function SettingsApp(): React.ReactElement {
                     style={{ ...inputStyle, width: 'auto', flex: '0 0 auto' }}
                   >
                     {activatedTools.map((t) => (
-                      <option key={t.id} value={t.id}>{t.name}</option>
+                      <option
+                        key={t.id}
+                        value={t.id}
+                        disabled={Boolean(t.disabledInProject)}
+                        title={t.disabledReason}
+                      >
+                        {t.disabledInProject && t.disabledReason ? `${t.name} (${t.disabledReason})` : t.name}
+                      </option>
                     ))}
                   </select>
                   <button
                     onClick={handleAskAiRemote}
+                    disabled={!selectedToolId || Boolean(activatedTools.find((t) => t.id === selectedToolId)?.disabledInProject)}
+                    title={activatedTools.find((t) => t.id === selectedToolId)?.disabledReason}
                     style={{
                       padding: '6px 14px', background: '#0e639c', border: 'none',
-                      borderRadius: 3, color: '#fff', fontSize: 13, cursor: 'pointer', flexShrink: 0
+                      borderRadius: 3, color: '#fff', fontSize: 13,
+                      cursor: !selectedToolId ? 'not-allowed' : 'pointer',
+                      opacity: !selectedToolId ? 0.55 : 1,
+                      flexShrink: 0
                     }}
                   >
                     Ask AI

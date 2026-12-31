@@ -1,6 +1,7 @@
 import { statSync, unlinkSync } from 'fs'
 import { join } from 'path'
 import { logEvent } from '../diagnostics'
+import { readProjectIsolationFlag, redactProjectPathForDiagnostics } from './projectIsolation'
 
 /**
  * AIDE used to copy its docs into every project's `.aide/docs/`. They are now
@@ -22,7 +23,16 @@ export function removeLegacyProjectDocs(projectPath: string): void {
       unlinkSync(path)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
-      logEvent('legacy-doc-remove-failed', { path, message: err instanceof Error ? err.message : String(err) }, 'warn')
+      logEvent(
+        'legacy-doc-remove-failed',
+        {
+          path: readProjectIsolationFlag(projectPath)
+            ? `${redactProjectPathForDiagnostics(projectPath, true)}/.aide/docs/${name}`
+            : path,
+          message: err instanceof Error ? err.message : String(err)
+        },
+        'warn'
+      )
     }
   }
 }

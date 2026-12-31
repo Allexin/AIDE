@@ -1,6 +1,7 @@
 import http from 'http'
 import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 import { logEvent } from '../../diagnostics'
+import { readProjectIsolationFlag, redactProjectPathForDiagnostics } from '../../config/projectIsolation'
 import { McpServer, type RequestContext, type ToolDefinition } from '../mcp/protocol'
 import { CODEX_SESSION_CONTEXT_TOOL, type McpScope } from '../mcp/tools'
 import { orchestrators } from '../orchestrators'
@@ -156,6 +157,7 @@ export class PipelineServer {
   private port = 0
   private token = ''
   private readonly projects = new Set<string>()
+  private readonly isolatedProjects = new Set<string>()
   private readonly openStreams = new Set<http.ServerResponse>()
   private readonly mcpNotificationStreams = new Map<string, Set<http.ServerResponse>>()
   private readonly httpSessions = new Map<string, HttpMcpSession>()
@@ -202,7 +204,11 @@ export class PipelineServer {
         resolve()
       })
     })
-    for (const projectPath of this.projects) writeProjectRuntime(options.runtimeDir, projectPath, this.port, this.token)
+    for (const projectPath of this.projects) {
+      if (!this.isolatedProjects.has(projectPath)) {
+        writeProjectRuntime(options.runtimeDir, projectPath, this.port, this.token)
+      }
+    }
   }
 
   getPort(): number { return this.port }
@@ -231,14 +237,27 @@ export class PipelineServer {
     return this.mcp!
   }
 
-  /** Publish a discovery file so agents working in `projectPath` can reach this instance. */
-  registerProject(projectPath: string): void {
+  /**
+   * Register `projectPath` with this localhost server so its tabs can call MCP.
+   * For standard projects, publishes a global discovery file under `<runtimeDir>/projects/`.
+   * For isolated projects (`options.isolated === true`), skips writing global discovery files
+   * so the project stays invisible to global runtime discovery and cross-process peers (REQ-9).
+   */
+  registerProject(projectPath: string, options?: { isolated?: boolean }): void {
+    const isolated = options?.isolated ?? readProjectIsolationFlag(projectPath)
     this.projects.add(projectPath)
-    if (this.server && this.options) writeProjectRuntime(this.options.runtimeDir, projectPath, this.port, this.token)
+    if (isolated) {
+      this.isolatedProjects.add(projectPath)
+      if (this.options) removeProjectRuntime(this.options.runtimeDir, projectPath)
+    } else {
+      this.isolatedProjects.delete(projectPath)
+      if (this.server && this.options) writeProjectRuntime(this.options.runtimeDir, projectPath, this.port, this.token)
+    }
   }
 
   unregisterProject(projectPath: string): void {
     this.projects.delete(projectPath)
+    this.isolatedProjects.delete(projectPath)
     if (this.options) removeProjectRuntime(this.options.runtimeDir, projectPath)
     for (const [id, session] of this.httpSessions) {
       if (session.projectPath !== projectPath) continue
@@ -580,7 +599,14 @@ export class PipelineServer {
       this.openStreams.delete(res)
     }
     res.on('close', () => {
-      if (!res.writableEnded) logEvent('pipeline-wait-ended', { projectPath, runId, via: 'events', reason: 'connection-closed' })
+      if (!res.writableEnded) {
+        logEvent('pipeline-wait-ended', {
+          projectPath: redactProjectPathForDiagnostics(projectPath, this.isolatedProjects.has(projectPath)),
+          runId,
+          via: 'events',
+          reason: 'connection-closed'
+        })
+      }
       cleanup()
     })
     res.on('error', cleanup)
@@ -629,7 +655,14 @@ export class PipelineServer {
     let waiting = true
     res.on('error', (err: NodeJS.ErrnoException) => logEvent('pipeline-server-response-error', { path: '/wait', code: err?.code ?? null, message: err?.message ?? String(err) }, 'warn'))
     res.on('close', () => {
-      if (waiting) logEvent('pipeline-wait-ended', { projectPath, runId, via: 'wait', reason: 'connection-closed' })
+      if (waiting) {
+        logEvent('pipeline-wait-ended', {
+          projectPath: redactProjectPathForDiagnostics(projectPath, this.isolatedProjects.has(projectPath)),
+          runId,
+          via: 'wait',
+          reason: 'connection-closed'
+        })
+      }
       done()
       if (handed && !res.writableFinished) pipelineEvents.undelivered(projectPath, handed)
     })

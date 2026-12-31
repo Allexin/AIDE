@@ -1,7 +1,8 @@
-import { app } from 'electron'
 import { join } from 'path'
 import { existsSync, mkdirSync, writeFileSync, rmSync } from 'fs'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTransport'
+import { launchFilesDir } from './launchFiles'
 
 /**
  * Claude Code hook wiring for a single PTY tab.
@@ -22,13 +23,15 @@ import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTr
 // Events whose payload we forward to AIDE for binding and compaction lifecycle.
 const BINDING_EVENTS = ['SessionStart', 'Stop', 'PreCompact'] as const
 
-function hooksDir(): string {
-  return join(app.getPath('userData'), 'aide-hooks')
+const writtenSettingsByTab = new Map<string, string>()
+
+function hooksDir(isolation?: ProjectIsolationContext | null): string {
+  return launchFilesDir(isolation)
 }
 
-function settingsPath(tabId: string): string {
+function settingsPath(tabId: string, isolation?: ProjectIsolationContext | null): string {
   const safe = tabId.replace(/[^a-zA-Z0-9_-]/g, '_')
-  return join(hooksDir(), `${safe}.json`)
+  return join(hooksDir(isolation), `${safe}.json`)
 }
 
 export function buildClaudeHookSettings(
@@ -51,18 +54,26 @@ export function buildClaudeHookSettings(
  * Write the per-tab settings file and return its absolute path.
  * The caller appends `--settings "<path>"` to the launch command.
  */
-export function writeTabHookSettings(tabId: string, port: number, token: string): string {
-  const dir = hooksDir()
+export function writeTabHookSettings(
+  tabId: string,
+  port: number,
+  token: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  const dir = hooksDir(isolation)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-  const path = settingsPath(tabId)
+  const path = settingsPath(tabId, isolation)
   writeFileSync(path, buildClaudeHookSettings(tabId, port, token), 'utf-8')
+  writtenSettingsByTab.set(tabId, path)
   return path
 }
 
 /** Delete a tab's settings file when the tab closes. */
 export function cleanupTabHookSettings(tabId: string): void {
+  const path = writtenSettingsByTab.get(tabId) ?? settingsPath(tabId)
+  writtenSettingsByTab.delete(tabId)
   try {
-    rmSync(settingsPath(tabId), { force: true })
+    rmSync(path, { force: true })
   } catch {
     // best-effort
   }

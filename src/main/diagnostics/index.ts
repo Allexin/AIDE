@@ -11,7 +11,15 @@ import {
   sanitizeStartupArgv
 } from './crashLog'
 
-export { logEvent, getDiagnosticsDir, getSessionId, countPtyData, countIpcSend } from './crashLog'
+export {
+  logEvent,
+  getDiagnosticsDir,
+  getSessionId,
+  countPtyData,
+  countIpcSend,
+  registerIsolatedDiagnosticPath,
+  unregisterIsolatedDiagnosticPath
+} from './crashLog'
 
 /**
  * Wires every channel through which this app can die into the recorder.

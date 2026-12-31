@@ -1,4 +1,5 @@
 import { getToolById } from '../pty/cliTools/registry'
+import { resolveProjectIsolationContext } from '../config/projectIsolation'
 import { cliLog } from '../pty/cliTools/cliLogger'
 import { ptyRegistry } from '../pty/registry'
 import { getActiveAccount, listAccountInfos, markAccountExhausted, type CliAccountInfo } from '../config/accountStorage'
@@ -115,7 +116,8 @@ export class AccountPool {
     let toName = fromName
     if (choice.load) {
       const loadName = accountText(choice.load.name)
-      if (!(await loadSavedAccount(cli, choice.load.id))) {
+      const isolationCtx = resolveProjectIsolationContext(projectPath)
+      if (!(await loadSavedAccount(cli, choice.load.id, isolationCtx))) {
         cliLog(LOG_CH, `${tool.name}: could not load account ${loadName}; run ${runId} stays stopped.`)
         this.stuck(projectPath, runId, node, `${tool.name} hit its usage limit and AIDE could not switch to the account ${loadName}; the run stays stopped — resume with pipeline_resume`)
         return

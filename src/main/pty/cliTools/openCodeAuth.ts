@@ -1,7 +1,8 @@
 import { execFile } from 'child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { readOpenCodeCredentials, type OpenCodeCredential } from './openCodeScanner'
 import { homedir } from 'os'
 import { readJsonc, resolveOpenCodeExecutable } from '../../pipeline/headless/openCodeHeadless'
@@ -140,18 +141,46 @@ export async function clearOpenCodeCredentials(): Promise<void> {
   }
 }
 
-export async function importOpenCodeAccount(account: OpenCodeAccount): Promise<void> {
-  const orphans = await refreshOrphanIntegrations()
-  const current = readOpenCodeCredentials().filter((c) => !orphans.has(c.integrationID))
-  const dir = mkdtempSync(join(tmpdir(), 'aide-opencode-auth-'))
+export interface ImportOpenCodeAccountOptions {
+  tmpDir?: string
+  isolation?: ProjectIsolationContext | null
+  /** Injectable test hooks for verifying temp staging without spawning the real CLI. */
+  runCommand?: (args: string[]) => Promise<void>
+  readCredentials?: () => OpenCodeCredential[]
+  refreshOrphans?: () => Promise<Set<string>>
+}
+
+/** Resolve the staging directory for `opencode auth import` temp files. */
+export function resolveOpenCodeAuthTmpBase(options?: ImportOpenCodeAccountOptions): string {
+  if (options?.tmpDir) {
+    mkdirSync(options.tmpDir, { recursive: true })
+    return options.tmpDir
+  }
+  if (options?.isolation?.isolated && options.isolation.tmpDir) {
+    mkdirSync(options.isolation.tmpDir, { recursive: true })
+    return options.isolation.tmpDir
+  }
+  return tmpdir()
+}
+
+export async function importOpenCodeAccount(
+  account: OpenCodeAccount,
+  options?: ImportOpenCodeAccountOptions
+): Promise<void> {
+  const execCmd = options?.runCommand ?? run
+  const readCreds = options?.readCredentials ?? readOpenCodeCredentials
+  const getOrphans = options?.refreshOrphans ?? refreshOrphanIntegrations
+  const orphans = await getOrphans()
+  const current = readCreds().filter((c) => !orphans.has(c.integrationID))
+  const dir = mkdtempSync(join(resolveOpenCodeAuthTmpBase(options), 'aide-opencode-auth-'))
   try {
     for (const saved of account.credentials.filter((c) => !orphans.has(c.integrationID))) {
       for (const existing of current.filter((c) => c.integrationID === saved.integrationID)) {
-        await run(['auth', 'logout', saved.integrationID, existing.id])
+        await execCmd(['auth', 'logout', saved.integrationID, existing.id])
       }
       const file = join(dir, `${saved.integrationID}.json`)
       writeFileSync(file, JSON.stringify([{ ...saved, active: true }]), 'utf8')
-      await run(['auth', 'import', file])
+      await execCmd(['auth', 'import', file])
     }
   } catch (err) {
     cliLog(LOG_CH, `[auth] loading the account failed: ${err instanceof Error ? err.message : String(err)}`)

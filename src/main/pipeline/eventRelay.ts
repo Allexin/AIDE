@@ -1,5 +1,6 @@
 import { getToolConfig } from '../config/appConfig'
 import { logEvent } from '../diagnostics'
+import { readProjectIsolationFlag, redactProjectPathForDiagnostics } from '../config/projectIsolation'
 import { cliLog } from '../pty/cliTools/cliLogger'
 import { ptyRegistry } from '../pty/registry'
 import { tabActivity } from '../pty/tabActivity'
@@ -89,8 +90,14 @@ const NOBODY: EventDelivery = { covering: 0, other: 0, handedTo: 0 }
 function recordDelivery(projectPath: string, event: RelayedEvent, delivery: EventDelivery, outcome: DeliveryOutcome, extra: Record<string, unknown> = {}): void {
   const failed = outcome === 'no-tab' || outcome === 'submit-failed'
   logEvent('pipeline-event-delivery', {
-    id: event.id, type: event.type, runId: event.runId, projectPath,
-    covering: delivery.covering, other: delivery.other, outcome, ...extra
+    id: event.id,
+    type: event.type,
+    runId: event.runId,
+    projectPath: redactProjectPathForDiagnostics(projectPath, readProjectIsolationFlag(projectPath)),
+    covering: delivery.covering,
+    other: delivery.other,
+    outcome,
+    ...extra
   }, failed ? 'warn' : 'info')
 }
 

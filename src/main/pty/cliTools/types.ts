@@ -1,6 +1,7 @@
 import type { SettingsField } from '../../../shared/settingsTypes'
 import type { HeadlessCapability } from '../../pipeline/headless/types'
 import type { HookBinding } from '../../hooks/hookServer'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import type { CompactionSource } from '../tabActivity'
 export type { SettingsField, CompactionSource }
 
@@ -37,6 +38,8 @@ export interface LaunchContext {
   hook: { port: number; token: string } | null
   /** MCP servers to add to this launch; empty when the user turned it off for the CLI or AIDE's server is down. */
   mcpServers: LaunchMcpServer[]
+  /** Project isolation context when the project runs in Isolated mode. */
+  isolation?: ProjectIsolationContext
 }
 
 /** What prepareLaunch adds to a launch. */
@@ -51,12 +54,26 @@ export interface CliSkillDirs {
   /** Relative paths inside a project root, e.g. ['.claude/skills']. */
   project?: string[]
   /** Function returning absolute global skill directories for the given home directory. */
-  global?: (home: string) => string[]
+  global?: (home: string, isolation?: ProjectIsolationContext) => string[]
 }
 
 export interface CliTool {
   readonly id: string
   readonly name: string
+
+  /** Whether this CLI supports AIDE Isolated Environment mode.
+   *  Omitted / `true` means supported; `false` blocks launching in isolated projects. */
+  readonly supportsIsolation?: boolean
+
+  /** Human-readable explanation shown when `supportsIsolation === false` in an isolated project. */
+  readonly isolationUnsupportedReason?: string
+
+  /** Extra CLI-specific environment overrides applied on top of `buildBaseIsolationEnv`
+   *  in isolated projects. Keys mapped to `undefined` are unset from the child environment. */
+  getIsolationEnvOverrides?(ctx: ProjectIsolationContext): Record<string, string | undefined>
+
+  /** Extra CLI arguments (leading space included) appended when launching inside an isolated project. */
+  getIsolationExtraArgs?(ctx: ProjectIsolationContext): string
 
   /** URL shown in CLI Tools Manager when the tool is not installed. */
   readonly installUrl?: string
@@ -106,7 +123,7 @@ export interface CliTool {
   readonly aideMcp?: { supported: boolean; note?: string }
 
   /** Find existing sessions for a project on disk, sorted newest first. */
-  scanSessions(projectPath: string): Promise<CliSession[]>
+  scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]>
 
   /** Command to resume an existing session (written to PTY stdin). */
   resumeCommand(sessionId: string): string
@@ -143,7 +160,8 @@ export interface CliTool {
    */
   watchForNewSessions(
     projectPath: string,
-    onNew: (session: CliSession) => void
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
   ): () => void
 
   /** Optionally watch for label updates for a running session.
@@ -152,13 +170,14 @@ export interface CliTool {
   watchSessionLabel?(
     projectPath: string,
     sessionId: string,
-    onLabel: (label: string) => void
+    onLabel: (label: string) => void,
+    isolation?: ProjectIsolationContext
   ): () => void
 
   /** Optionally run any one-time setup before the first session starts
    *  (e.g. writing trust config so the tool doesn't prompt the user).
    */
-  prepareProject?(projectPath: string): Promise<void>
+  prepareProject?(projectPath: string, isolation?: ProjectIsolationContext): Promise<void>
 
   /** Check whether the CLI has finished starting up by inspecting accumulated output.
    *  Returns 'ok' when ready, 'dead' if the session is invalid, 'pending' otherwise.
@@ -174,25 +193,25 @@ export interface CliTool {
   resolveOwnerPid?(candidatePids: number[]): Promise<number | null>
 
   /** Check if the user is currently logged in to this CLI tool. */
-  isLoggedIn?(): Promise<boolean>
+  isLoggedIn?(isolation?: ProjectIsolationContext): Promise<boolean>
 
   /** Return a human-readable identifier for the currently logged-in user
    *  (e.g. email address). Returns null if not logged in.
    */
-  getLoginIdentifier?(): Promise<string | null>
+  getLoginIdentifier?(isolation?: ProjectIsolationContext): Promise<string | null>
 
   /** Export the current credentials as a serialisable object.
    *  Returns null if not logged in.
    */
-  exportCredentials?(): Promise<Record<string, unknown> | null>
+  exportCredentials?(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null>
 
   /** Import previously exported credentials, overwriting the current ones. */
-  importCredentials?(credentials: Record<string, unknown>): Promise<void>
+  importCredentials?(credentials: Record<string, unknown>, isolation?: ProjectIsolationContext): Promise<void>
 
   /** Clear local credentials so the CLI tool prompts for a new login.
    *  Unlike the CLI's own logout, this does NOT revoke tokens server-side.
    */
-  clearCredentials?(): Promise<void>
+  clearCredentials?(isolation?: ProjectIsolationContext): Promise<void>
 
   /** Whether AIDE should manage accounts for this tool.
    *  Return false for tools that either:
@@ -228,7 +247,7 @@ export interface CliTool {
   /** Return current usage/limit info for display in the status bar.
    *  The implementation decides what to show — the caller treats it opaquely.
    */
-  getUsageInfo?(cacheMaxAgeMs?: number): Promise<UsageInfo | null>
+  getUsageInfo?(cacheMaxAgeMs?: number, isolation?: ProjectIsolationContext): Promise<UsageInfo | null>
 
   /** Inspect a tab title transition and react if something notable happened
    *  (e.g. detect asterisk signaling "waiting for input").
@@ -240,18 +259,30 @@ export interface CliTool {
   /** Return the last few conversation messages for a session, for preview in the session picker.
    *  Returns an empty array if the tool does not support session preview.
    */
-  getSessionPreview?(projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>>
+  getSessionPreview?(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>>
 
   /** Return the full conversation history for a session, for display in the history viewer.
    *  Returns an empty array if the tool does not support session history.
    */
-  getSessionHistory?(projectPath: string, sessionId: string): Promise<HistoryEntry[]>
+  getSessionHistory?(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<HistoryEntry[]>
 
   /** Return the absolute path to the session data file for the given session.
    *  Used by ThinkingWatcher and other components that need to read session files directly.
    *  Returns null if the tool does not use file-based session storage.
    */
-  getSessionFilePath?(projectPath: string, sessionId: string): string | null
+  getSessionFilePath?(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): string | null
 
   /** Start streaming new history entries for a session.
    *  Calls `onEntry` whenever a new entry arrives (e.g. from file watch, API, etc).
@@ -261,7 +292,8 @@ export interface CliTool {
   subscribeToSessionHistory?(
     projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void
 
   /** Return the text to insert into the terminal to reference a file in AI context

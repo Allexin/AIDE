@@ -5,6 +5,7 @@ import { join } from 'path'
 import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import type { CliTool, CliSession, CompactionSource, SettingsField, UsageInfo, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import type { HookBinding } from '../../hooks/hookServer'
 import { tabActivity } from '../tabActivity'
 import { removeLaunchPath, shellLiteral, tabLaunchPath, writeLaunchFile } from './launchFiles'
@@ -171,8 +172,10 @@ function syncActiveClaudeCredentials(accountId: string, identifier: string): voi
   }
 }
 
-function mcpConfigPath(tabId: string): string {
-  return tabLaunchPath('claude-mcp', tabId, '.json')
+const mcpConfigByTab = new Map<string, string>()
+
+function mcpConfigPath(tabId: string, isolation?: ProjectIsolationContext | null): string {
+  return tabLaunchPath('claude-mcp', tabId, '.json', isolation)
 }
 
 /** Env vars added for Claude Code MCP launches: disables deferred ToolSearch so AIDE's tools load eagerly. */
@@ -248,7 +251,7 @@ export const claudeCodeTool: CliTool = {
     // user's project .claude/settings.json rather than replacing it.
     if (ctx.hook) {
       try {
-        args += ` --settings ${shellLiteral(writeTabHookSettings(ctx.tabId, ctx.hook.port, ctx.hook.token))}`
+        args += ` --settings ${shellLiteral(writeTabHookSettings(ctx.tabId, ctx.hook.port, ctx.hook.token, ctx.isolation))}`
       } catch (err) {
         cliLog(LOG_CH, `Failed to write hook settings for ${ctx.tabId}: ${String(err)}`)
       }
@@ -258,7 +261,9 @@ export const claudeCodeTool: CliTool = {
     let env: Record<string, string> | undefined
     if (ctx.mcpServers.length > 0) {
       try {
-        args += ` --mcp-config ${shellLiteral(writeLaunchFile(mcpConfigPath(ctx.tabId), claudeMcpConfig(ctx.mcpServers)))}`
+        const mcpPath = writeLaunchFile(mcpConfigPath(ctx.tabId, ctx.isolation), claudeMcpConfig(ctx.mcpServers))
+        mcpConfigByTab.set(ctx.tabId, mcpPath)
+        args += ` --mcp-config ${shellLiteral(mcpPath)}`
       } catch (err) {
         cliLog(LOG_CH, `Failed to write the MCP config for ${ctx.tabId}: ${String(err)}`)
       }
@@ -271,8 +276,8 @@ export const claudeCodeTool: CliTool = {
     await ensureProjectTrusted(projectPath)
   },
 
-  async scanSessions(projectPath: string): Promise<CliSession[]> {
-    const sessions = await scanDiskSessions(projectPath)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
+    const sessions = await scanDiskSessions(projectPath, isolation)
     return sessions.map((s) => ({
       sessionId: s.sessionId,
       slug: s.title,
@@ -423,19 +428,28 @@ export const claudeCodeTool: CliTool = {
     }
   },
 
-  async getUsageInfo(cacheMaxAgeMs = 20 * 60_000): Promise<UsageInfo | null> {
-    const cachePath = join(homedir(), '.aide', 'usage.json')
+  async getUsageInfo(cacheMaxAgeMs = 20 * 60_000, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {
+    const isolated = Boolean(isolation?.isolated)
+    const homeBase = isolated && isolation?.homeDir ? isolation.homeDir : homedir()
+    const claudeDir = join(homeBase, '.claude')
+    const claudeJsonPath = isolated ? join(homeBase, '.claude.json') : CLAUDE_JSON
+    const credsPath = join(claudeDir, '.credentials.json')
+    const cachePath =
+      isolated && isolation?.usageCacheDir
+        ? join(isolation.usageCacheDir, 'claude-usage.json')
+        : join(homedir(), '.aide', 'usage.json')
 
     // Resolve current account for cache ownership check
     let currentAccount: string | null = null
     try {
-      if (existsSync(CLAUDE_JSON)) {
-        const root = JSON.parse(readFileSync(CLAUDE_JSON, 'utf-8'))
+      if (existsSync(claudeJsonPath)) {
+        const root = JSON.parse(readFileSync(claudeJsonPath, 'utf-8'))
         currentAccount = root.oauthAccount?.emailAddress ?? null
       }
     } catch { /* ignore */ }
 
-    const currentAccountId = resolveSavedClaudeAccountId(currentAccount)
+    // Isolated projects never read or write the global SQLite account/usage cache (REQ-9).
+    const currentAccountId = isolated ? null : resolveSavedClaudeAccountId(currentAccount)
     if (currentAccountId && currentAccount) syncActiveClaudeCredentials(currentAccountId, currentAccount)
     const sharedCache = currentAccountId
       ? getSubscriptionUsageCache(TOOL_ID, currentAccountId)
@@ -475,6 +489,10 @@ export const claudeCodeTool: CliTool = {
       }
     } catch { /* cache miss — proceed to API */ }
 
+    if (isolated) {
+      return null
+    }
+
     // After app start or account switch, skip API call (cache miss is fine — just show placeholder)
     if (usageSuppressed) {
       usageSuppressed = false
@@ -485,7 +503,6 @@ export const claudeCodeTool: CliTool = {
     if (usageBackoff.until > Date.now()) return null
 
     // ── Fetch from API ──
-    const credsPath = join(homedir(), '.claude', '.credentials.json')
     let accessToken: string | undefined
     try {
       if (existsSync(credsPath)) {
@@ -665,7 +682,9 @@ export const claudeCodeTool: CliTool = {
     signalByTab.delete(tabId)
     pendingCompactTriggerByTab.delete(tabId)
     cleanupTabHookSettings(tabId)
-    removeLaunchPath(mcpConfigPath(tabId))
+    const mcpPath = mcpConfigByTab.get(tabId) ?? mcpConfigPath(tabId)
+    mcpConfigByTab.delete(tabId)
+    removeLaunchPath(mcpPath)
   },
 
   getSessionPreview(projectPath: string, sessionId: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {

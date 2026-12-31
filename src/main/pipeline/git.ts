@@ -1,7 +1,7 @@
 import { execFile } from 'child_process'
-import { copyFileSync, existsSync, rmSync, statSync } from 'fs'
-import { tmpdir } from 'os'
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from 'fs'
 import { join, resolve } from 'path'
+import { resolveProjectTmpDir } from '../config/projectIsolation'
 import { PLANS_DIR } from './plan/planStore'
 import { MEMORY_DIR } from '../../shared/pipelineMemory'
 import type { GitSetup } from './gitConfig'
@@ -281,15 +281,20 @@ export async function headSha(cwd: string): Promise<string | null> {
  * With a run's setup: the repos' diffs in config order, paths project-relative
  * (`a/frontend/src/a.ts`); no-git mode gets a note instead.
  */
-export async function workingDiff(target: string | GitSetup): Promise<string> {
-  if (typeof target === 'string') return workingDiffIn(rootRead(target))
+export async function workingDiff(
+  target: string | GitSetup,
+  options?: { tmpDir?: string }
+): Promise<string> {
+  if (typeof target === 'string') return workingDiffIn(rootRead(target), options?.tmpDir)
   if (target.mode !== 'git') return NO_GIT_DIFF
   const sections: string[] = []
-  for (const read of repoReads(target)) sections.push(prefixRenameLines(read, await workingDiffIn(read)).trimEnd())
+  for (const read of repoReads(target)) {
+    sections.push(prefixRenameLines(read, await workingDiffIn(read, options?.tmpDir)).trimEnd())
+  }
   return sections.filter(Boolean).join('\n') + '\n'
 }
 
-async function workingDiffIn(read: RepoRead): Promise<string> {
+async function workingDiffIn(read: RepoRead, tmpDirOverride?: string): Promise<string> {
   const pathspec = diffPathspec(read)
   if (pathspec === null) return ''
   const { cwd, prefix } = read
@@ -299,7 +304,7 @@ async function workingDiffIn(read: RepoRead): Promise<string> {
     // A file moved without `git mv` is a deleted tracked file plus an untracked one.
     const deleted = (await gitOk(cwd, ['ls-files', '--deleted', '-z'])).split('\0').filter(Boolean)
     if (deleted.length) {
-      const diff = await renameAwareDiff(read, untracked, pathspec).catch(() => null)
+      const diff = await renameAwareDiff(read, untracked, pathspec, tmpDirOverride).catch(() => null)
       if (diff !== null) return diff
     }
   }
@@ -314,11 +319,17 @@ async function workingDiffIn(read: RepoRead): Promise<string> {
  * copy of the index and diffed against HEAD with `-M`. The real index is not
  * touched. Large untracked files are listed without content, as usual.
  */
-async function renameAwareDiff(read: RepoRead, untracked: string[], pathspec: string[]): Promise<string> {
+async function renameAwareDiff(
+  read: RepoRead,
+  untracked: string[],
+  pathspec: string[],
+  tmpDirOverride?: string
+): Promise<string> {
   const { cwd } = read
   const big = untracked.filter((path) => { try { return statSync(join(cwd, path)).size > MAX_UNTRACKED_DIFF_BYTES } catch { return false } })
   const index = resolve(cwd, (await gitOk(cwd, ['rev-parse', '--git-path', 'index'])).trim())
-  const temp = join(tmpdir(), `aide-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  const baseTmp = tmpDirOverride ? (mkdirSync(tmpDirOverride, { recursive: true }), tmpDirOverride) : resolveProjectTmpDir(cwd)
+  const temp = join(baseTmp, `aide-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
   try {
     if (existsSync(index)) copyFileSync(index, temp)
     const env = { ...process.env, GIT_INDEX_FILE: temp }

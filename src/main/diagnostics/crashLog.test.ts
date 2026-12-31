@@ -21,11 +21,15 @@ vi.mock('electron', () => ({
 }))
 
 import {
+  logEvent,
   markCleanExit,
+  redactDataForIsolatedPaths,
+  registerIsolatedDiagnosticPath,
   sanitizeDiagnosticProjectPath,
   sanitizeStartupArgv,
   sanitizeStartupCwd,
-  startRecorder
+  startRecorder,
+  unregisterIsolatedDiagnosticPath
 } from './crashLog'
 
 const tempDirs: string[] = []
@@ -200,5 +204,73 @@ describe('startup diagnostics path sanitization', () => {
     expect(eventsRaw).not.toContain(untrustedDir)
     expect(eventsRaw).not.toContain('aide-cli-cancel-secret-')
     expect(eventsRaw).toContain('"[redacted]"')
+  })
+
+  it('redacts registered isolated project paths in diagnostic payloads without altering sibling prefixes', () => {
+    const isolatedWinPath = 'E:\\Work\\SecretProj'
+    const siblingWinPath = 'E:\\Work\\SecretProj2'
+    const expectedTag = redactProjectPathForDiagnostics(isolatedWinPath, true, 'win32')
+
+    const redacted = redactDataForIsolatedPaths(
+      {
+        cwd: isolatedWinPath,
+        nested: {
+          file: 'e:/work/secretproj/src/app.ts',
+          message: `Failed reading ${isolatedWinPath}\\.aide\\docs\\toolbar.md`,
+          sibling: siblingWinPath
+        },
+        list: [isolatedWinPath, `${siblingWinPath}\\README.md`]
+      },
+      [isolatedWinPath],
+      'win32'
+    )
+
+    expect(redacted).toEqual({
+      cwd: expectedTag,
+      nested: {
+        file: `${expectedTag}/src/app.ts`,
+        message: `Failed reading ${expectedTag}\\.aide\\docs\\toolbar.md`,
+        sibling: siblingWinPath
+      },
+      list: [expectedTag, `${siblingWinPath}\\README.md`]
+    })
+
+    // End-to-end through logEvent when an isolated project is registered
+    const userDataDir = makeTempDir('aide-diag-iso-log-')
+    const isolatedDir = makeTempDir('aide-diag-secret-proj-')
+    mockUserDataState.userDataDir = userDataDir
+    mockUserDataState.isPackaged = true
+    startRecorder()
+    registerIsolatedDiagnosticPath(isolatedDir)
+    try {
+      logEvent('pty-spawn', { tabId: 'tab-1', cwd: isolatedDir, nested: { p: join(isolatedDir, 'a.txt') } })
+    } finally {
+      unregisterIsolatedDiagnosticPath(isolatedDir)
+    }
+    const raw = readFileSync(join(userDataDir, 'diagnostics', 'events.jsonl'), 'utf8')
+    const line = raw.trim().split('\n').find((l) => l.includes('"kind":"pty-spawn"'))
+    expect(line).toBeDefined()
+    expect(line).not.toContain(isolatedDir)
+    expect(line).toContain(redactProjectPathForDiagnostics(isolatedDir, true))
+  })
+
+  it('redacts shared object references under multiple keys and cyclic payloads safely', () => {
+    const isolatedPath = 'E:\\Work\\SharedSecret'
+    const expectedTag = redactProjectPathForDiagnostics(isolatedPath, true, 'win32')
+    const shared: Record<string, unknown> = { cwd: isolatedPath, file: `${isolatedPath}\\a.ts` }
+    shared.self = shared
+
+    const redacted = redactDataForIsolatedPaths(
+      { first: shared, second: shared },
+      [isolatedPath],
+      'win32'
+    ) as Record<string, Record<string, unknown>>
+
+    expect(redacted.first.cwd).toBe(expectedTag)
+    expect(redacted.first.file).toBe(`${expectedTag}\\a.ts`)
+    expect(redacted.second.cwd).toBe(expectedTag)
+    expect(redacted.second.file).toBe(`${expectedTag}\\a.ts`)
+    expect(redacted.first).toBe(redacted.second)
+    expect(redacted.first.self).toBe(redacted.first)
   })
 })

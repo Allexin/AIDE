@@ -1,20 +1,30 @@
 import { app } from 'electron'
 import { mkdirSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 
 /**
  * Per-tab files a CLI launch reads (hook settings, MCP configs, plugin
- * directories), under AIDE's user data. Written before each spawn, removed when
- * the tab closes.
+ * directories), under AIDE's user data — or under `<project>/.aide/users/<userHash>/aide-hooks`
+ * when the project runs in Isolated mode (REQ-9). Written before each spawn,
+ * removed when the tab closes.
  */
 
-export function launchFilesDir(): string {
+export function launchFilesDir(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.hooksDir) {
+    return isolation.hooksDir
+  }
   return join(app.getPath('userData'), 'aide-hooks')
 }
 
 /** `<launch files>/<prefix>-<tab><suffix>` — a file, or a directory when `suffix` is empty. */
-export function tabLaunchPath(prefix: string, tabId: string, suffix: string): string {
-  return join(launchFilesDir(), `${prefix}-${tabId.replace(/[^a-zA-Z0-9_-]/g, '_')}${suffix}`)
+export function tabLaunchPath(
+  prefix: string,
+  tabId: string,
+  suffix: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  return join(launchFilesDir(isolation), `${prefix}-${tabId.replace(/[^a-zA-Z0-9_-]/g, '_')}${suffix}`)
 }
 
 export function writeLaunchFile(path: string, content: string): string {

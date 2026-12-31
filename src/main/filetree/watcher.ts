@@ -3,7 +3,18 @@ import * as path from 'path'
 import type { BrowserWindow } from 'electron'
 import { runGitStatus, GitStatusResult } from './gitStatus'
 import { logEvent } from '../diagnostics'
+import { readProjectIsolationFlag, redactProjectPathForDiagnostics } from '../config/projectIsolation'
 import { createFilteredTreeWatcher } from './linuxWatcher'
+
+function diagPath(projectPath: string, targetPath: string = projectPath): string {
+  const isolated = readProjectIsolationFlag(projectPath)
+  if (!isolated) return targetPath
+  const redactedRoot = redactProjectPathForDiagnostics(projectPath, true)
+  if (targetPath === projectPath) return redactedRoot
+  const rel = path.relative(projectPath, targetPath)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return redactedRoot
+  return `${redactedRoot}/${rel.replace(/\\/g, '/')}`
+}
 
 // ── Git refresh queue ─────────────────────────────────────────────────────────
 // Runs git status serially. If changes arrive while git is already running,
@@ -36,12 +47,12 @@ class GitRefreshQueue {
         logEvent(
           'git-status-slow',
           {
-          projectPath,
-          elapsedMs,
-          changed: status.changed.length,
-          deleted: status.deleted.length,
-          untracked: status.untracked.length
-        },
+            projectPath: diagPath(projectPath),
+            elapsedMs,
+            changed: status.changed.length,
+            deleted: status.deleted.length,
+            untracked: status.untracked.length
+          },
           'warn'
         )
       }
@@ -115,7 +126,7 @@ export function startProjectWatcher(projectPath: string, win: BrowserWindow): vo
     logEvent(
       'fs-event-rate',
       {
-        projectPath,
+        projectPath: diagPath(projectPath),
         sent: eventsSinceReport,
         skipped: skippedSinceReport,
         perSec: Math.round(eventsSinceReport / (FS_RATE_REPORT_MS / 1000)),
@@ -181,10 +192,12 @@ export function startProjectWatcher(projectPath: string, win: BrowserWindow): vo
     const e = err as NodeJS.ErrnoException
     const code = e?.code ?? null
     const message = e?.message ?? String(err)
+    const safeProjectPath = diagPath(projectPath)
+    const safeDirPath = diagPath(projectPath, dirPath)
     if (code === 'ENOSPC' || code === 'EMFILE') {
-      logEvent('fs-watcher-limit', { projectPath, dirPath, reason: code, message }, 'warn')
+      logEvent('fs-watcher-limit', { projectPath: safeProjectPath, dirPath: safeDirPath, reason: code, message }, 'warn')
     } else {
-      logEvent('fs-watcher-error', { projectPath, dirPath, code, message }, 'warn')
+      logEvent('fs-watcher-error', { projectPath: safeProjectPath, dirPath: safeDirPath, code, message }, 'warn')
     }
   }
 
@@ -196,11 +209,11 @@ export function startProjectWatcher(projectPath: string, win: BrowserWindow): vo
           logEvent(
             'fs-watcher-limit',
             {
-              projectPath,
+              projectPath: diagPath(projectPath),
               reason,
               watchedDirs: info.watchedDirs,
               maxWatches: info.maxWatches,
-              dirPath: info.dirPath,
+              dirPath: info.dirPath ? diagPath(projectPath, info.dirPath) : info.dirPath,
               ...(info.message ? { message: info.message } : {})
             },
             'warn'

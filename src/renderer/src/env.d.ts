@@ -107,6 +107,7 @@ interface ToolbarButton {
   cwd?: string
   autoClear?: boolean
   sound?: boolean
+  useHostProfile?: boolean
   channels?: {
     stdout?: ToolbarChannel
     stderr?: ToolbarChannel
@@ -284,7 +285,7 @@ interface EditorAPI {
   onToolbarConfigUpdated: (cb: (buttons: ToolbarItem[]) => void) => () => void
 
   // CLI tools
-  getCliTools: () => Promise<{ id: string; name: string }[]>
+  getCliTools: () => Promise<import('../../shared/cliToolSelection').CliToolOptionItem[]>
   getActivatedTools: () => Promise<string[]>
   getDefaultToolId: () => Promise<string | null>
 
@@ -508,7 +509,7 @@ interface SessionPickerAPI {
   resumeSession: (sessionId: string, toolId: string) => Promise<void>
   newSession: (toolId?: string) => Promise<void>
   getActivatedTools: () => Promise<string[]>
-  getCliTools: () => Promise<{ id: string; name: string }[]>
+  getCliTools: () => Promise<import('../../shared/cliToolSelection').CliToolOptionItem[]>
   getDefaultToolId: () => Promise<string | null>
   openHistory: (sessionId: string, toolId: string, sessionTitle: string) => void
 }
@@ -527,7 +528,7 @@ interface StartupPickerCandidate {
 
 interface StartupPickerData {
   candidates: StartupPickerCandidate[]
-  tools: Array<{ id: string; name: string }>
+  tools: Array<{ id: string; name: string; disabled?: boolean; disabledReason?: string }>
   defaultToolId: string
   initialSessionKey: string | null
 }
@@ -624,7 +625,7 @@ interface SettingsAPI {
   removeOutboundPeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerActionResult>
   revokeInboundPeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerActionResult>
   pingRemotePeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerPingResult>
-  getActivatedTools: () => Promise<{ id: string; name: string }[]>
+  getActivatedTools: () => Promise<import('../../shared/cliToolSelection').CliToolOptionItem[]>
   askAiAboutRemote: (toolId: string) => Promise<void>
   getFeatures: () => Promise<import('../../shared/features').FeatureSettings>
   saveFeatures: (global: import('../../shared/features').FeatureLayer, personal: import('../../shared/features').FeatureLayer | null) => Promise<string | null>

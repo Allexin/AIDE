@@ -1,4 +1,5 @@
 import type { CliTool } from './types'
+import { assertToolAllowedInProject } from './isolationGuard'
 import { claudeCodeTool } from './claudeCode'
 import { qwenCodeTool } from './qwenCode'
 import { openCodeTool } from './openCode'
@@ -7,6 +8,8 @@ import { codexTool } from './codex'
 import { devinTool } from './devin'
 import { antigravityTool } from './antigravity'
 import { plainShellTool } from './plainShell'
+
+export { assertToolAllowedInProject, ToolIsolationError, type ToolIsolationCheck } from './isolationGuard'
 
 /** AI CLI tools that users can activate (shown in settings, require install). */
 const cliToolRegistry: CliTool[] = [
@@ -34,11 +37,18 @@ export function orderToolsWithDefault<T extends { id: string }>(
   return [tools[idx], ...tools.slice(0, idx), ...tools.slice(idx + 1)]
 }
 
-export function getDefaultTool(activatedTools: string[], preferredDefaultId?: string | null): CliTool {
+export function getDefaultTool(
+  activatedTools: string[],
+  preferredDefaultId?: string | null,
+  isolated = false,
+  registeredTools: readonly CliTool[] = cliToolRegistry
+): CliTool {
   if (preferredDefaultId && activatedTools.includes(preferredDefaultId)) {
-    const preferred = cliToolRegistry.find((t) => t.id === preferredDefaultId)
-    if (preferred) return preferred
+    const preferred = registeredTools.find((t) => t.id === preferredDefaultId)
+    if (preferred && assertToolAllowedInProject(preferred, isolated).allowed) return preferred
   }
-  const first = cliToolRegistry.find((t) => activatedTools.includes(t.id))
+  const first = registeredTools.find(
+    (t) => activatedTools.includes(t.id) && assertToolAllowedInProject(t, isolated).allowed
+  )
   return first ?? plainShellTool
 }

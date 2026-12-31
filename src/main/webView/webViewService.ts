@@ -4,6 +4,7 @@ import { basename } from 'path'
 import { featureEnabled } from '../config/features'
 import { readProjectSettings, writeProjectSettings } from '../config/projectConfig'
 import { logEvent } from '../diagnostics'
+import { readProjectIsolationFlag, redactProjectPathForDiagnostics } from '../config/projectIsolation'
 import { createWebViewWindow, saveWebViewBounds } from '../windows/webView'
 import {
   fallbackWebViewTitle,
@@ -253,7 +254,11 @@ class WebViewService {
     this.persistSettings(p, { webViewLastUrl: url })
     this.syncPresentation(p, focus)
 
-    logEvent('webview-open', { projectPath, mode: p.mode, reloaded: alreadyOpenSameUrl && forceReload })
+    logEvent('webview-open', {
+      projectPath: redactProjectPathForDiagnostics(projectPath, readProjectIsolationFlag(projectPath)),
+      mode: p.mode,
+      reloaded: alreadyOpenSameUrl && forceReload
+    })
     const where = p.mode === 'docked' ? 'docked panel' : 'floating window'
     return alreadyOpenSameUrl && forceReload
       ? `Reloaded ${url} in Web View (${where}).`

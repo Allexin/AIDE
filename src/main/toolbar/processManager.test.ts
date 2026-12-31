@@ -17,12 +17,14 @@ vi.mock('child_process', async (importOriginal) => {
 import {
   KILL_TIMEOUT_MS,
   POSIX_GRACE_MS,
+  buildToolbarProcessEnv,
   disposeProcessManager,
   killButtonProcess,
   killProcessTree,
   spawnButtonProcess,
   type KillableProcess
 } from './processManager'
+import { resolveProjectIsolationContext } from '../config/projectIsolation'
 
 class FakeChildProcess extends EventEmitter implements KillableProcess {
   pid?: number
@@ -453,5 +455,58 @@ describe('spawnButtonProcess and killButtonProcess platform wiring', () => {
     fakeProc.simulateExit(1)
     fakeTaskkill.simulateExit(0)
     await killPromise
+  })
+
+  it('runs toolbar buttons with isolated-home env by default in isolated projects and respects useHostProfile: true opt-out', () => {
+    setPlatform('win32')
+
+    const isolatedCtx = resolveProjectIsolationContext('E:\\Projects\\IsoDemo', {
+      isolated: true,
+      platform: 'win32',
+      userDir: 'E:\\Projects\\IsoDemo\\.aide\\users\\u1'
+    })
+
+    // Pure helper checks
+    const baseEnv: NodeJS.ProcessEnv = { PATH: 'C:\\Windows', USERPROFILE: 'C:\\Users\\Host' }
+    const isolatedEnv = buildToolbarProcessEnv(baseEnv, {}, isolatedCtx, 'win32')
+    expect(isolatedEnv).toBeDefined()
+    expect(isolatedEnv!.USERPROFILE).toBe(isolatedCtx.homeDir)
+    expect(isolatedEnv!.HOME).toBe(isolatedCtx.homeDir)
+    expect(isolatedEnv!.APPDATA).toBe(isolatedCtx.appDataDir)
+    expect(isolatedEnv!.LOCALAPPDATA).toBe(isolatedCtx.localAppDataDir)
+    expect(isolatedEnv!.TMP).toBe(isolatedCtx.tmpDir)
+    expect(isolatedEnv!.TEMP).toBe(isolatedCtx.tmpDir)
+    expect(isolatedEnv!.TMPDIR).toBe(isolatedCtx.tmpDir)
+
+    // Explicit opt-out returns undefined (inherits host profile)
+    expect(buildToolbarProcessEnv(baseEnv, { useHostProfile: true }, isolatedCtx, 'win32')).toBeUndefined()
+
+    // Standard project returns undefined regardless of useHostProfile
+    const stdCtx = resolveProjectIsolationContext('E:\\Projects\\StdDemo', { isolated: false })
+    expect(buildToolbarProcessEnv(baseEnv, {}, stdCtx, 'win32')).toBeUndefined()
+    expect(buildToolbarProcessEnv(baseEnv, { useHostProfile: false }, stdCtx, 'win32')).toBeUndefined()
+
+    // spawnButtonProcess applies isolated env by default and omits env when useHostProfile: true
+    const procDefault = new FakeChildProcess(8301)
+    const procOptOut = new FakeChildProcess(8302)
+    mockSpawn.mockReturnValueOnce(procDefault).mockReturnValueOnce(procOptOut)
+
+    const win = fakeWindow()
+    windows.push(win)
+    spawnButtonProcess(win, makeButton('iso-build', 'npm run build'), 'E:\\Projects\\IsoDemo', isolatedCtx)
+    spawnButtonProcess(
+      win,
+      { ...makeButton('host-deploy', 'npm run deploy'), useHostProfile: true },
+      'E:\\Projects\\IsoDemo',
+      isolatedCtx
+    )
+
+    const firstOpts = mockSpawn.mock.calls[0][2] as { env?: NodeJS.ProcessEnv }
+    expect(firstOpts.env?.USERPROFILE).toBe(isolatedCtx.homeDir)
+    expect(firstOpts.env?.HOME).toBe(isolatedCtx.homeDir)
+    expect(firstOpts.env?.APPDATA).toBe(isolatedCtx.appDataDir)
+
+    const secondOpts = mockSpawn.mock.calls[1][2] as { env?: NodeJS.ProcessEnv }
+    expect(secondOpts.env).toBeUndefined()
   })
 })

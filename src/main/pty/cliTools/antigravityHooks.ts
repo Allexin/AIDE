@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { getAntigravityDataDir } from './antigravityScanner'
 import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTransport'
 import { removeLaunchPath, tabLaunchPath, writeLaunchFile } from './launchFiles'
@@ -19,8 +20,8 @@ import { removeLaunchPath, tabLaunchPath, writeLaunchFile } from './launchFiles'
  *      window title — only when the user has not configured their own `title`.
  */
 
-function settingsFilePath(tabId: string): string {
-  return tabLaunchPath('antigravity-settings', tabId, '.json')
+function settingsFilePath(tabId: string, isolation?: ProjectIsolationContext | null): string {
+  return tabLaunchPath('antigravity-settings', tabId, '.json', isolation)
 }
 
 function readUserSettings(): Record<string, unknown> | null {
@@ -113,7 +114,8 @@ export function writeAntigravityTabSettings(
   tabId: string,
   projectPath: string,
   hook: { port: number; token: string } | null,
-  mcpServerNames: string[]
+  mcpServerNames: string[],
+  isolation?: ProjectIsolationContext | null
 ): string | null {
   const settings = buildAntigravityTabSettings({
     tabId,
@@ -123,7 +125,7 @@ export function writeAntigravityTabSettings(
     userSettings: readUserSettings()
   })
   if (!settings) return null
-  const written = writeLaunchFile(settingsFilePath(tabId), JSON.stringify(settings, null, 2))
+  const written = writeLaunchFile(settingsFilePath(tabId, isolation), JSON.stringify(settings, null, 2))
   writtenSettingsByTab.set(tabId, written)
   return written
 }

@@ -20,10 +20,12 @@ import {
 } from './viewerRemote'
 import type { PtyManager } from '../pty/ptyManager'
 import { loadOrGeneratePin, regeneratePin, validatePin } from './auth'
-import { PtyBridge, type RemoteTab } from './ptyBridge'
+import { PtyBridge, mapRemoteTabError, type RemoteTab } from './ptyBridge'
 import { getAppConfig, type RemoteButtonRow } from '../config/appConfig'
 import { getActivatedTools, getDefaultToolId } from '../config/appState'
-import { getRegisteredTools, getToolById, orderToolsWithDefault } from '../pty/cliTools/registry'
+import { resolveProjectIsolationContext, type ProjectIsolationContext } from '../config/projectIsolation'
+import { assertToolAllowedInProject, getRegisteredTools, getToolById, orderToolsWithDefault } from '../pty/cliTools/registry'
+import { getWindowIsolationContext } from '../windows/editor'
 import { readToolbarButtons as readProjectToolbarButtons, type ToolbarButton, isSplitter } from '../config/toolbarConfig'
 import { spawnButtonProcess, killButtonProcess, addProcessObserver, addOutputObserver, getRunningButtonIds } from '../toolbar/processManager'
 import { addLogObserver } from '../pty/cliTools/cliLogger'
@@ -60,12 +62,15 @@ export interface RemoteCliAccount {
   usage: { summary: string; tooltip: string; level: 'normal' | 'warn' | 'critical'; fetchedAt: number; hasLimit?: boolean } | null
 }
 
-async function pipelineAccounts(ids: string[]): Promise<RemoteCliAccount[]> {
+async function pipelineAccounts(
+  ids: string[],
+  isolation?: ProjectIsolationContext | null
+): Promise<RemoteCliAccount[]> {
   return Promise.all(ids.map(async (id): Promise<RemoteCliAccount> => {
     const tool = getToolById(id)
     const [account, usage] = await Promise.all([
       currentAccountDisplay(id).catch(() => null),
-      Promise.resolve(tool?.getUsageInfo?.(ACCOUNT_USAGE_MAX_AGE_MS) ?? null).catch(() => null)
+      Promise.resolve(tool?.getUsageInfo?.(ACCOUNT_USAGE_MAX_AGE_MS, isolation ?? undefined) ?? null).catch(() => null)
     ])
     return {
       id,
@@ -327,13 +332,23 @@ export class RemoteServer {
     return projectWin ? this.bridge.getTabsForWindow(projectWin) : []
   }
 
-  private getActivatedToolEntries(_projectPath: string): { tools: Array<{ id: string; name: string }>; defaultToolId: string | null } {
+  private getProjectIsolation(projectPath: string) {
+    const win = this.findProjectWindow(projectPath)
+    return (win ? getWindowIsolationContext(win) : null) ?? resolveProjectIsolationContext(projectPath)
+  }
+
+  private getActivatedToolEntries(projectPath: string): { tools: Array<{ id: string; name: string }>; defaultToolId: string | null } {
     const activated = getActivatedTools()
     const globalDefault = getDefaultToolId()
+    const isolated = this.getProjectIsolation(projectPath).isolated
     const tools = orderToolsWithDefault(getRegisteredTools(), globalDefault)
-      .filter((tool) => activated.includes(tool.id))
+      .filter((tool) => activated.includes(tool.id) && assertToolAllowedInProject(tool, isolated).allowed)
       .map((tool) => ({ id: tool.id, name: tool.name }))
-    const defaultToolId = globalDefault && activated.includes(globalDefault)
+    if (tools.length === 0) {
+      const shellTool = getToolById('plain-shell')
+      if (shellTool) tools.push({ id: shellTool.id, name: shellTool.name })
+    }
+    const defaultToolId = globalDefault && tools.some((tool) => tool.id === globalDefault)
       ? globalDefault
       : (tools[0]?.id ?? null)
     return { tools, defaultToolId }
@@ -341,13 +356,15 @@ export class RemoteServer {
 
   private async getProjectSessions(projectPath: string, offset: number, limit: number): Promise<{ sessions: RemoteSessionEntry[]; total: number }> {
     const activated = getActivatedTools()
+    const isolationCtx = this.getProjectIsolation(projectPath)
     const allSessions: RemoteSessionEntry[] = []
 
     for (const toolId of activated) {
       const tool = getToolById(toolId)
       if (!tool) continue
+      if (!assertToolAllowedInProject(tool, isolationCtx.isolated).allowed) continue
       try {
-        const toolSessions = await tool.scanSessions(projectPath)
+        const toolSessions = await tool.scanSessions(projectPath, isolationCtx)
         for (const s of toolSessions) {
           allSessions.push({
             sessionId: s.sessionId,
@@ -1559,15 +1576,16 @@ export class RemoteServer {
         try { data = JSON.parse(body || '{}') as { toolId?: string } } catch {}
         const activated = getActivatedTools()
         const requestedToolId = typeof data.toolId === 'string' && data.toolId ? data.toolId : undefined
-        const effectiveToolId = requestedToolId ?? getDefaultToolId() ?? undefined
+        const effectiveToolId = requestedToolId ?? (this.getProjectIsolation(projectPath).isolated ? undefined : (getDefaultToolId() ?? undefined))
         this.bridge.createTabForWindow(win, effectiveToolId, activated).then((tabInfo) => {
           if (!tabInfo) { res.writeHead(404); res.end('Project not found'); return }
           if (!win.isDestroyed()) win.webContents.send('terminal:new-tab', tabInfo)
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ tab: { ...tabInfo, locked: false } }))
-        }).catch(() => {
-          res.writeHead(500)
-          res.end('Failed to create tab')
+        }).catch((err: unknown) => {
+          const mapped = mapRemoteTabError(err, 'Failed to create tab')
+          res.writeHead(mapped.status)
+          res.end(mapped.body)
         })
       })
       return
@@ -1621,9 +1639,10 @@ export class RemoteServer {
           if (!win.isDestroyed()) win.webContents.send('terminal:new-tab', tabInfo)
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ tab: { ...tabInfo, locked: false } }))
-        }).catch(() => {
-          res.writeHead(500)
-          res.end('Failed to resume session')
+        }).catch((err: unknown) => {
+          const mapped = mapRemoteTabError(err, 'Failed to resume session')
+          res.writeHead(mapped.status)
+          res.end(mapped.body)
         })
       })
       return
@@ -1787,15 +1806,7 @@ export class RemoteServer {
 
     if (url.startsWith('/api/usage')) {
       const tabId = new URL(url, 'http://x').searchParams.get('tab') ?? ''
-      const tabs = this.bridge.getAllTabs()
-      const tab = tabs.find((t) => t.tabId === tabId) ?? tabs.find((t) => t.locked) ?? tabs[0]
-      if (!tab) {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ summary: null }))
-        return
-      }
-      const tool = getToolById(tab.toolId)
-      Promise.resolve(tool?.getUsageInfo?.() ?? null).then((info) => {
+      this.bridge.getUsageForTab(tabId).then((info) => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(info ? { summary: info.summary, tooltip: info.tooltip, level: info.level } : { summary: null }))
       }).catch(() => {
@@ -1915,7 +1926,9 @@ export class RemoteServer {
             const win = this.findProjectWindow(projectPath)
             if (win && !win.isDestroyed()) {
               const button = this.getProjectButtons(projectPath).find((b) => b.id === buttonId)
-              if (button && projectPath) spawnButtonProcess(win, button, projectPath)
+              if (button && projectPath) {
+                spawnButtonProcess(win, button, projectPath, getWindowIsolationContext(win))
+              }
             }
             break
           }
@@ -1990,7 +2003,8 @@ export class RemoteServer {
           // The current account and limits of every CLI the run's machine uses, as the pipeline tab shows them.
           case 'pipeline-accounts': {
             const snapshot = projectPath ? pipelineView.snapshot(projectPath) : null
-            void pipelineAccounts(snapshot ? machineClis(snapshot.machine) : []).then((clis) => send({ type: 'pipeline-accounts', clis }))
+            const iso = projectPath ? this.getProjectIsolation(projectPath) : null
+            void pipelineAccounts(snapshot ? machineClis(snapshot.machine) : [], iso).then((clis) => send({ type: 'pipeline-accounts', clis }))
             break
           }
           case 'pipeline-control': {

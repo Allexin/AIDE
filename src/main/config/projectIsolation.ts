@@ -2,12 +2,14 @@ import { createHash, randomBytes } from 'crypto'
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync
 } from 'fs'
+import { tmpdir } from 'os'
 import { basename, dirname, join, posix, relative, resolve, win32 } from 'path'
 import { normalizePathForCompare } from '../platform'
 import { getProjectUserDirectory } from './projectUserData'
@@ -77,6 +79,60 @@ function resolveUserDirForPlatform(projectDir: string, platform: NodeJS.Platform
 export function hasAideProjectMarker(projectDir: string): boolean {
   if (!projectDir) return false
   return existsSync(join(projectDir, AIDE_DIR_NAME))
+}
+
+/**
+ * Returns true if `<projectDir>/.aide/` contains an in-flight atomic marker
+ * temp file (`project.json.*.tmp`) written by `writeProjectIsolationFlag`.
+ */
+export function hasInFlightIsolationMarker(projectDir: string): boolean {
+  if (!projectDir) return false
+  try {
+    const entries = readdirSync(join(projectDir, AIDE_DIR_NAME))
+    return entries.some(
+      (name) => name.startsWith(`${PROJECT_MARKER_FILE}.`) && name.endsWith('.tmp')
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Detects whether an existing `.aide/` directory appears to be mid-initialization
+ * by another process (empty directory just created by `mkdir`, or an in-flight
+ * atomic temp file `project.json.*.tmp` before rename completes).
+ */
+export function isAideMidInitialization(projectDir: string): boolean {
+  if (!projectDir) return false
+  try {
+    const entries = readdirSync(join(projectDir, AIDE_DIR_NAME))
+    if (entries.length === 0) return true
+    return entries.some(
+      (name) => name.startsWith(`${PROJECT_MARKER_FILE}.`) && name.endsWith('.tmp')
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolves the temp directory for project-scoped operations (git/shadow temp
+ * indexes, smoke runs, auth import staging). Isolated projects use
+ * `<project>/.aide/users/<userHash>/isolated-home/tmp` (created if needed);
+ * Standard projects use `os.tmpdir()`.
+ */
+export function resolveProjectTmpDir(
+  projectDir?: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  const ctx =
+    isolation ??
+    (projectDir ? resolveProjectIsolationContext(projectDir) : null)
+  if (ctx?.isolated && ctx.tmpDir) {
+    mkdirSync(ctx.tmpDir, { recursive: true })
+    return ctx.tmpDir
+  }
+  return tmpdir()
 }
 
 /** Reads `<projectDir>/.aide/project.json` and returns whether isolation is enabled. */

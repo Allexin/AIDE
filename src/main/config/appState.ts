@@ -1,6 +1,12 @@
 import { app } from 'electron'
-import { join } from 'path'
-import { readFileSync, writeFileSync, existsSync } from 'fs'
+import { randomBytes } from 'crypto'
+import { dirname, join } from 'path'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from './projectIsolation'
 
 export interface RecentProject {
   path: string
@@ -36,8 +42,8 @@ const DEFAULTS: AppState = {
 let state: AppState = structuredClone(DEFAULTS)
 let statePath = ''
 
-export function initAppState(): void {
-  statePath = join(app.getPath('userData'), 'aide-state.json')
+export function initAppState(customStatePath?: string): void {
+  statePath = customStatePath ?? join(app.getPath('userData'), 'aide-state.json')
 
   if (existsSync(statePath)) {
     try {
@@ -52,6 +58,8 @@ export function initAppState(): void {
     } catch {
       state = structuredClone(DEFAULTS)
     }
+  } else {
+    state = structuredClone(DEFAULTS)
   }
 }
 
@@ -60,10 +68,13 @@ export function getAppState(): AppState {
 }
 
 function saveAppState(): void {
+  if (!statePath) return
   writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8')
 }
 
 export function addRecentProject(projectPath: string, maxRecent: number): void {
+  // Defense-in-depth: isolated projects must never enter global aide-state.json (REQ-9).
+  if (readProjectIsolationFlag(projectPath)) return
   state.recentProjects = [
     { path: projectPath, lastOpened: new Date().toISOString() },
     ...state.recentProjects.filter(p => p.path !== projectPath)
@@ -78,17 +89,98 @@ export function removeRecentProject(projectPath: string): void {
 }
 
 export function saveOpenSessions(projectPath: string, data: ProjectOpenSessions): void {
+  // Defense-in-depth: isolated projects store open sessions locally, never in global aide-state.json (REQ-9).
+  if (readProjectIsolationFlag(projectPath)) return
   state.openSessions[projectPath] = data
   saveAppState()
 }
 
 export function loadOpenSessions(projectPath: string): ProjectOpenSessions | null {
+  if (readProjectIsolationFlag(projectPath)) return null
   return state.openSessions[projectPath] ?? null
 }
 
 export function clearOpenSessions(projectPath: string): void {
   delete state.openSessions[projectPath]
   saveAppState()
+}
+
+function resolveIsolationForOpenSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext {
+  if (isolation) return isolation
+  return resolveProjectIsolationContext(projectPath)
+}
+
+/**
+ * Save tab restore state for a project:
+ * - Isolated projects write atomically to `<project>/.aide/users/<userHash>/open-sessions.json`
+ *   and never touch global `aide-state.json`.
+ * - Standard projects write to global `aide-state.json` as before.
+ */
+export function saveProjectOpenSessions(
+  projectPath: string,
+  data: ProjectOpenSessions,
+  isolation?: ProjectIsolationContext | null
+): void {
+  const ctx = resolveIsolationForOpenSessions(projectPath, isolation)
+  if (!ctx.isolated) {
+    saveOpenSessions(projectPath, data)
+    return
+  }
+  const target = ctx.openSessionsPath
+  mkdirSync(dirname(target), { recursive: true })
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
+    renameSync(tmp, target)
+  } catch (err) {
+    try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw err
+  }
+}
+
+/**
+ * Load tab restore state for a project:
+ * - Isolated projects read `<project>/.aide/users/<userHash>/open-sessions.json`
+ *   and never read global `aide-state.json`.
+ * - Standard projects read global `aide-state.json` as before.
+ */
+export function loadProjectOpenSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectOpenSessions | null {
+  const ctx = resolveIsolationForOpenSessions(projectPath, isolation)
+  if (!ctx.isolated) {
+    return loadOpenSessions(projectPath)
+  }
+  if (!existsSync(ctx.openSessionsPath)) return null
+  try {
+    const raw = readFileSync(ctx.openSessionsPath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<ProjectOpenSessions>
+    if (!parsed || !Array.isArray(parsed.tabs)) return null
+    return { tabs: parsed.tabs }
+  } catch {
+    return null
+  }
+}
+
+/** Clear saved open sessions for a project (local file when isolated, global state when standard). */
+export function clearProjectOpenSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): void {
+  const ctx = resolveIsolationForOpenSessions(projectPath, isolation)
+  if (!ctx.isolated) {
+    clearOpenSessions(projectPath)
+    return
+  }
+  try {
+    rmSync(ctx.openSessionsPath, { force: true })
+  } catch {
+    // best-effort
+  }
 }
 
 export function getActivatedTools(): string[] {

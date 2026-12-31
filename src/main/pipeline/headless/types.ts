@@ -1,4 +1,5 @@
 import type { HistoryEntry } from '../../pty/cliTools/types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 
 /**
  * Headless (non-interactive) execution of an agent CLI for one pipeline node
@@ -34,6 +35,8 @@ export interface HeadlessRunOptions {
   /** A persistent directory AIDE owns for this CLI, for adapters that keep their
    *  own config home across runs (Cursor). Set by `startHeadless`. */
   stateDir?: string
+  /** Project isolation context when running inside an isolated project. */
+  isolation?: ProjectIsolationContext
   /** Override of the resolved executable (tests: `node fakeCli.cjs`). */
   executable?: { command: string; args?: string[] }
   /** Short label for diagnostics. */

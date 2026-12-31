@@ -16,7 +16,13 @@ import { PipelineManager } from './manager'
 import { PipelineViewService } from './viewService'
 import { sharedPipelinesDir } from './engine/library'
 import { getProjectUserPath } from '../config/projectUserData'
-import { getRegisteredTools, getToolById } from '../pty/cliTools/registry'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  resolveProjectTmpDir,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
+import { assertToolAllowedInProject, getRegisteredTools, getToolById } from '../pty/cliTools/registry'
 import { startHeadless } from './headless'
 import { AccountPool, poolHandles } from './accountPool'
 import { currentAccount, lastAccountSwitch } from '../accounts/accountSwitch'
@@ -59,6 +65,17 @@ function activeHeadlessTools() {
   return getRegisteredTools().filter((tool) => tool.headless && activated.has(tool.id))
 }
 
+function isProjectIsolated(projectPath: string): boolean {
+  const mgr = findPtyManager(projectPath)
+  if (mgr) return mgr.isIsolated()
+  return readProjectIsolationFlag(projectPath)
+}
+
+function activeHeadlessToolsForProject(projectPath: string) {
+  const isolated = isProjectIsolated(projectPath)
+  return activeHeadlessTools().filter((tool) => assertToolAllowedInProject(tool, isolated).allowed)
+}
+
 function isCliEnabled(cli: string): boolean {
   return getActivatedTools().includes(cli)
 }
@@ -72,23 +89,37 @@ export const pipelineManager = new PipelineManager({
   ],
   headlessClis: () => getRegisteredTools().filter((tool) => tool.headless).map((tool) => tool.id),
   enabledHeadlessClis: () => activeHeadlessTools().map((tool) => tool.id),
-  deps: (projectPath) => ({
-    startAgent: ({ cli, ...options }) => {
-      const tool = getToolById(cli)
-      if (!tool) return failedRun('not_installed', `CLI "${cli}" is not registered in AIDE`)
-      if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
-      // CLIs without a structured-output mode take the answer as a tool call (see ResultTool).
-      const channel = tool.headless?.resultTool && options.outputSchema ? pipelineServer.openResultChannel(options.cwd, options.outputSchema) : null
-      if (!channel) return startHeadless(tool, options)
-      const run = startHeadless(tool, { ...options, resultTool: channel })
-      return { result: run.result.finally(() => channel.close()), cancel: () => run.cancel() }
-    },
-    runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }) =>
-      runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (line) => onOutput(line + '\n'), onStderr: onOutput }),
-    git: { workingDiff, stagedDiff, status, stagedRecordPaths, headSha, commitIndex, checkRepos },
-    shadow: new ShadowStore(getProjectUserPath(projectPath, 'shadow')),
-    accountPool: poolHandles
-  }),
+  deps: (projectPath) => {
+    const isolation = resolveProjectIsolationContext(projectPath, { isolated: isProjectIsolated(projectPath) })
+    const projectTmpDir = isolation.isolated ? resolveProjectTmpDir(projectPath, isolation) : undefined
+    return {
+      startAgent: ({ cli, ...options }) => {
+        const tool = getToolById(cli)
+        if (!tool) return failedRun('not_installed', `CLI "${cli}" is not registered in AIDE`)
+        const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
+        if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
+        if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
+        // CLIs without a structured-output mode take the answer as a tool call (see ResultTool).
+        const channel = tool.headless?.resultTool && options.outputSchema ? pipelineServer.openResultChannel(options.cwd, options.outputSchema) : null
+        if (!channel) return startHeadless(tool, { ...options, isolation })
+        const run = startHeadless(tool, { ...options, isolation, resultTool: channel })
+        return { result: run.result.finally(() => channel.close()), cancel: () => run.cancel() }
+      },
+      runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }) =>
+        runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (line) => onOutput(line + '\n'), onStderr: onOutput }),
+      git: {
+        workingDiff: (target) => workingDiff(target, projectTmpDir ? { tmpDir: projectTmpDir } : undefined),
+        stagedDiff,
+        status,
+        stagedRecordPaths,
+        headSha,
+        commitIndex,
+        checkRepos
+      },
+      shadow: new ShadowStore(getProjectUserPath(projectPath, 'shadow'), undefined, projectTmpDir),
+      accountPool: poolHandles
+    }
+  },
   gitSetup: (projectPath) => resolveGitSetup(projectPath)
 })
 
@@ -131,6 +162,7 @@ export const peerStore = new PeerStore(() => join(app.getPath('userData'), REMOT
 export const agentMessaging = new AgentMessagingService({
   managers: () => ptyRegistry.values(),
   agentsEnabled: (projectPath) => projectFeatures(projectPath).agents,
+  isProjectIsolated,
   runtimeDir,
   localPort: () => pipelineServer.getPort(),
   peerStore
@@ -148,10 +180,18 @@ export const subagents = new SubagentService(
   (cli, options) => {
     const tool = getToolById(cli)
     if (!tool?.headless) return failedRun('not_installed', `CLI "${cli}" does not support headless runs`)
+    const isolation = resolveProjectIsolationContext(options.cwd, { isolated: isProjectIsolated(options.cwd) })
+    const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
+    if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
     if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
-    return startHeadless(tool, { ...options, env: { AIDE_TAB_ID: undefined } })
+    return startHeadless(tool, { ...options, isolation, env: { AIDE_TAB_ID: undefined } })
   },
-  (error, id) => logEvent('subagent-error', { id, message: error instanceof Error ? error.message : String(error) }, 'warn')
+  (error, id) => logEvent('subagent-error', { id, message: error instanceof Error ? error.message : String(error) }, 'warn'),
+  (projectPath, cli) => {
+    const tool = getToolById(cli)
+    if (!tool) return { allowed: true }
+    return assertToolAllowedInProject(tool, isProjectIsolated(projectPath))
+  }
 )
 
 const subagentUiListeners = new Set<(projectPath: string, state: TabSubagentsState) => void>()
@@ -227,7 +267,7 @@ export async function startPipelineServer(): Promise<void> {
         aideVersion: app.getVersion(),
         launcherPath,
         manager: pipelineManager,
-        enabledClis: () => activeHeadlessTools().map((tool) => ({ id: tool.id, name: tool.name })),
+        enabledClis: () => activeHeadlessToolsForProject(projectPath).map((tool) => ({ id: tool.id, name: tool.name })),
         authoringGuide,
         smoke: (proj, machineId, pingAgents, options) =>
           smokeTestMachine(pipelineManager, proj, machineId, pingAgents, { isEnabled: isCliEnabled, signal: options?.signal }),
@@ -257,7 +297,7 @@ export async function startPipelineServer(): Promise<void> {
             mgr.getProjectPath() === proj && mgr.getTabs().some((tab) => tab.tabId === tabId)
           ),
           installedClis: async () => {
-            const candidates = activeHeadlessTools()
+            const candidates = activeHeadlessToolsForProject(projectPath)
             const installed = await Promise.allSettled(candidates.map(async (tool) =>
               await tool.isInstalled()
                 ? [{
@@ -270,7 +310,12 @@ export async function startPipelineServer(): Promise<void> {
             ))
             return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
           },
-          enabledClis: () => activeHeadlessTools().map((tool) => tool.id)
+          enabledClis: () => activeHeadlessToolsForProject(projectPath).map((tool) => tool.id),
+          checkCliAllowed: (proj, cli) => {
+            const tool = getToolById(cli)
+            if (!tool) return { allowed: true }
+            return assertToolAllowedInProject(tool, isProjectIsolated(proj))
+          }
         },
         apps: {
           list: (proj, tabId) => appEndpoints.listApps(proj, tabId),
@@ -366,9 +411,13 @@ export async function stopPipelineServer(): Promise<void> {
   await pipelineServer.stop()
 }
 
-/** Wire a newly opened project: discovery file, run notifications to its window. */
-export function attachPipelineProject(projectPath: string, win: BrowserWindow): () => void {
-  pipelineServer.registerProject(projectPath)
+/** Wire a newly opened project: discovery file (standard only), run notifications to its window. */
+export function attachPipelineProject(
+  projectPath: string,
+  win: BrowserWindow,
+  isolationCtx?: ProjectIsolationContext | null
+): () => void {
+  pipelineServer.registerProject(projectPath, { isolated: Boolean(isolationCtx?.isolated) })
   const detachHighlight = fileTreeHighlightService.attachProject(projectPath, win)
   const send = (channel: string, payload: unknown): void => { if (!win.isDestroyed()) win.webContents.send(channel, payload) }
   const unsubscribe = pipelineView.subscribe(projectPath, {

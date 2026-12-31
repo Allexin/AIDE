@@ -4,6 +4,7 @@ import { dirname, join } from 'path'
 import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import type { UsageInfo } from './types'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { cliLog } from './cliLogger'
 import { getToolConfig } from '../../config/appConfig'
 import {
@@ -246,8 +247,8 @@ async function fetchLiveCodexUsage(
   }
 }
 
-function currentAccountKey(): string | undefined {
-  const auth = loadJsonFile(join(CODEX_HOME, 'auth.json'))
+function currentAccountKey(codexHome: string = CODEX_HOME): string | undefined {
+  const auth = loadJsonFile(join(codexHome, 'auth.json'))
   if (!auth) return undefined
   return (
     getNestedString(auth, ['tokens', 'account_id']) ??
@@ -258,47 +259,47 @@ function currentAccountKey(): string | undefined {
   )
 }
 
-function readCache(maxAgeMs: number, accountKey?: string): UsageSnapshot | null {
-  const cache = loadJsonFile(CACHE_PATH) as UsageSnapshot | null
+function readCache(maxAgeMs: number, accountKey?: string, cachePath: string = CACHE_PATH): UsageSnapshot | null {
+  const cache = loadJsonFile(cachePath) as UsageSnapshot | null
   if (!cache?.rateLimits || !cache.fetchedAt) return null
   if (accountKey && cache.accountKey && cache.accountKey !== accountKey) return null
   if (Date.now() - cache.fetchedAt > maxAgeMs) return null
   return cache
 }
 
-function writeCache(snapshot: UsageSnapshot): void {
+function writeCache(snapshot: UsageSnapshot, cachePath: string = CACHE_PATH): void {
   try {
-    mkdirSync(dirname(CACHE_PATH), { recursive: true })
-    const tmp = `${CACHE_PATH}.tmp`
+    mkdirSync(dirname(cachePath), { recursive: true })
+    const tmp = `${cachePath}.tmp`
     writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8')
-    renameSync(tmp, CACHE_PATH)
+    renameSync(tmp, cachePath)
   } catch (e) {
     cliLog(LOG_CH, `[usage] failed to write cache: ${e}`)
   }
 }
 
-function acquireLock(): number | null {
+function acquireLock(lockPath: string = LOCK_PATH): number | null {
   try {
-    mkdirSync(dirname(LOCK_PATH), { recursive: true })
-    const fd = openSync(LOCK_PATH, 'wx')
+    mkdirSync(dirname(lockPath), { recursive: true })
+    const fd = openSync(lockPath, 'wx')
     writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf-8')
     return fd
   } catch {
     try {
-      const age = Date.now() - statSync(LOCK_PATH).mtimeMs
+      const age = Date.now() - statSync(lockPath).mtimeMs
       if (age > LOCK_STALE_MS) {
-        unlinkSync(LOCK_PATH)
-        return acquireLock()
+        unlinkSync(lockPath)
+        return acquireLock(lockPath)
       }
     } catch {}
     return null
   }
 }
 
-function releaseLock(fd: number | null): void {
+function releaseLock(fd: number | null, lockPath: string = LOCK_PATH): void {
   if (fd === null) return
   try { closeSync(fd) } catch {}
-  try { unlinkSync(LOCK_PATH) } catch {}
+  try { unlinkSync(lockPath) } catch {}
 }
 
 function collectJsonlFiles(dir: string): string[] {
@@ -382,8 +383,8 @@ function parseSnapshotLine(line: string, filePath: string, sourceMtime: number, 
   }
 }
 
-function scanLatestSnapshot(accountKey?: string): UsageSnapshot | null {
-  const files = collectJsonlFiles(SESSIONS_ROOT)
+function scanLatestSnapshot(accountKey?: string, sessionsRoot: string = SESSIONS_ROOT): UsageSnapshot | null {
+  const files = collectJsonlFiles(sessionsRoot)
     .map((filePath) => {
       try {
         return { filePath, mtime: statSync(filePath).mtimeMs }
@@ -484,46 +485,60 @@ function usageFromSnapshot(snapshot: UsageSnapshot): UsageInfo | null {
   }
 }
 
-export async function getCodexUsageInfo(cacheMaxAgeMs = DEFAULT_SHARED_CACHE_MAX_AGE_MS): Promise<UsageInfo | null> {
-  const activeAccountId = getActiveAccount('codex')
-  const shared = activeAccountId
-    ? getSubscriptionUsageCache('codex', activeAccountId)
-    : null
-  if (shared && Date.now() - shared.fetchedAtMs < cacheMaxAgeMs) {
-    const usage = usageFromSharedCache(shared.payload, shared.fetchedAtMs)
-    if (usage) return usage
-    cliLog(LOG_CH, '[usage] shared SQLite cache has no recognized five-hour or weekly window')
+export async function getCodexUsageInfo(
+  cacheMaxAgeMs = DEFAULT_SHARED_CACHE_MAX_AGE_MS,
+  isolation?: ProjectIsolationContext | null
+): Promise<UsageInfo | null> {
+  const isolated = Boolean(isolation?.isolated)
+  const codexHome = isolated && isolation?.homeDir ? join(isolation.homeDir, '.codex') : CODEX_HOME
+  const sessionsRoot = join(codexHome, 'sessions')
+  const cachePath =
+    isolated && isolation?.usageCacheDir
+      ? join(isolation.usageCacheDir, 'codex-usage.json')
+      : CACHE_PATH
+  const lockPath = `${cachePath}.lock`
+
+  if (!isolated) {
+    const activeAccountId = getActiveAccount('codex')
+    const shared = activeAccountId
+      ? getSubscriptionUsageCache('codex', activeAccountId)
+      : null
+    if (shared && Date.now() - shared.fetchedAtMs < cacheMaxAgeMs) {
+      const usage = usageFromSharedCache(shared.payload, shared.fetchedAtMs)
+      if (usage) return usage
+      cliLog(LOG_CH, '[usage] shared SQLite cache has no recognized five-hour or weekly window')
+    }
+
+    if (activeAccountId) {
+      const live = await fetchLiveCodexUsage(activeAccountId, shared)
+      if (live) return live
+    }
   }
 
-  if (activeAccountId) {
-    const live = await fetchLiveCodexUsage(activeAccountId, shared)
-    if (live) return live
-  }
+  const accountKey = currentAccountKey(codexHome)
 
-  const accountKey = currentAccountKey()
-
-  const fresh = readCache(CACHE_MAX_AGE_MS, accountKey)
+  const fresh = readCache(CACHE_MAX_AGE_MS, accountKey, cachePath)
   if (fresh) return usageFromSnapshot(fresh)
 
-  const lockFd = acquireLock()
+  const lockFd = acquireLock(lockPath)
   if (lockFd === null) {
-    const stale = readCache(STALE_CACHE_MAX_AGE_MS, accountKey)
+    const stale = readCache(STALE_CACHE_MAX_AGE_MS, accountKey, cachePath)
     return stale ? usageFromSnapshot(stale) : null
   }
 
   try {
-    const refreshedByOther = readCache(CACHE_MAX_AGE_MS, accountKey)
+    const refreshedByOther = readCache(CACHE_MAX_AGE_MS, accountKey, cachePath)
     if (refreshedByOther) return usageFromSnapshot(refreshedByOther)
 
-    const snapshot = scanLatestSnapshot(accountKey)
+    const snapshot = scanLatestSnapshot(accountKey, sessionsRoot)
     if (!snapshot) {
-      const stale = readCache(STALE_CACHE_MAX_AGE_MS, accountKey)
+      const stale = readCache(STALE_CACHE_MAX_AGE_MS, accountKey, cachePath)
       return stale ? usageFromSnapshot(stale) : null
     }
 
-    writeCache(snapshot)
+    writeCache(snapshot, cachePath)
     return usageFromSnapshot(snapshot)
   } finally {
-    releaseLock(lockFd)
+    releaseLock(lockFd, lockPath)
   }
 }

@@ -3,29 +3,31 @@ import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
 import { appIconPath } from '../platform'
-import type { SavedSessionEntry } from '../config/appState'
+import {
+  buildStartupPickerToolsAndSavedCandidates,
+  selectStartupPickerChoice,
+  type BuildStartupPickerOptions,
+  type StartupPickerCandidate,
+  type StartupPickerSelection,
+  type StartupPickerToolOption
+} from './startupPickerLogic'
 
-export interface StartupPickerCandidate extends SavedSessionEntry {
-  key: string
-  firstMessage: string
-  mtime: number
-  toolName: string
-  available: boolean
-  unavailableReason?: string
+export {
+  buildStartupPickerToolsAndSavedCandidates,
+  selectStartupPickerChoice,
+  type BuildStartupPickerOptions,
+  type StartupPickerCandidate,
+  type StartupPickerSelection,
+  type StartupPickerToolOption
 }
 
 export interface StartupPickerContext {
   editorWin: BrowserWindow
   projectPath: string
   candidates: StartupPickerCandidate[]
-  tools: Array<{ id: string; name: string }>
+  tools: StartupPickerToolOption[]
   defaultToolId: string
   initialSessionKey: string | null
-}
-
-export interface StartupPickerSelection {
-  sessions: SavedSessionEntry[]
-  newToolId: string
 }
 
 interface PendingStartupPicker {
@@ -48,16 +50,10 @@ export function resolveStartupPicker(
   const pending = pendingPickers.get(win)
   if (!pending || pending.resolved) return
 
-  const selected = new Set(selectedKeys)
-  const sessions = pending.context.candidates
-    .filter((candidate) => candidate.available && selected.has(candidate.key) && candidate.sessionId)
-    .map(({ sessionId, title, toolId }) => ({ sessionId, title, toolId }))
-  const newToolId = pending.context.tools.some((tool) => tool.id === requestedToolId)
-    ? requestedToolId
-    : pending.context.defaultToolId
+  const selection = selectStartupPickerChoice(pending.context, selectedKeys, requestedToolId)
 
   pending.resolved = true
-  pending.resolve({ sessions, newToolId })
+  pending.resolve(selection)
   if (!win.isDestroyed()) win.close()
 }
 

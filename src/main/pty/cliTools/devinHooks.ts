@@ -1,8 +1,9 @@
-import { app } from 'electron'
 import { join } from 'path'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { cliLog } from './cliLogger'
 import { buildHookPostCommand, type BuildHookPostCommandOptions } from './hookTransport'
+import { launchFilesDir } from './launchFiles'
 
 /**
  * Devin hook wiring for a single PTY tab.
@@ -25,13 +26,15 @@ const LOG_CH = 'Devin'
 // cheap belt-and-suspenders refresh at each turn boundary.
 const BINDING_EVENTS = ['SessionStart', 'Stop'] as const
 
-function hooksDir(): string {
-  return join(app.getPath('userData'), 'aide-hooks')
+const writtenConfigByTab = new Map<string, string>()
+
+function hooksDir(isolation?: ProjectIsolationContext | null): string {
+  return launchFilesDir(isolation)
 }
 
-function configPath(tabId: string): string {
+function configPath(tabId: string, isolation?: ProjectIsolationContext | null): string {
   const safe = tabId.replace(/[^a-zA-Z0-9_-]/g, '_')
-  return join(hooksDir(), `devin-${safe}.json`)
+  return join(hooksDir(isolation), `devin-${safe}.json`)
 }
 
 /** Build the per-tab Devin hook entries using the shared POST transport. */
@@ -98,7 +101,12 @@ function stripJsonComments(src: string): string {
  * when the user's own config exists but cannot be parsed (safer to skip hook
  * wiring than to silently drop their user-level settings via --config).
  */
-export function writeTabHookConfig(tabId: string, port: number, token: string): string | null {
+export function writeTabHookConfig(
+  tabId: string,
+  port: number,
+  token: string,
+  isolation?: ProjectIsolationContext | null
+): string | null {
   const ourHooks = buildDevinHookEntries(tabId, port, token)
 
   let root: Record<string, unknown> = {}
@@ -120,17 +128,20 @@ export function writeTabHookConfig(tabId: string, port: number, token: string): 
   }
   root.hooks = merged
 
-  const dir = hooksDir()
+  const dir = hooksDir(isolation)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-  const path = configPath(tabId)
+  const path = configPath(tabId, isolation)
   writeFileSync(path, JSON.stringify(root, null, 2), 'utf-8')
+  writtenConfigByTab.set(tabId, path)
   return path
 }
 
 /** Delete a tab's config file when the tab closes. */
 export function cleanupTabHookConfig(tabId: string): void {
+  const path = writtenConfigByTab.get(tabId) ?? configPath(tabId)
+  writtenConfigByTab.delete(tabId)
   try {
-    rmSync(configPath(tabId), { force: true })
+    rmSync(path, { force: true })
   } catch {
     // best-effort
   }

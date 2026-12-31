@@ -3,6 +3,7 @@ import type { CliTool } from './types'
 export const plainShellTool: CliTool = {
   id: 'plain-shell',
   name: 'Terminal',
+  supportsIsolation: true,
 
   async isInstalled(): Promise<boolean> {
     return true

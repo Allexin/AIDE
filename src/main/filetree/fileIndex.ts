@@ -3,6 +3,7 @@ import { Worker } from 'worker_threads'
 import { join } from 'path'
 import { addFsChangeObserver } from './watcher'
 import { logEvent } from '../diagnostics'
+import { readProjectIsolationFlag, redactProjectPathForDiagnostics } from '../config/projectIsolation'
 
 interface IndexedFile {
   name: string
@@ -83,16 +84,21 @@ function buildIndex(projectPath: string): void {
   index.building = true
   index.dirty = false
 
+  const diagProjectPath = redactProjectPathForDiagnostics(
+    projectPath,
+    readProjectIsolationFlag(projectPath)
+  )
+
   let worker: Worker
   try {
     worker = new Worker(join(__dirname, 'fileIndexWorker.js'), { workerData: { projectPath } })
   } catch (err) {
     index.building = false
-    logEvent('index-rebuild-failed', { projectPath, message: (err as Error)?.message ?? String(err) }, 'warn')
+    logEvent('index-rebuild-failed', { projectPath: diagProjectPath, message: (err as Error)?.message ?? String(err) }, 'warn')
     return
   }
   index.worker = worker
-  logEvent('index-rebuild-start', { projectPath, generation })
+  logEvent('index-rebuild-start', { projectPath: diagProjectPath, generation })
 
   /** Runs exactly once per build, whatever the outcome, to release the guard. */
   const settle = (): void => {
@@ -112,7 +118,7 @@ function buildIndex(projectPath: string): void {
     const stale = !current || current.generation !== generation
     logEvent(
       'index-rebuild-done',
-      { projectPath, generation, files: paths.length, elapsedMs, discarded: stale },
+      { projectPath: diagProjectPath, generation, files: paths.length, elapsedMs, discarded: stale },
       stale ? 'warn' : 'info'
     )
     if (stale) return
@@ -127,7 +133,7 @@ function buildIndex(projectPath: string): void {
   })
 
   worker.once('error', (err) => {
-    logEvent('index-rebuild-failed', { projectPath, generation, message: err?.message ?? String(err) }, 'warn')
+    logEvent('index-rebuild-failed', { projectPath: diagProjectPath, generation, message: err?.message ?? String(err) }, 'warn')
     settle()
   })
   worker.once('exit', (code) => {

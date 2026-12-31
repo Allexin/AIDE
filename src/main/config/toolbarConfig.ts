@@ -27,6 +27,8 @@ export interface ToolbarButton {
   cwd?: string
   autoClear?: boolean
   sound?: boolean
+  /** In Isolated projects, opt out of `isolated-home` and run with the host user's normal profile (default: `false`). */
+  useHostProfile?: boolean
   channels?: {
     stdout?: ToolbarChannel
     stderr?: ToolbarChannel

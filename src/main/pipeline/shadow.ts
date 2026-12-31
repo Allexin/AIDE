@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { lstat, rm } from 'fs/promises'
-import { tmpdir } from 'os'
 import { join } from 'path'
+import { resolveProjectTmpDir } from '../config/projectIsolation'
 import { AIDE_RECORD_DIRS, MAX_UNTRACKED_DIFF_BYTES, aideRecordDirWithin, git, kindOf, prefixArgs, prefixRenameLines, type FileChange } from './git'
 import type { GitSetup } from './gitConfig'
 
@@ -73,7 +73,7 @@ export function shadowScopes(setup: GitSetup, projectPath: string): ShadowScope[
 }
 
 /** One command's worth of what is needed to talk to a scope's private git dir. */
-interface ScopeGit { gitDir: string; scope: ShadowScope; deadline: number }
+interface ScopeGit { gitDir: string; scope: ShadowScope; deadline: number; tmpDir: string }
 
 /** What a work tree holds beyond the scope's last snapshot. */
 interface WorkTreeState {
@@ -159,7 +159,8 @@ async function addAll(ctx: ScopeGit, state: WorkTreeState, env?: NodeJS.ProcessE
 
 /** `read` with a temporary copy of the shadow's index that holds the current work tree. */
 async function withWorkIndex<T>(ctx: ScopeGit, state: WorkTreeState, read: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
-  const temp = join(tmpdir(), `aide-shadow-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  mkdirSync(ctx.tmpDir, { recursive: true })
+  const temp = join(ctx.tmpDir, `aide-shadow-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
   const index = join(ctx.gitDir, 'index')
   try {
     if (existsSync(index)) {
@@ -222,10 +223,15 @@ function parseNameStatus(output: string): Array<{ path: string; code: string }> 
 }
 
 export class ShadowStore {
-  constructor(private readonly root: string, private readonly maxFiles = MAX_SHADOW_FILES) {}
+  constructor(
+    private readonly root: string,
+    private readonly maxFiles = MAX_SHADOW_FILES,
+    private readonly tmpDirOverride?: string
+  ) {}
 
   private context(target: ShadowTarget, scope: ShadowScope, deadline: number): ScopeGit {
-    return { gitDir: join(this.root, target.runId, `${scope.id}.git`), scope, deadline }
+    const tmpDir = this.tmpDirOverride ?? resolveProjectTmpDir(target.projectPath)
+    return { gitDir: join(this.root, target.runId, `${scope.id}.git`), scope, deadline, tmpDir }
   }
 
   /**

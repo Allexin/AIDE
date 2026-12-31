@@ -7,7 +7,7 @@ import { spawn } from 'child_process'
 import { getMediaKind, isBinaryMediaKind, type GalleryMode } from '../../shared/mediaTypes'
 import { getAssociatedApps, openFileWithApp } from '../shell/associatedApps'
 import { openTerminalTarget } from '../shell/openTerminalTarget'
-import { removeRecentProject, getAppState, loadOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
+import { removeRecentProject, getAppState, loadProjectOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
 import { getAppConfig, getTerminalFontConfig, getToolConfig, sanitizeSkillsConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
 import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, SkillsConfig, TerminalConfig, UpdatesConfig } from '../config/appConfig'
 import type { SettingsField } from '../../shared/settingsTypes'
@@ -37,7 +37,8 @@ import {
   type ToolbarItem
 } from '../config/toolbarConfig'
 import { getWindowIsolationContext, openProjectAndTrack } from '../windows/editor'
-import { readProjectIsolationFlag } from '../config/projectIsolation'
+import { buildSettingsAskAiTools, executeAskAiRemote } from './askAiRemote'
+import { readProjectIsolationFlag, resolveProjectIsolationContext, type ProjectIsolationContext } from '../config/projectIsolation'
 import { featureBusy, memoryService, peerStore, pipelineView, planService, subagents } from '../pipeline'
 import { parseMemoryApplyOps } from '../pipeline/mcp/memoryTools'
 import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
@@ -50,7 +51,7 @@ import { runGitStatus } from '../filetree/gitStatus'
 import { searchProjectFileIndex } from '../filetree/fileIndex'
 import { startNativeDrag } from '../filetree/nativeDrag'
 import { ptyRegistry, pickerEditorMap, offerRestartAfterAccountChange } from '../pty/registry'
-import { getRegisteredTools, getToolById, getDefaultTool, orderToolsWithDefault } from '../pty/cliTools/registry'
+import { assertToolAllowedInProject, getRegisteredTools, getToolById, getDefaultTool, orderToolsWithDefault } from '../pty/cliTools/registry'
 import {
   listAccounts,
   listAccountInfos,
@@ -66,6 +67,7 @@ import { cliLog, initCliLogger } from '../pty/cliTools/cliLogger'
 import { createSessionPickerWindow } from '../windows/sessionPicker'
 import { createHistoryViewerWindow, historyViewerDataMap } from '../windows/historyViewer'
 import {
+  buildStartupPickerToolsAndSavedCandidates,
   createStartupPickerWindow,
   getStartupPickerContext,
   resolveStartupPicker,
@@ -442,7 +444,9 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     }
 
     const startupOptions = ptyMgr.consumeStartupOptions()
-    const useGlobalProjectState = ptyMgr.isGlobalProjectStateEnabled()
+    const restoreEnabled = ptyMgr.isGlobalProjectStateEnabled()
+    const isolationCtx = ptyMgr.getIsolationContext()
+    const isolated = isolationCtx.isolated
     const activatedTools = getActivatedTools()
     if (activatedTools.length === 0 && !startupOptions.toolId) {
       const { openCliToolsWindow } = await import('../windows/cliTools')
@@ -457,48 +461,33 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
 
     const activated = getActivatedTools()
     const globalDefaultId = getDefaultToolId()
-    const registered = orderToolsWithDefault(getRegisteredTools(), globalDefaultId)
-    const selectableTools = registered
-      .filter((tool) => activated.includes(tool.id) || tool.id === startupOptions.toolId)
-      .map((tool) => ({ id: tool.id, name: tool.name }))
-    if (selectableTools.length === 0) {
-      const fallback = getDefaultTool(activated, globalDefaultId)
-      selectableTools.push({ id: fallback.id, name: fallback.name })
-    }
-
-    const requestedToolId = startupOptions.toolId ?? globalDefaultId ?? undefined
-    const defaultToolId = selectableTools.some((tool) => tool.id === requestedToolId)
-      ? requestedToolId!
-      : selectableTools[0].id
-
-    const saved = projectPath && useGlobalProjectState && !startupOptions.noRestore
-      ? loadOpenSessions(projectPath)
+    const saved = projectPath && restoreEnabled && !startupOptions.noRestore
+      ? loadProjectOpenSessions(projectPath, isolationCtx)
       : null
     const savedTabs = saved?.tabs
       .map((entry) => ({ ...entry, toolId: entry.toolId ?? 'claude-code' }))
       .filter((entry) => !!entry.sessionId) ?? []
+    const { tools: selectableTools, defaultToolId, savedCandidates } =
+      buildStartupPickerToolsAndSavedCandidates({
+        registeredTools: getRegisteredTools(),
+        activatedTools: activated,
+        globalDefaultId,
+        startupToolId: startupOptions.toolId,
+        isolated,
+        savedTabs,
+        resolveToolById: getToolById
+      })
     let candidates: StartupPickerCandidate[]
 
     if (savedTabs.length > 0) {
-      candidates = savedTabs.map((entry, index) => {
-        const tool = getToolById(entry.toolId)
-        const available = !!tool && (tool.id === 'plain-shell' || activated.includes(tool.id))
-        return {
-          ...entry,
-          key: `saved:${index}`,
-          firstMessage: '',
-          mtime: 0,
-          toolName: tool?.name ?? entry.toolId,
-          available,
-          unavailableReason: available ? undefined : 'CLI is not active'
-        }
-      })
+      candidates = savedCandidates
     } else {
       const scanned = await Promise.all(activated.map(async (toolId) => {
         const tool = getToolById(toolId)
         if (!tool) return []
+        if (!assertToolAllowedInProject(tool, isolated).allowed) return []
         try {
-          const sessions = await tool.scanSessions(projectPath)
+          const sessions = await tool.scanSessions(projectPath, isolationCtx)
           return sessions.map((session) => ({
             sessionId: session.sessionId,
             title: session.slug,
@@ -552,8 +541,9 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     if (!context || !candidate?.sessionId || !candidate.available) return []
     const tool = getToolById(candidate.toolId)
     if (!tool?.getSessionHistory) return []
+    const isolationCtx = getWindowIsolationContext(context.editorWin) ?? resolveProjectIsolationContext(context.projectPath)
     try {
-      return await tool.getSessionHistory(context.projectPath, candidate.sessionId)
+      return await tool.getSessionHistory(context.projectPath, candidate.sessionId, isolationCtx)
     } catch {
       return []
     }
@@ -720,9 +710,33 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   })
 
   // ── CLI tools: list registered tools ──────────────────────────────────────────
-  ipcMain.handle('cli-tools:list', () =>
-    orderToolsWithDefault(getRegisteredTools(), getDefaultToolId()).map((t) => ({ id: t.id, name: t.name }))
-  )
+  const senderIsolation = (sender: Electron.WebContents): ProjectIsolationContext | null => {
+    const win = BrowserWindow.fromWebContents(sender)
+    if (!win) return null
+    const direct = getWindowIsolationContext(win)
+    if (direct) return direct
+    const linkedEditor = pickerEditorMap.get(win)
+    if (linkedEditor) return getWindowIsolationContext(linkedEditor)
+    const parent = win.getParentWindow()
+    if (parent) return getWindowIsolationContext(parent)
+    return null
+  }
+
+  ipcMain.handle('cli-tools:list', (event) => {
+    const isolated = Boolean(senderIsolation(event.sender)?.isolated)
+    return orderToolsWithDefault(getRegisteredTools(), getDefaultToolId()).map((t) => {
+      const check = assertToolAllowedInProject(t, isolated)
+      return {
+        id: t.id,
+        name: t.name,
+        supportsIsolation: t.supportsIsolation !== false,
+        ...(t.supportsIsolation === false
+          ? { isolationUnsupportedReason: t.isolationUnsupportedReason ?? `${t.name} is not supported in Isolated projects.` }
+          : {}),
+        ...(!check.allowed ? { disabledInProject: true, disabledReason: check.reason } : {})
+      }
+    })
+  })
 
   // ── CLI tools: get activated list ─────────────────────────────────────────────
   ipcMain.handle('cli-tools:get-activated', () => getActivatedTools())
@@ -862,7 +876,8 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const tool = getToolById(toolId)
     if (!tool?.getSessionHistory) return
 
-    const entries = await tool.getSessionHistory(projectPath, sessionId)
+    const isolationCtx = getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
+    const entries = await tool.getSessionHistory(projectPath, sessionId, isolationCtx)
     createHistoryViewerWindow({
       projectPath,
       sessionId,
@@ -891,13 +906,15 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     if (!projectPath) return { sessions: [], openTabs, total: 0 }
 
     const activated = getActivatedTools()
+    const isolationCtx = getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
     const allSessions: Array<{ sessionId: string; summary: string; firstMessage: string; title: string; mtime: number; toolId: string }> = []
 
     for (const toolId of activated) {
       const tool = getToolById(toolId)
       if (!tool) continue
+      if (!assertToolAllowedInProject(tool, isolationCtx.isolated).allowed) continue
       try {
-        const toolSessions = await tool.scanSessions(projectPath)
+        const toolSessions = await tool.scanSessions(projectPath, isolationCtx)
         for (const s of toolSessions) {
           allSessions.push({
             sessionId: s.sessionId,
@@ -933,8 +950,9 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
 
     const tool = getToolById(toolId)
     if (!tool?.getSessionPreview) return []
+    const isolationCtx = getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
 
-    return tool.getSessionPreview(projectPath, sessionId)
+    return tool.getSessionPreview(projectPath, sessionId, isolationCtx)
   })
 
   // ── Session picker: open history viewer window ───────────────────────────────
@@ -954,7 +972,8 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const tool = getToolById(toolId)
     if (!tool?.getSessionHistory) return
 
-    const entries = await tool.getSessionHistory(projectPath, sessionId)
+    const isolationCtx = getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
+    const entries = await tool.getSessionHistory(projectPath, sessionId, isolationCtx)
     createHistoryViewerWindow({
       projectPath,
       sessionId,
@@ -1138,7 +1157,7 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
         const items = readToolbarButtons(projectPath)
         const button = items.find((b): b is ToolbarButton => !('type' in b) && b.id === buttonId)
         if (!button) return { success: false, error: 'Button not found' }
-        spawnButtonProcess(senderWin, button, projectPath)
+        spawnButtonProcess(senderWin, button, projectPath, getWindowIsolationContext(senderWin))
         return { success: true }
       }
     }
@@ -1164,7 +1183,7 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       if (win === senderWin) {
         const items = readToolbarButtons(projectPath)
         const button = items.find((b): b is ToolbarButton => !('type' in b) && b.id === buttonId)
-        if (button) spawnButtonProcess(senderWin, button, projectPath)
+        if (button) spawnButtonProcess(senderWin, button, projectPath, getWindowIsolationContext(senderWin))
         break
       }
     }
@@ -1348,8 +1367,9 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const tool = getToolById(toolId)
     if (!tool?.getUsageInfo) return null
     const editorWindow = BrowserWindow.fromWebContents(event.sender)
+    const isolationCtx = editorWindow ? getWindowIsolationContext(editorWindow) : null
     const cacheMaxAgeMs = editorWindow?.isFocused() ? 5 * 60_000 : 20 * 60_000
-    return tool.getUsageInfo(cacheMaxAgeMs)
+    return tool.getUsageInfo(cacheMaxAgeMs, isolationCtx ?? undefined)
   })
 
   // ── Context insert: get text to insert for a file path ───────────────────
@@ -1534,8 +1554,9 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       if (conflict) return { conflict }
     }
 
+    const isolationCtx = senderIsolation(event.sender) ?? undefined
     try {
-      await tool.importCredentials(stored.credentials)
+      await tool.importCredentials(stored.credentials, isolationCtx)
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) }
     }
@@ -1753,21 +1774,35 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.handle('remote-peers:revoke-inbound', (_event, input: unknown) => remotePeersIpc.revokeInbound(input))
   ipcMain.handle('remote-peers:ping', (_event, input: unknown) => remotePeersIpc.ping(input))
 
-  ipcMain.handle('settings:get-activated-tools', () => {
-    const activated = getActivatedTools()
-    return orderToolsWithDefault(getRegisteredTools(), getDefaultToolId())
-      .filter((t) => activated.includes(t.id))
-      .map((t) => ({ id: t.id, name: t.name }))
+  const findAskAiTargetWindow = (sender: Electron.WebContents): [BrowserWindow, import('../pty/ptyManager').PtyManager] | null => {
+    const parent = BrowserWindow.fromWebContents(sender)?.getParentWindow()
+    if (parent && !parent.isDestroyed()) {
+      const parentMgr = ptyRegistry.get(parent)
+      if (parentMgr) return [parent, parentMgr]
+    }
+    const entry = [...ptyRegistry.entries()].find(([win]) => !win.isDestroyed())
+    return entry ?? null
+  }
+
+  ipcMain.handle('settings:get-activated-tools', (event) => {
+    const target = findAskAiTargetWindow(event.sender)
+    const isolated = Boolean(target?.[1].isIsolated())
+    return buildSettingsAskAiTools(getRegisteredTools(), getActivatedTools(), getDefaultToolId(), isolated)
   })
 
-  ipcMain.handle('settings:ask-ai-remote', async (_event, toolId: string) => {
-    // Find first available editor window with a PTY manager
-    const entry = [...ptyRegistry.entries()].find(([win]) => !win.isDestroyed())
+  ipcMain.handle('settings:ask-ai-remote', async (event, toolId: string) => {
+    const entry = findAskAiTargetWindow(event.sender)
     if (!entry) return
     const [win, ptyMgr] = entry
     const prompt = `I need help setting up secure internet access to AIDE (a desktop app I use). AIDE has a remote access feature that works on the local network automatically on port 3847 — I need it accessible from outside my home network. I am an end user and do not have access to AIDE source code. Here are the options I know of: (1) Cloudflare Tunnel — run "cloudflared tunnel --url localhost:3847", gives a public HTTPS URL, no VPS needed, but may be blocked by some ISPs/firewalls; (2) Tailscale — mesh VPN, install on PC and phone, gives a private IP, no public URL, requires app on every device; (3) SSH Reverse Tunnel through your own VPS — ssh -N -R forwards port 3847, set up nginx + HTTPS on VPS, works through most firewalls, requires a Linux VPS; (4) NAT Port Forwarding — open port 3847 on your home router and forward it to your PC, simplest if you have router access, requires knowing your home IP; (5) Static IP — if your ISP provides a static public IP, combine with port forwarding for a permanent address; (6) Dynamic DNS (DDNS) — if your home IP changes, use a DDNS service (e.g. DuckDNS, No-IP) to get a stable hostname that always points to your current IP, combine with port forwarding. Please clearly explain all these options covering ease of setup, security, reliability, cost, and requirements — then ask me which one fits my situation. Once I choose, give me step-by-step setup instructions for ${osDisplayName()}. After setup I will paste the external address into AIDE Settings → Remote Access → Remote host field.`
 
-    const tabInfo = await ptyMgr.createNewSessionWithPrompt(prompt, toolId, getActivatedTools())
+    const tabInfo = await executeAskAiRemote(
+      toolId,
+      prompt,
+      getActivatedTools(),
+      ptyMgr,
+      getToolById
+    )
     if (tabInfo) {
       win.webContents.send('terminal:new-tab', tabInfo)
       win.focus()
@@ -1790,7 +1825,7 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     if (!ptyMgr) return
 
     const activated = getActivatedTools()
-    const effectiveToolId = toolId ?? getDefaultToolId() ?? undefined
+    const effectiveToolId = toolId ?? (ptyMgr.isIsolated() ? undefined : (getDefaultToolId() ?? undefined))
     const tabInfo = await ptyMgr.createNewSessionTab(effectiveToolId, activated)
     editorWin.webContents.send('terminal:new-tab', tabInfo)
     pickerWin.close()

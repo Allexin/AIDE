@@ -7,7 +7,10 @@ const store = vi.hoisted(() => ({
   active: null as string | null,
   login: null as string | null,
   credentials: null as Record<string, unknown> | null,
-  imported: [] as Array<Record<string, unknown>>
+  imported: [] as Array<Record<string, unknown>>,
+  importIsolations: [] as unknown[],
+  exportIsolations: [] as unknown[],
+  loginIsolations: [] as unknown[]
 }))
 
 vi.mock('../config/accountStorage', () => ({
@@ -26,10 +29,17 @@ vi.mock('../config/accountStorage', () => ({
 
 vi.mock('../pty/cliTools/registry', () => ({
   getToolById: () => ({
-    getLoginIdentifier: async () => store.login,
-    exportCredentials: async () => store.credentials,
-    importCredentials: async (credentials: Record<string, unknown>) => {
+    getLoginIdentifier: async (isolation?: unknown) => {
+      store.loginIsolations.push(isolation)
+      return store.login
+    },
+    exportCredentials: async (isolation?: unknown) => {
+      store.exportIsolations.push(isolation)
+      return store.credentials
+    },
+    importCredentials: async (credentials: Record<string, unknown>, isolation?: unknown) => {
       store.imported.push(credentials)
+      store.importIsolations.push(isolation)
       store.credentials = credentials
       store.login = String(credentials.login)
     }
@@ -37,6 +47,7 @@ vi.mock('../pty/cliTools/registry', () => ({
 }))
 
 import { currentAccount, loadSavedAccount } from './accountSwitch'
+import { resolveProjectIsolationContext } from '../config/projectIsolation'
 
 const account = (id: string): Stored => ({
   id, name: id.toUpperCase(), identifier: `${id}@example.com`, savedAt: '2026-10-01T00:00:00Z',
@@ -46,6 +57,9 @@ const account = (id: string): Stored => ({
 beforeEach(() => {
   store.accounts = [account('a'), account('b')]
   store.imported = []
+  store.importIsolations = []
+  store.exportIsolations = []
+  store.loginIsolations = []
 })
 
 describe('account switching without a user', () => {
@@ -84,5 +98,17 @@ describe('account switching without a user', () => {
     store.credentials = { login: 'a@example.com', token: 'a-rotated' }
     expect(await loadSavedAccount('codex', 'a')).toBe(true)
     expect(store.accounts[1]).toMatchObject({ identifier: 'b@example.com', credentials: { token: 'b-saved' }, revision: 0 })
+  })
+
+  it('forwards project isolation context to export/login/importCredentials during loadSavedAccount', async () => {
+    store.active = 'a'
+    store.login = 'a@example.com'
+    store.credentials = { login: 'a@example.com', token: 'a-current' }
+    const isolation = resolveProjectIsolationContext('/isolated/proj', { isolated: true })
+
+    expect(await loadSavedAccount('opencode', 'b', isolation)).toBe(true)
+    expect(store.exportIsolations).toEqual([isolation])
+    expect(store.loginIsolations).toEqual([isolation])
+    expect(store.importIsolations).toEqual([isolation])
   })
 })

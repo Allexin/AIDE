@@ -271,7 +271,7 @@ export const devinTool: CliTool = {
     // hook server — deterministic tab -> sessionId binding, even when several
     // Devin tabs are spawned at once (lock-file scanning can't order those).
     try {
-      const path = writeTabHookConfig(ctx.tabId, ctx.hook.port, ctx.hook.token)
+      const path = writeTabHookConfig(ctx.tabId, ctx.hook.port, ctx.hook.token, ctx.isolation)
       return path ? { args: ` --config ${shellLiteral(path)}` } : {}
     } catch (err) {
       cliLog(LOG_CH, `[hooks] failed to write hook config for ${ctx.tabId}: ${err}`)

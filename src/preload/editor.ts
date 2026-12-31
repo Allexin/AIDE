@@ -69,6 +69,9 @@ interface ToolbarButton {
   tooltip: string
   command: string
   cwd?: string
+  autoClear?: boolean
+  sound?: boolean
+  useHostProfile?: boolean
   channels?: {
     stdout?: { name: string; attention?: boolean }
     stderr?: { name: string; attention?: boolean }
@@ -188,7 +191,7 @@ export interface EditorAPI {
   onToolbarConfigUpdated: (cb: (buttons: ToolbarItem[]) => void) => () => void
 
   // CLI tools
-  getCliTools: () => Promise<{ id: string; name: string }[]>
+  getCliTools: () => Promise<import('../shared/cliToolSelection').CliToolOptionItem[]>
   getActivatedTools: () => Promise<string[]>
   getDefaultToolId: () => Promise<string | null>
 

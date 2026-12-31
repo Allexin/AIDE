@@ -488,7 +488,7 @@ function PresetDialog({
 
   useEffect(() => {
     window.editorApi.getCliTools().then((tools) => {
-      setCliTools(tools)
+      setCliTools(tools.filter((t) => !t.disabledInProject))
     })
   }, [])
 

@@ -17,6 +17,7 @@ export interface LatestScanRunner<T> {
 export interface CliToolOption {
   id: string
   name: string
+  disabledInProject?: boolean
 }
 
 export function shouldShowStaleSkillsSensor(result: SkillsScanResult | null): boolean {
@@ -150,7 +151,7 @@ export function resolveReviewCliTools(
   defaultToolId: string | null
 ): { tools: CliToolOption[]; defaultIndex: number } {
   const activatedSet = new Set(activatedIds)
-  const tools = allTools.filter((tool) => activatedSet.has(tool.id))
+  const tools = allTools.filter((tool) => activatedSet.has(tool.id) && !tool.disabledInProject)
   if (tools.length === 0) return { tools: [], defaultIndex: 0 }
 
   if (defaultToolId) {

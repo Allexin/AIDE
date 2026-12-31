@@ -123,7 +123,7 @@ export interface SettingsAPI {
   removeOutboundPeer: (id: string) => Promise<RemotePeerActionResult>
   revokeInboundPeer: (id: string) => Promise<RemotePeerActionResult>
   pingRemotePeer: (id: string) => Promise<RemotePeerPingResult>
-  getActivatedTools: () => Promise<{ id: string; name: string }[]>
+  getActivatedTools: () => Promise<import('../shared/cliToolSelection').CliToolOptionItem[]>
   askAiAboutRemote: (toolId: string) => Promise<void>
   getFeatures: () => Promise<FeatureSettings>
   /** Null when saved; the reason when refused (nothing is written then). */

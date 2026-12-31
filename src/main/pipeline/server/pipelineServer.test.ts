@@ -6,6 +6,7 @@ import { join, resolve } from 'path'
 import { tmpdir } from 'os'
 import { createInterface } from 'readline'
 import { PipelineServer } from './pipelineServer'
+import { listProjectRuntimes } from './runtimeFiles'
 import { CODEX_SESSION_CONTEXT_TOOL, buildPipelineTools, filterToolsByScope } from '../mcp/tools'
 import { orchestrators } from '../orchestrators'
 import { pipelineEvents } from '../events'
@@ -804,6 +805,32 @@ describe('pipeline server + stdio shim', () => {
       }
       expect(orchBuf).not.toContain('sub-once')
       tabActivity.forget('tab-split-1')
+    })
+
+    it('excludes isolated projects from global runtime/projects/ discovery while keeping intra-project HTTP MCP working', async () => {
+      const isolatedProject = join(root, 'isolated-project')
+      mkdirSync(isolatedProject, { recursive: true })
+      server.registerProject(isolatedProject, { isolated: true })
+
+      // Standard project has a discovery file, isolated project does NOT.
+      const runtimes = listProjectRuntimes(runtimeDir, () => true)
+      expect(runtimes.some((r) => r.projectPath === project)).toBe(true)
+      expect(runtimes.some((r) => r.projectPath === isolatedProject)).toBe(false)
+
+      // Intra-project Streamable HTTP MCP still works for the isolated project's own tabs.
+      const ep = server.mcpEndpoint(isolatedProject, 'tab-iso-1', 'core')!
+      expect(ep).not.toBeNull()
+      const initRes = await fetch(ep.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...ep.headers, ...ep.tabHeaders },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } })
+      })
+      expect(initRes.status).toBe(200)
+      const initBody = await initRes.json() as { result?: { serverInfo?: { name?: string } } }
+      expect(initBody.result?.serverInfo?.name).toBe('aide')
+
+      server.unregisterProject(isolatedProject)
+      tabActivity.forget('tab-iso-1')
     })
   })
 })

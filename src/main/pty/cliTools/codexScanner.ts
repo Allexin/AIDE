@@ -5,7 +5,12 @@ import { homedir } from 'os'
 import { join } from 'path'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { codexToolView } from './toolViews'
-import { getCachedMeta, setCachedMeta, pruneCache } from './sessionMetaCache'
+import { getCachedMeta, setCachedMeta, pruneCache, resolveSessionMetaCachePath } from './sessionMetaCache'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { normalizePathForCompare } from '../../platform'
 
 export interface CodexDiskSession {
@@ -27,7 +32,10 @@ interface CodexContentPart {
   text?: string
 }
 
-export function getCodexSessionsRoot(): string {
+export function getCodexSessionsRoot(isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.homeDir) {
+    return join(isolation.homeDir, '.codex', 'sessions')
+  }
   return join(homedir(), '.codex', 'sessions')
 }
 
@@ -194,14 +202,43 @@ export interface CodexSessionRef {
   mtime: number
 }
 
+function resolveEffectiveCodexIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
 /**
  * List the sessions belonging to a project, newest first, without reading any
  * transcript body. This is the cheap half of a scan.
  */
-export async function listCodexSessionRefs(projectPath: string): Promise<CodexSessionRef[]> {
-  const files = collectJsonlFiles(getCodexSessionsRoot())
+export async function listCodexSessionRefs(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null,
+  sessionsRootOverride?: string
+): Promise<CodexSessionRef[]> {
+  const effectiveIsolation = resolveEffectiveCodexIsolation(projectPath, isolation)
+  const isolated = Boolean(effectiveIsolation?.isolated)
+  const sessionsRoot = sessionsRootOverride ?? getCodexSessionsRoot(effectiveIsolation)
+  const files = collectJsonlFiles(sessionsRoot)
   const refs: CodexSessionRef[] = []
   const seen = new Set<string>()
+  const cacheFilePath = resolveSessionMetaCachePath(projectPath, effectiveIsolation)
+  const cwdIsolatedMemo = new Map<string, boolean>()
+  const isCwdIsolated = (cwd: string): boolean => {
+    if (!cwd) return false
+    const cachedFlag = cwdIsolatedMemo.get(cwd)
+    if (cachedFlag !== undefined) return cachedFlag
+    const flag = readProjectIsolationFlag(cwd)
+    cwdIsolatedMemo.set(cwd, flag)
+    return flag
+  }
 
   for (const filePath of files) {
     let fileStat: import('fs').Stats
@@ -210,14 +247,17 @@ export async function listCodexSessionRefs(projectPath: string): Promise<CodexSe
     } catch {
       continue
     }
-    seen.add(filePath)
 
     // A file already in the cache and unchanged costs nothing beyond the stat
     // above — no read at all. Only genuinely new or rewritten transcripts are
     // opened, which is what keeps this bounded as sessions accumulate.
     let meta: Pick<CodexDiskSession, 'sessionId' | 'cwd'> | null = null
-    const cached = getCachedMeta(CACHE_NS, filePath, fileStat.mtimeMs, fileStat.size)
+    const cached = getCachedMeta(CACHE_NS, filePath, fileStat.mtimeMs, fileStat.size, cacheFilePath)
     if (cached?.sessionId && cached.cwd !== undefined) {
+      if (!isolated && cached.cwd && isCwdIsolated(cached.cwd)) {
+        continue
+      }
+      seen.add(filePath)
       meta = { sessionId: cached.sessionId, cwd: cached.cwd }
     } else {
       let head = ''
@@ -227,19 +267,32 @@ export async function listCodexSessionRefs(projectPath: string): Promise<CodexSe
         continue
       }
       meta = parseSessionMetadata(head.split('\n').filter((l) => l.trim()), filePath)
+      // Never persist an isolated project's path into the global session-meta-cache.json
+      // during a Standard project scan (REQ-9).
+      if (!isolated && meta?.cwd && isCwdIsolated(meta.cwd)) {
+        continue
+      }
+      seen.add(filePath)
       // Negative results are cached too, otherwise an unparseable transcript is
       // re-read on every single scan forever.
-      setCachedMeta(CACHE_NS, filePath, fileStat.mtimeMs, fileStat.size, {
-        sessionId: meta?.sessionId ?? '',
-        cwd: meta?.cwd ?? ''
-      })
+      setCachedMeta(
+        CACHE_NS,
+        filePath,
+        fileStat.mtimeMs,
+        fileStat.size,
+        {
+          sessionId: meta?.sessionId ?? '',
+          cwd: meta?.cwd ?? ''
+        },
+        cacheFilePath
+      )
     }
 
     if (!meta?.sessionId || !meta.cwd || !isSameProject(projectPath, meta.cwd)) continue
     refs.push({ sessionId: meta.sessionId, filePath, cwd: meta.cwd, mtime: fileStat.mtimeMs })
   }
 
-  pruneCache(CACHE_NS, seen)
+  pruneCache(CACHE_NS, seen, undefined, cacheFilePath)
   return refs.sort((a, b) => b.mtime - a.mtime)
 }
 
@@ -287,21 +340,32 @@ export async function describeCodexSessions(refs: CodexSessionRef[]): Promise<Co
 export async function scanCodexSessionsPaged(
   projectPath: string,
   offset: number,
-  limit: number
+  limit: number,
+  isolation?: ProjectIsolationContext | null
 ): Promise<{ sessions: CodexDiskSession[]; total: number }> {
-  const refs = await listCodexSessionRefs(projectPath)
+  const refs = await listCodexSessionRefs(projectPath, isolation)
   const page = refs.slice(offset, offset + limit)
   return { sessions: await describeCodexSessions(page), total: refs.length }
 }
 
-export async function scanCodexSessions(projectPath: string): Promise<CodexDiskSession[]> {
-  const refs = await listCodexSessionRefs(projectPath)
+export async function scanCodexSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null,
+  sessionsRootOverride?: string
+): Promise<CodexDiskSession[]> {
+  const refs = await listCodexSessionRefs(projectPath, isolation, sessionsRootOverride)
   return describeCodexSessions(refs)
 }
 
-export function scanCodexSessionIdsSync(projectPath: string): Set<string> {
+export function scanCodexSessionIdsSync(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null,
+  sessionsRootOverride?: string
+): Set<string> {
+  const effectiveIsolation = resolveEffectiveCodexIsolation(projectPath, isolation)
+  const sessionsRoot = sessionsRootOverride ?? getCodexSessionsRoot(effectiveIsolation)
   const ids = new Set<string>()
-  for (const filePath of collectJsonlFiles(getCodexSessionsRoot())) {
+  for (const filePath of collectJsonlFiles(sessionsRoot)) {
     let fd: number
     try {
       fd = openSync(filePath, 'r')
@@ -322,14 +386,23 @@ export function scanCodexSessionIdsSync(projectPath: string): Set<string> {
   return ids
 }
 
-export async function findCodexSessionFile(projectPath: string, sessionId: string): Promise<string | null> {
+export async function findCodexSessionFile(
+  projectPath: string,
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<string | null> {
   // Refs carry the session id, so no transcript body needs reading to locate one.
-  const refs = await listCodexSessionRefs(projectPath)
+  const refs = await listCodexSessionRefs(projectPath, isolation)
   return refs.find((ref) => ref.sessionId === sessionId)?.filePath ?? null
 }
 
-export function findCodexSessionFileSync(projectPath: string, sessionId: string): string | null {
-  for (const filePath of collectJsonlFiles(getCodexSessionsRoot())) {
+export function findCodexSessionFileSync(
+  projectPath: string,
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): string | null {
+  const effectiveIsolation = resolveEffectiveCodexIsolation(projectPath, isolation)
+  for (const filePath of collectJsonlFiles(getCodexSessionsRoot(effectiveIsolation))) {
     // Only the head is needed: `session_meta` is the first record. This used to
     // read every transcript in full, synchronously, on the main thread.
     let fd: number
@@ -571,18 +644,45 @@ export function watchCodexSessionFile(
   }
 }
 
+export interface WatchCodexSessionsOptions {
+  sessionsRootOverride?: string
+  pollIntervalMs?: number
+  debounceMs?: number
+}
+
 export function watchCodexSessions(
   projectPath: string,
   knownIds: Set<string>,
-  onNew: (session: CodexDiskSession) => void
+  onNew: (session: CodexDiskSession) => void,
+  isolation?: ProjectIsolationContext | null,
+  options?: WatchCodexSessionsOptions
 ): () => void {
+  const effectiveIsolation = resolveEffectiveCodexIsolation(projectPath, isolation)
+  const sessionsRoot = options?.sessionsRootOverride ?? getCodexSessionsRoot(effectiveIsolation)
+  const pollMs = options?.pollIntervalMs ?? 2000
+  const debounceMs = options?.debounceMs ?? 500
   let stopped = false
   let watcher: FSWatcher | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
+  const scheduleCheck = () => {
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => { void checkForNew() }, debounceMs)
+  }
+
+  const ensureWatcher = () => {
+    if (watcher || stopped || !existsSync(sessionsRoot)) return
+    try {
+      watcher = watch(sessionsRoot, { recursive: true }, scheduleCheck)
+    } catch {
+      watcher = null
+    }
+  }
+
   const checkForNew = async () => {
     if (stopped) return
-    const sessions = await scanCodexSessions(projectPath)
+    ensureWatcher()
+    const sessions = await scanCodexSessions(projectPath, effectiveIsolation, sessionsRoot)
     for (const session of sessions) {
       if (knownIds.has(session.sessionId)) continue
       knownIds.add(session.sessionId)
@@ -590,20 +690,9 @@ export function watchCodexSessions(
     }
   }
 
-  const scheduleCheck = () => {
-    if (debounceTimer) clearTimeout(debounceTimer)
-    debounceTimer = setTimeout(() => { void checkForNew() }, 500)
-  }
+  ensureWatcher()
 
-  if (existsSync(getCodexSessionsRoot())) {
-    try {
-      watcher = watch(getCodexSessionsRoot(), { recursive: true }, scheduleCheck)
-    } catch {
-      watcher = null
-    }
-  }
-
-  const pollInterval = setInterval(scheduleCheck, 2000)
+  const pollInterval = setInterval(scheduleCheck, pollMs)
 
   return () => {
     stopped = true
