@@ -17,8 +17,6 @@ import { PipelineViewService } from './viewService'
 import { sharedPipelinesDir } from './engine/library'
 import { getProjectUserPath } from '../config/projectUserData'
 import {
-  readProjectIsolationFlag,
-  resolveProjectIsolationContext,
   resolveProjectTmpDir,
   type ProjectIsolationContext
 } from '../config/projectIsolation'
@@ -37,7 +35,11 @@ import { MemoryService } from './memory/memoryService'
 import { LESSONS_FILE } from '../../shared/pipelineMemory'
 import { tabCacheTtl } from './promptCache'
 import { smokeTestMachine } from './smoke'
-import { ptyRegistry } from '../pty/registry'
+import {
+  findPtyManagerByProjectPath,
+  ptyRegistry,
+  resolveProjectIsolationFromRegistry
+} from '../pty/registry'
 import { tabActivity } from '../pty/tabActivity'
 import { AgentMessagingService } from '../agents/agentMessaging'
 import { SubagentService, type SubagentOwner } from '../agents/subagents'
@@ -66,9 +68,7 @@ function activeHeadlessTools() {
 }
 
 function isProjectIsolated(projectPath: string): boolean {
-  const mgr = findPtyManager(projectPath)
-  if (mgr) return mgr.isIsolated()
-  return readProjectIsolationFlag(projectPath)
+  return resolveProjectIsolationFromRegistry(projectPath).isolated
 }
 
 function activeHeadlessToolsForProject(projectPath: string) {
@@ -90,7 +90,7 @@ export const pipelineManager = new PipelineManager({
   headlessClis: () => getRegisteredTools().filter((tool) => tool.headless).map((tool) => tool.id),
   enabledHeadlessClis: () => activeHeadlessTools().map((tool) => tool.id),
   deps: (projectPath) => {
-    const isolation = resolveProjectIsolationContext(projectPath, { isolated: isProjectIsolated(projectPath) })
+    const isolation = resolveProjectIsolationFromRegistry(projectPath)
     const projectTmpDir = isolation.isolated ? resolveProjectTmpDir(projectPath, isolation) : undefined
     return {
       startAgent: ({ cli, ...options }) => {
@@ -117,7 +117,7 @@ export const pipelineManager = new PipelineManager({
         checkRepos
       },
       shadow: new ShadowStore(getProjectUserPath(projectPath, 'shadow'), undefined, projectTmpDir),
-      accountPool: poolHandles
+      accountPool: (cli) => poolHandles(cli, isolation)
     }
   },
   gitSetup: (projectPath) => resolveGitSetup(projectPath)
@@ -133,7 +133,14 @@ export const planService = new PlanService(pipelineManager, {
   commitsSince,
   // Plans run through pipelines: with pipelines off the autopilot cannot start (§10 of the tracker implementation doc).
   runRefusal: (projectPath) => projectFeatures(projectPath).pipelines ? null : PLAN_RUN_OFF_TEXT,
-  accountSnapshot: (cli) => readAccountSnapshot(cli, currentAccount, lastAccountSwitch)
+  accountSnapshot: (cli, projectPath) => {
+    const isolation = resolveProjectIsolationFromRegistry(projectPath)
+    return readAccountSnapshot(
+      cli,
+      (c) => currentAccount(c, isolation),
+      (c) => lastAccountSwitch(c, isolation)
+    )
+  }
 })
 
 /** Project lessons and Curator proposals; MCP memory_* tools and the Pipeline tab Lessons view work through this. */
@@ -180,7 +187,7 @@ export const subagents = new SubagentService(
   (cli, options) => {
     const tool = getToolById(cli)
     if (!tool?.headless) return failedRun('not_installed', `CLI "${cli}" does not support headless runs`)
-    const isolation = resolveProjectIsolationContext(options.cwd, { isolated: isProjectIsolated(options.cwd) })
+    const isolation = resolveProjectIsolationFromRegistry(options.cwd)
     const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
     if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
     if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
@@ -198,24 +205,17 @@ const subagentUiListeners = new Set<(projectPath: string, state: TabSubagentsSta
 const forgetSubagents = (tabId: string): void => subagents.forgetTab(tabId)
 const onSubagentTabActivity = (tabId: string): void => subagents.onTabInputChanged(tabId)
 
-function findPtyManager(projectPath: string) {
-  for (const mgr of ptyRegistry.values()) {
-    if (mgr.getProjectPath() === projectPath) return mgr
-  }
-  return null
-}
-
 subagents.setNotificationHooks({
   notifyMcp: (owner: SubagentOwner, method, params) => {
     pipelineServer.sendMcpNotification(owner.projectPath, owner.tabId, method, params)
   },
   isTabReady: (owner: SubagentOwner) => {
-    const mgr = findPtyManager(owner.projectPath)
+    const mgr = findPtyManagerByProjectPath(owner.projectPath)
     return Boolean(mgr?.isTabReady(owner.tabId))
   },
   hasUserDraft: (tabId: string) => tabActivity.hasUserDraft(tabId),
   submitToTab: async (owner: SubagentOwner, text: string) => {
-    const mgr = findPtyManager(owner.projectPath)
+    const mgr = findPtyManagerByProjectPath(owner.projectPath)
     if (!mgr) return false
     return mgr.submitText(owner.tabId, text)
   },
@@ -334,7 +334,7 @@ export async function startPipelineServer(): Promise<void> {
         send: (req) => agentMessaging.deliverLocal(req)
       },
       resolveTabBySession: (projectPath, sessionId) => {
-        const mgr = findPtyManager(projectPath)
+        const mgr = findPtyManagerByProjectPath(projectPath)
         const tab = mgr?.getTabs().find((t) => t.sessionId === sessionId)
         return tab?.tabId ?? null
       },

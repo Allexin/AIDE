@@ -74,8 +74,8 @@ export interface PlanEnvironment {
   runRefusal?(projectPath: string): string | null
   /** Whether a CLI adapter's headless resume semantics are verified for persistent Orchestrator shifts. */
   supportsPersistentCli?(cli: string): boolean
-  /** Current account identity and switch generation for a CLI, used to detect cross-project account switches. */
-  accountSnapshot?(cli: string): Promise<AccountSnapshot>
+  /** Current account identity and switch generation for a CLI in `projectPath`, used to detect account switches within that scope. */
+  accountSnapshot?(cli: string, projectPath: string): Promise<AccountSnapshot>
 }
 
 export { DEFAULT_PERSISTENT_MAX_TURNS, DEFAULT_PERSISTENT_IDLE_TTL_MIN }
@@ -1152,7 +1152,7 @@ export class PlanService extends EventEmitter {
     const configHash = orchestratorConfigHash(config)
     const specHash = planSpecHash(projectPath, plan.spec)
     const goalHash = planGoalHash(plan.goal)
-    const preAccount = this.env.accountSnapshot ? await this.env.accountSnapshot(config.cli) : null
+    const preAccount = this.env.accountSnapshot ? await this.env.accountSnapshot(config.cli, projectPath) : null
     if (!this.isSlotCurrent(projectPath, slot)) return null
 
     let auto = store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)
@@ -1437,7 +1437,7 @@ export class PlanService extends EventEmitter {
         if (currentTask && (currentTask.phase ?? null) !== state.shift.phase) return { resetReason: 'phase_changed', account: null }
       } catch { /* ignore unreadable plan; caller handles staleness */ }
       if (this.env.accountSnapshot) {
-        const snap = await this.env.accountSnapshot(activeConfig.cli)
+        const snap = await this.env.accountSnapshot(activeConfig.cli, projectPath)
         if (!this.isSlotCurrent(projectPath, slot)) return { cancelled: true }
         const pre = state.preAccount
         if (!pre || !pre.reliable || !snap.reliable) return { resetReason: 'account_unreliable', account: snap }
@@ -1475,7 +1475,7 @@ export class PlanService extends EventEmitter {
       const prevCli = activeConfig.cli
       const freshAccount = knownAccount !== undefined && currentConfig.cli === prevCli
         ? knownAccount
-        : (this.env.accountSnapshot ? await this.env.accountSnapshot(currentConfig.cli) : null)
+        : (this.env.accountSnapshot ? await this.env.accountSnapshot(currentConfig.cli, projectPath) : null)
       if (!this.isSlotCurrent(projectPath, slot)) {
         this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
         return null
@@ -1633,7 +1633,7 @@ export class PlanService extends EventEmitter {
     if (persistent) {
       let accountDrifted: string | null = null
       if (this.env.accountSnapshot) {
-        const postAccount = await this.env.accountSnapshot(activeConfig.cli)
+        const postAccount = await this.env.accountSnapshot(activeConfig.cli, projectPath)
         if (!this.isSlotCurrent(projectPath, slot)) {
           this.invalidateShiftOnDisk(store, planId, 'cancelled', number)
           return null

@@ -1,5 +1,13 @@
 import { getToolById } from '../pty/cliTools/registry'
-import { clearAccountExhausted, getActiveAccount, listAccounts, setActiveAccount, updateAccount } from '../config/accountStorage'
+import {
+  accountScopeFromIsolation,
+  accountScopeKey,
+  clearAccountExhausted,
+  getActiveAccount,
+  listAccounts,
+  setActiveAccount,
+  updateAccount
+} from '../config/accountStorage'
 import type { ProjectIsolationContext } from '../config/projectIsolation'
 
 /**
@@ -11,11 +19,22 @@ import type { ProjectIsolationContext } from '../config/projectIsolation'
  * and the account that hit a limit is found by the login itself.
  */
 
-/** When each CLI's account last changed through AIDE; a limit hit by a step started earlier belongs to the previous account. */
+/** When each CLI's account last changed through AIDE in a scope; a limit hit by a step started earlier belongs to the previous account. */
 const switchedAt = new Map<string, number>()
 
-export function lastAccountSwitch(toolId: string): number | undefined {
-  return switchedAt.get(toolId)
+function switchKey(toolId: string, isolation?: ProjectIsolationContext | null): string {
+  return `${accountScopeKey(accountScopeFromIsolation(isolation))}\0${toolId}`
+}
+
+function effectiveIsolation(isolation?: ProjectIsolationContext | null): ProjectIsolationContext | undefined {
+  return isolation?.isolated ? isolation : undefined
+}
+
+export function lastAccountSwitch(
+  toolId: string,
+  isolation?: ProjectIsolationContext | null
+): number | undefined {
+  return switchedAt.get(switchKey(toolId, isolation))
 }
 
 /**
@@ -24,15 +43,20 @@ export function lastAccountSwitch(toolId: string): number | undefined {
  * saved account, that one is recorded as active; null when the login is not a
  * saved account. Without a known login, the recorded active account.
  */
-export async function currentAccount(toolId: string): Promise<string | null> {
-  const activeId = getActiveAccount(toolId)
-  const identifier = await getToolById(toolId)?.getLoginIdentifier?.()
+export async function currentAccount(
+  toolId: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<string | null> {
+  const scope = accountScopeFromIsolation(isolation)
+  const iso = effectiveIsolation(isolation)
+  const activeId = getActiveAccount(toolId, scope)
+  const identifier = await getToolById(toolId)?.getLoginIdentifier?.(iso)
   if (!identifier) return activeId
-  const accounts = listAccounts(toolId)
+  const accounts = listAccounts(toolId, scope)
   if (accounts.find((account) => account.id === activeId)?.identifier === identifier) return activeId
   const match = accounts.find((account) => account.identifier === identifier)
   if (!match) return null
-  setActiveAccount(toolId, match.id)
+  setActiveAccount(toolId, match.id, scope)
   return match.id
 }
 
@@ -45,18 +69,20 @@ export async function saveActiveCredentials(
   toolId: string,
   isolation?: ProjectIsolationContext | null
 ): Promise<void> {
+  const scope = accountScopeFromIsolation(isolation)
+  const iso = effectiveIsolation(isolation)
   const tool = getToolById(toolId)
-  const activeId = getActiveAccount(toolId)
+  const activeId = getActiveAccount(toolId, scope)
   if (!activeId || !tool?.exportCredentials || !tool.getLoginIdentifier) return
   // The revision is read before the credentials, so a concurrent rotation wins over this snapshot.
-  const saved = listAccounts(toolId).find((account) => account.id === activeId)
+  const saved = listAccounts(toolId, scope).find((account) => account.id === activeId)
   if (!saved) return
   const [credentials, identifier] = await Promise.all([
-    tool.exportCredentials(isolation ?? undefined),
-    tool.getLoginIdentifier(isolation ?? undefined)
+    tool.exportCredentials(iso),
+    tool.getLoginIdentifier(iso)
   ])
   if (!credentials || identifier !== saved.identifier) return
-  updateAccount(toolId, activeId, identifier, credentials, saved.revision)
+  updateAccount(toolId, activeId, identifier, credentials, saved.revision, scope)
 }
 
 /** Put a saved account's credentials into the CLI and make it the active account. */
@@ -65,18 +91,25 @@ export async function loadSavedAccount(
   accountId: string,
   isolation?: ProjectIsolationContext | null
 ): Promise<boolean> {
+  const scope = accountScopeFromIsolation(isolation)
+  const iso = effectiveIsolation(isolation)
   const tool = getToolById(toolId)
-  const stored = listAccounts(toolId).find((account) => account.id === accountId)
+  const stored = listAccounts(toolId, scope).find((account) => account.id === accountId)
   if (!tool?.importCredentials || !stored) return false
   await saveActiveCredentials(toolId, isolation)
-  await tool.importCredentials(stored.credentials, isolation ?? undefined)
-  setActiveAccount(toolId, accountId)
-  switchedAt.set(toolId, Date.now())
+  await tool.importCredentials(stored.credentials, iso)
+  setActiveAccount(toolId, accountId, scope)
+  switchedAt.set(switchKey(toolId, isolation), Date.now())
   return true
 }
 
 /** A user loading an account by hand puts it back into the pool's rotation. */
-export function accountLoadedByUser(toolId: string, accountId: string): void {
-  clearAccountExhausted(toolId, accountId)
-  switchedAt.set(toolId, Date.now())
+export function accountLoadedByUser(
+  toolId: string,
+  accountId: string,
+  isolation?: ProjectIsolationContext | null
+): void {
+  const scope = accountScopeFromIsolation(isolation)
+  clearAccountExhausted(toolId, accountId, scope)
+  switchedAt.set(switchKey(toolId, isolation), Date.now())
 }

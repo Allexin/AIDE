@@ -69,7 +69,7 @@ async function pipelineAccounts(
   return Promise.all(ids.map(async (id): Promise<RemoteCliAccount> => {
     const tool = getToolById(id)
     const [account, usage] = await Promise.all([
-      currentAccountDisplay(id).catch(() => null),
+      currentAccountDisplay(id, isolation ?? undefined).catch(() => null),
       Promise.resolve(tool?.getUsageInfo?.(ACCOUNT_USAGE_MAX_AGE_MS, isolation ?? undefined) ?? null).catch(() => null)
     ])
     return {

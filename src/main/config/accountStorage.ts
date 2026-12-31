@@ -1,9 +1,32 @@
 import { app } from 'electron'
-import { existsSync, readFileSync, renameSync } from 'fs'
-import { join } from 'path'
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs'
+import { dirname, join } from 'path'
 import { randomUUID } from 'crypto'
+import { normalizePathForCompare } from '../platform'
+import type { ProjectIsolationContext } from './projectIsolation'
 
 type BetterSqlite3Database = import('better-sqlite3').Database
+
+/** Account storage scope: global `<userData>/aide-accounts.db`, or an isolated project's `aide-accounts.db`. */
+export type AccountScope = 'global' | ProjectIsolationContext
+
+/** Map an optional isolation context to its account storage scope (omitted / `isolated: false` -> `'global'`). */
+export function accountScopeFromIsolation(
+  isolation?: ProjectIsolationContext | null
+): AccountScope {
+  return isolation?.isolated ? isolation : 'global'
+}
+
+function projectScopeKey(projectPath: string): string {
+  return `project:${normalizePathForCompare(projectPath)}`
+}
+
+/** Stable map key for an account scope (`'global'` or `project:<normalizedPath>`). */
+export function accountScopeKey(scope?: AccountScope | null): string {
+  if (!scope || scope === 'global' || !scope.isolated) return 'global'
+  if (!scope.projectPath) throw new Error('Isolated account scope requires a non-empty projectPath')
+  return projectScopeKey(scope.projectPath)
+}
 
 /** Full account record stored on disk (credentials included). */
 export interface CliAccount {
@@ -60,11 +83,39 @@ type LegacyAccountsFile = Record<string, LegacyAccount[]>
 type LegacyActiveAccountsFile = Record<string, string | null>
 
 const MIGRATION_KEY = 'json_accounts_migrated_v1'
-let database: BetterSqlite3Database | null = null
 
-function db(): BetterSqlite3Database {
-  if (!database) throw new Error('Account storage is not initialized')
-  return database
+interface OpenAccountDatabase {
+  db: BetterSqlite3Database
+  dbPath: string
+}
+
+const databases = new Map<string, OpenAccountDatabase>()
+
+function db(scope: AccountScope = 'global'): BetterSqlite3Database {
+  const key = accountScopeKey(scope)
+  if (key === 'global') {
+    const entry = databases.get('global')
+    if (!entry) throw new Error('Account storage is not initialized')
+    return entry.db
+  }
+
+  const isolatedScope = scope as ProjectIsolationContext
+  if (!isolatedScope.accountsDbPath) {
+    throw new Error('Isolated account scope requires a non-empty accountsDbPath')
+  }
+  const existing = databases.get(key)
+  if (existing && existing.dbPath === isolatedScope.accountsDbPath) return existing.db
+  if (existing) {
+    databases.delete(key)
+    try {
+      existing.db.close()
+    } catch {
+      // Ignore close errors when replacing a stale handle for the same project key.
+    }
+  }
+  const handle = openAccountDatabase(isolatedScope.accountsDbPath)
+  databases.set(key, { db: handle, dbPath: isolatedScope.accountsDbPath })
+  return handle
 }
 
 function readLegacyJson<T>(path: string, fallback: T): T {
@@ -93,8 +144,11 @@ function moveLegacyFileToBackup(path: string): void {
   }
 }
 
-function migrateLegacyJson(accountsPath: string, activeAccountsPath: string): void {
-  const storage = db()
+function migrateLegacyJson(
+  storage: BetterSqlite3Database,
+  accountsPath: string,
+  activeAccountsPath: string
+): void {
   const migrated = storage.prepare('SELECT value FROM metadata WHERE key = ?').get(MIGRATION_KEY)
   if (migrated) return
 
@@ -139,15 +193,18 @@ function migrateLegacyJson(accountsPath: string, activeAccountsPath: string): vo
   moveLegacyFileToBackup(activeAccountsPath)
 }
 
-export function initAccountStorage(): void {
-  const userData = app.getPath('userData')
+function openAccountDatabase(
+  dbPath: string,
+  legacyMigration?: { accountsPath: string; activeAccountsPath: string }
+): BetterSqlite3Database {
+  mkdirSync(dirname(dbPath), { recursive: true })
   const Database = require('better-sqlite3') as typeof import('better-sqlite3')
-  database = new Database(join(userData, 'aide-accounts.db'))
-  database.pragma('journal_mode = WAL')
-  database.pragma('synchronous = NORMAL')
-  database.pragma('busy_timeout = 5000')
-  database.pragma('foreign_keys = ON')
-  database.exec(`
+  const handle = new Database(dbPath)
+  handle.pragma('journal_mode = WAL')
+  handle.pragma('synchronous = NORMAL')
+  handle.pragma('busy_timeout = 5000')
+  handle.pragma('foreign_keys = ON')
+  handle.exec(`
     CREATE TABLE IF NOT EXISTS metadata (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -184,16 +241,69 @@ export function initAccountStorage(): void {
       FOREIGN KEY (tool_id, account_id) REFERENCES accounts(tool_id, id) ON DELETE CASCADE
     );
   `)
-  migrateLegacyJson(
-    join(userData, 'aide-accounts.json'),
-    join(userData, 'aide-active-accounts.json')
-  )
-  addPoolColumns()
+  if (legacyMigration) {
+    migrateLegacyJson(handle, legacyMigration.accountsPath, legacyMigration.activeAccountsPath)
+  }
+  addPoolColumns(handle)
+  return handle
+}
+
+export function initAccountStorage(): void {
+  const userData = app.getPath('userData')
+  const dbPath = join(userData, 'aide-accounts.db')
+  const existing = databases.get('global')
+  if (existing) {
+    databases.delete('global')
+    try {
+      existing.db.close()
+    } catch {
+      // Ignore close errors when re-initializing global storage.
+    }
+  }
+  const handle = openAccountDatabase(dbPath, {
+    accountsPath: join(userData, 'aide-accounts.json'),
+    activeAccountsPath: join(userData, 'aide-active-accounts.json')
+  })
+  databases.set('global', { db: handle, dbPath })
+}
+
+/** Close and release the SQLite handle for an isolated project (e.g. window close or mode switch). */
+export function closeProjectAccountStorage(projectPath: string): void {
+  if (!projectPath) return
+  const key = projectScopeKey(projectPath)
+  const entry = databases.get(key)
+  if (!entry) return
+  databases.delete(key)
+  entry.db.close()
+}
+
+/** Close every open account database handle (global and isolated). */
+export function closeAllAccountStorages(): void {
+  for (const [key, entry] of databases) {
+    databases.delete(key)
+    try {
+      entry.db.close()
+    } catch {
+      // Ignore close errors during shutdown cleanup.
+    }
+  }
+}
+
+/**
+ * Close all open account databases at Electron's non-cancellable `will-quit`
+ * stage — never on `before-quit`, which still fires when a window's close prompt
+ * cancels Exit and the app continues running.
+ */
+export function registerAccountStorageShutdown(
+  lifecycle: Pick<NodeJS.EventEmitter, 'on'>
+): void {
+  lifecycle.on('will-quit', () => {
+    closeAllAccountStorages()
+  })
 }
 
 /** Account pool columns, added to databases created before the pool existed. */
-function addPoolColumns(): void {
-  const storage = db()
+function addPoolColumns(storage: BetterSqlite3Database): void {
   const columns = new Set((storage.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).map((c) => c.name))
   storage.transaction(() => {
     if (!columns.has('sort_order')) {
@@ -217,18 +327,18 @@ function accountFromRow(row: AccountRow): CliAccount {
   }
 }
 
-export function getActiveAccount(toolId: string): string | null {
-  const row = db().prepare('SELECT account_id FROM active_accounts WHERE tool_id = ?')
+export function getActiveAccount(toolId: string, scope: AccountScope = 'global'): string | null {
+  const row = db(scope).prepare('SELECT account_id FROM active_accounts WHERE tool_id = ?')
     .get(toolId) as { account_id: string } | undefined
   return row?.account_id ?? null
 }
 
-export function setActiveAccount(toolId: string, accountId: string | null): void {
+export function setActiveAccount(toolId: string, accountId: string | null, scope: AccountScope = 'global'): void {
   if (accountId === null) {
-    db().prepare('DELETE FROM active_accounts WHERE tool_id = ?').run(toolId)
+    db(scope).prepare('DELETE FROM active_accounts WHERE tool_id = ?').run(toolId)
     return
   }
-  db().prepare(`
+  db(scope).prepare(`
     INSERT INTO active_accounts (tool_id, account_id)
     VALUES (?, ?)
     ON CONFLICT(tool_id) DO UPDATE SET account_id = excluded.account_id
@@ -237,8 +347,8 @@ export function setActiveAccount(toolId: string, accountId: string | null): void
 
 const ACCOUNT_COLUMNS = 'id, name, identifier, saved_at, credentials_json, revision, in_pool, exhausted_at_ms, exhausted_until_ms'
 
-function accountRows(toolId: string): AccountRow[] {
-  return db().prepare(`
+function accountRows(toolId: string, scope: AccountScope = 'global'): AccountRow[] {
+  return db(scope).prepare(`
     SELECT ${ACCOUNT_COLUMNS}
     FROM accounts
     WHERE tool_id = ?
@@ -246,8 +356,8 @@ function accountRows(toolId: string): AccountRow[] {
   `).all(toolId) as AccountRow[]
 }
 
-export function listAccounts(toolId: string): CliAccount[] {
-  return accountRows(toolId).map(accountFromRow)
+export function listAccounts(toolId: string, scope: AccountScope = 'global'): CliAccount[] {
+  return accountRows(toolId, scope).map(accountFromRow)
 }
 
 /** Whether an exhausted mark still applies at `nowMs`: until its reset time, or indefinitely when that is unknown. */
@@ -270,20 +380,34 @@ function infoFromRow(row: AccountRow, nowMs: number): CliAccountInfo {
 }
 
 /** Return account list without credentials — safe for renderer. */
-export function listAccountInfos(toolId: string, nowMs: number = Date.now()): CliAccountInfo[] {
-  return accountRows(toolId).map((row) => infoFromRow(row, nowMs))
+export function listAccountInfos(
+  toolId: string,
+  nowMs: number = Date.now(),
+  scope: AccountScope = 'global'
+): CliAccountInfo[] {
+  return accountRows(toolId, scope).map((row) => infoFromRow(row, nowMs))
 }
 
 /** Check or uncheck an account for automatic switching in pipelines. */
-export function setAccountInPool(toolId: string, accountId: string, inPool: boolean): void {
-  db().prepare('UPDATE accounts SET in_pool = ? WHERE tool_id = ? AND id = ?').run(inPool ? 1 : 0, toolId, accountId)
+export function setAccountInPool(
+  toolId: string,
+  accountId: string,
+  inPool: boolean,
+  scope: AccountScope = 'global'
+): void {
+  db(scope).prepare('UPDATE accounts SET in_pool = ? WHERE tool_id = ? AND id = ?').run(inPool ? 1 : 0, toolId, accountId)
 }
 
 /** Move an account one place up (-1) or down (+1) in its tool's list — the pool's switching order. */
-export function moveAccount(toolId: string, accountId: string, delta: -1 | 1): void {
-  const storage = db()
+export function moveAccount(
+  toolId: string,
+  accountId: string,
+  delta: -1 | 1,
+  scope: AccountScope = 'global'
+): void {
+  const storage = db(scope)
   storage.transaction(() => {
-    const ids = accountRows(toolId).map((row) => row.id)
+    const ids = accountRows(toolId, scope).map((row) => row.id)
     const from = ids.indexOf(accountId)
     const to = from + delta
     if (from < 0 || to < 0 || to >= ids.length) return
@@ -294,13 +418,23 @@ export function moveAccount(toolId: string, accountId: string, delta: -1 | 1): v
 }
 
 /** Take an account out of the pool's rotation until `untilMs` (null: until it is cleared). */
-export function markAccountExhausted(toolId: string, accountId: string, untilMs: number | null, nowMs: number = Date.now()): void {
-  db().prepare('UPDATE accounts SET exhausted_at_ms = ?, exhausted_until_ms = ? WHERE tool_id = ? AND id = ?')
+export function markAccountExhausted(
+  toolId: string,
+  accountId: string,
+  untilMs: number | null,
+  nowMs: number = Date.now(),
+  scope: AccountScope = 'global'
+): void {
+  db(scope).prepare('UPDATE accounts SET exhausted_at_ms = ?, exhausted_until_ms = ? WHERE tool_id = ? AND id = ?')
     .run(nowMs, untilMs, toolId, accountId)
 }
 
-export function clearAccountExhausted(toolId: string, accountId: string): void {
-  db().prepare('UPDATE accounts SET exhausted_at_ms = NULL, exhausted_until_ms = NULL WHERE tool_id = ? AND id = ?')
+export function clearAccountExhausted(
+  toolId: string,
+  accountId: string,
+  scope: AccountScope = 'global'
+): void {
+  db(scope).prepare('UPDATE accounts SET exhausted_at_ms = NULL, exhausted_until_ms = NULL WHERE tool_id = ? AND id = ?')
     .run(toolId, accountId)
 }
 
@@ -308,7 +442,8 @@ export function saveAccount(
   toolId: string,
   name: string,
   identifier: string,
-  credentials: Record<string, unknown>
+  credentials: Record<string, unknown>,
+  scope: AccountScope = 'global'
 ): CliAccountInfo {
   const account: CliAccount = {
     id: randomUUID(),
@@ -318,7 +453,7 @@ export function saveAccount(
     credentials,
     revision: 0
   }
-  db().prepare(`
+  db(scope).prepare(`
     INSERT INTO accounts
       (tool_id, id, name, identifier, saved_at, credentials_json, revision, sort_order)
     VALUES (?, ?, ?, ?, ?, ?, ?,
@@ -336,10 +471,15 @@ export function saveAccount(
   return { id: account.id, name: account.name, identifier: account.identifier, savedAt: account.savedAt, inPool: false, exhausted: false, exhaustedUntil: null }
 }
 
-export function deleteAccount(toolId: string, accountId: string): void {
-  db().transaction(() => {
-    db().prepare('DELETE FROM accounts WHERE tool_id = ? AND id = ?').run(toolId, accountId)
-    db().prepare('DELETE FROM active_accounts WHERE tool_id = ? AND account_id = ?').run(toolId, accountId)
+export function deleteAccount(
+  toolId: string,
+  accountId: string,
+  scope: AccountScope = 'global'
+): void {
+  const storage = db(scope)
+  storage.transaction(() => {
+    storage.prepare('DELETE FROM accounts WHERE tool_id = ? AND id = ?').run(toolId, accountId)
+    storage.prepare('DELETE FROM active_accounts WHERE tool_id = ? AND account_id = ?').run(toolId, accountId)
   })()
 }
 
@@ -352,17 +492,19 @@ export function updateAccount(
   accountId: string,
   identifier: string,
   credentials: Record<string, unknown>,
-  expectedRevision: number
+  expectedRevision: number,
+  scope: AccountScope = 'global'
 ): CliAccountInfo | null {
+  const storage = db(scope)
   const savedAt = new Date().toISOString()
-  const result = db().prepare(`
+  const result = storage.prepare(`
     UPDATE accounts
     SET identifier = ?, credentials_json = ?, saved_at = ?, revision = revision + 1
     WHERE tool_id = ? AND id = ? AND revision = ?
   `).run(identifier, JSON.stringify(credentials), savedAt, toolId, accountId, expectedRevision)
   if (result.changes !== 1) return null
 
-  const row = db().prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE tool_id = ? AND id = ?`)
+  const row = storage.prepare(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE tool_id = ? AND id = ?`)
     .get(toolId, accountId) as AccountRow | undefined
   if (!row) return null
   return infoFromRow(row, Date.now())
@@ -370,9 +512,10 @@ export function updateAccount(
 
 export function getSubscriptionUsageCache(
   toolId: string,
-  accountId: string
+  accountId: string,
+  scope: AccountScope = 'global'
 ): SubscriptionUsageCache | null {
-  const row = db().prepare(`
+  const row = db(scope).prepare(`
     SELECT payload_json, fetched_at_ms, source
     FROM subscription_usage_cache
     WHERE tool_id = ? AND account_id = ?
@@ -396,9 +539,10 @@ export function setSubscriptionUsageCache(
   accountId: string,
   payload: Record<string, unknown>,
   fetchedAtMs: number,
-  source: string
+  source: string,
+  scope: AccountScope = 'global'
 ): void {
-  db().prepare(`
+  db(scope).prepare(`
     INSERT INTO subscription_usage_cache
       (tool_id, account_id, payload_json, fetched_at_ms, source)
     VALUES (?, ?, ?, ?, ?)
@@ -409,8 +553,12 @@ export function setSubscriptionUsageCache(
   `).run(toolId, accountId, JSON.stringify(payload), fetchedAtMs, source)
 }
 
-export function clearSubscriptionUsageCache(toolId: string, accountId: string): void {
-  db().prepare(`
+export function clearSubscriptionUsageCache(
+  toolId: string,
+  accountId: string,
+  scope: AccountScope = 'global'
+): void {
+  db(scope).prepare(`
     DELETE FROM subscription_usage_cache
     WHERE tool_id = ? AND account_id = ?
   `).run(toolId, accountId)
@@ -421,9 +569,10 @@ export function tryAcquireSubscriptionUsageRefresh(
   accountId: string,
   owner: string,
   nowMs: number,
-  leaseMs: number
+  leaseMs: number,
+  scope: AccountScope = 'global'
 ): boolean {
-  const result = db().prepare(`
+  const result = db(scope).prepare(`
     INSERT INTO subscription_usage_refresh_leases
       (tool_id, account_id, owner, lease_until_ms)
     VALUES (?, ?, ?, ?)
@@ -435,8 +584,13 @@ export function tryAcquireSubscriptionUsageRefresh(
   return result.changes === 1
 }
 
-export function releaseSubscriptionUsageRefresh(toolId: string, accountId: string, owner: string): void {
-  db().prepare(`
+export function releaseSubscriptionUsageRefresh(
+  toolId: string,
+  accountId: string,
+  owner: string,
+  scope: AccountScope = 'global'
+): void {
+  db(scope).prepare(`
     DELETE FROM subscription_usage_refresh_leases
     WHERE tool_id = ? AND account_id = ? AND owner = ?
   `).run(toolId, accountId, owner)

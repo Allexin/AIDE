@@ -30,8 +30,9 @@ step's session. When the CLI has checked accounts the event is `quiet` (engine d
 `accountPool` → `poolHandles`): it stays in the run's event log but does not wake
 the orchestrator's `pipeline_wait` or event stream, nor is it typed into its tab.
 The step's visit continues as the same record after the switch, and the limit
-error is cleared from it once the step gets through. The pool then, one CLI at a
-time:
+error is cleared from it once the step gets through. The pool queues switches
+one at a time per `(scope, CLI)` — Standard projects share the `'global'` queue
+for each CLI, while each isolated project has its own independent queue:
 
 1. Skips the switch when AIDE changed this CLI's account after the step started —
    the limit belongs to the previous account — and only resumes the run.
@@ -43,12 +44,24 @@ time:
 3. Loads the next checked account that is not exhausted. The current credentials
    are saved into the active account's record first, so a rotated token is kept —
    only when the login is that account's, so another login never overwrites it.
-4. Restarts the CLI's tabs in every window (the credentials are the CLI's, shared by
-   every session on the machine). An orchestrator in one of them is not told: its
-   cut-off `pipeline_wait` is replaced by the event messages AIDE types into an
-   idle tab that is not waiting (see `eventRelay.ts`).
-5. Records `account_switched` in the run (report, not the orchestrator feed), logs
-   to the Log Panel (`Accounts`) and the diagnostics trail, and resumes the run.
+4. Notifies (`accounts:changed`) and restarts the CLI's tabs only within the
+   matching scope when the CLI needs a restart for that scope:
+   - **Standard projects (`'global'` scope):** notifies and restarts only
+     non-isolated windows (never touching isolated projects).
+   - **Isolated projects:** notifies and restarts only that isolated project's
+     window (never touching Standard windows or other isolated projects). Isolated
+     Codex sessions always run with `--no-daemon`, so isolated Codex tabs are
+     restarted on switch even when the global `noDaemon` setting is off.
+   An orchestrator in a restarted tab is not told: its cut-off `pipeline_wait`
+   is replaced by the event messages AIDE types into an idle tab that is not
+   waiting (see `eventRelay.ts`).
+5. Records `account_switched` in the run (report, not the orchestrator feed),
+   logs to the Log Panel (`Accounts`) and the diagnostics trail, and resumes the
+   run. Pool `Accounts` log lines are scoped to matching windows: Standard
+   rotations deliver to non-isolated windows and global log observers (never to
+   isolated windows), while isolated rotations deliver only to that project's
+   window (never to other windows or global remote log watchers) and redact
+   isolated account names in the global diagnostics trail.
 
 When every checked account is exhausted, the account that resets soonest — among
 the checked ones and the active one — is loaded (if it is not already active), and
@@ -62,7 +75,18 @@ exhausted mark.
 
 ## Storage
 
-`aide-accounts.db`, table `accounts`: `in_pool`, `sort_order` (list and switching
+Account storage is scoped:
+
+- **Standard projects (`'global'` scope):** `<userData>/aide-accounts.db`,
+  initialized eagerly at startup (with one-time legacy JSON migration).
+- **Isolated projects:** `<project>/.aide/users/<userHash>/aide-accounts.db`,
+  created lazily on first access without legacy JSON migration and closed when
+  the project window closes (all remaining handles close on `will-quit`).
+
+`poolHandles(cli, isolationCtx?)` checks only the database for the project's
+scope; an isolated project never falls back to global pool accounts.
+
+Table `accounts`: `in_pool`, `sort_order` (list and switching
 order), `exhausted_at_ms`, `exhausted_until_ms` (null with `exhausted_at_ms` set:
 until cleared). Columns are added to databases created before the pool.
 

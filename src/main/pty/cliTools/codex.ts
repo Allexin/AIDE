@@ -666,7 +666,9 @@ export const codexTool: CliTool = {
     return true
   },
 
-  accountSwitchNeedsRestart(): boolean {
+  accountSwitchNeedsRestart(isolation?: ProjectIsolationContext): boolean {
+    // Isolated Codex sessions always launch with --no-daemon and keep auth in-process.
+    if (isolation?.isolated) return true
     // The shared daemon is restarted by importCredentials and live TUIs
     // reconnect to it; a --no-daemon session keeps the old auth in-process.
     return isNoDaemon()

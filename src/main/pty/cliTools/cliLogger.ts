@@ -17,6 +17,12 @@ export function addLogObserver(fn: LogObserver): () => void {
   return () => { logObservers.delete(fn) }
 }
 
+/** Notify global log observers (e.g. remote log watchers) with a masked log line. */
+export function notifyLogObservers(channel: string, message: string): void {
+  const shown = accountText(message)
+  for (const obs of logObservers) obs(channel, shown)
+}
+
 /** Send a log line to every renderer's LogPanel under the given channel. */
 export function cliLog(channel: string, message: string): void {
   const shown = accountText(message)

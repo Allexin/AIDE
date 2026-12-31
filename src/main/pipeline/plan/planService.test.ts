@@ -2550,7 +2550,13 @@ describe('persistent orchestrator shift engine (§2 & §3)', () => {
     // 1. Pre-call account change and unreliable snapshot reset shift without resetting unreviewed.
     {
       let snap: AccountSnapshot = { accountId: 'acc-1', switchedAt: 100, reliable: true }
-      const fx = fixture({ accountSnapshot: async () => snap })
+      const snapshotCalls: Array<[string, string]> = []
+      const fx = fixture({
+        accountSnapshot: async (cli, projectPath) => {
+          snapshotCalls.push([cli, projectPath])
+          return snap
+        }
+      })
       approvedPlan(fx, {
         orchestrator: { persistent: true },
         tasks: [
@@ -2569,6 +2575,12 @@ describe('persistent orchestrator shift engine (§2 & §3)', () => {
       }
       await fx.plans.run(fx.dir)
       await until(() => attentionOf(fx)?.kind === 'finished')
+
+      expect(snapshotCalls.length).toBeGreaterThanOrEqual(6)
+      for (const [cli, projectPath] of snapshotCalls) {
+        expect(cli).toBe('claude-code')
+        expect(projectPath).toBe(fx.dir)
+      }
 
       expect(fx.orchestratorPrompts[0].resumeSessionId).toBeUndefined()
       expect(fx.orchestratorPrompts[1].resumeSessionId).toBeUndefined()

@@ -242,7 +242,7 @@ export interface CliTool {
    *  by importCredentials/clearCredentials. Omitted means true. Return false
    *  when live sessions re-read credentials on their own.
    */
-  accountSwitchNeedsRestart?(): boolean
+  accountSwitchNeedsRestart?(isolation?: ProjectIsolationContext): boolean
 
   /** Return current usage/limit info for display in the status bar.
    *  The implementation decides what to show — the caller treats it opaquely.

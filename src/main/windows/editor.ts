@@ -9,6 +9,7 @@ import { ensureDefaultToolbar } from '../config/toolbarConfig'
 import { removeLegacyProjectDocs } from '../config/legacyDocs'
 import { addRecentProject, saveProjectOpenSessions } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
+import { closeProjectAccountStorage } from '../config/accountStorage'
 import type { ProjectIsolationContext } from '../config/projectIsolation'
 import { startProjectWatcher, stopProjectWatcher } from '../filetree/watcher'
 import {
@@ -277,6 +278,9 @@ export async function openProjectAndTrack(
     }
     if (isolated && isolationCtx.sessionMetaCachePath) {
       disposeSessionMetaCache(isolationCtx.sessionMetaCachePath)
+    }
+    if (isolated) {
+      closeProjectAccountStorage(projectPath)
     }
 
     stopToolbarWatcher()

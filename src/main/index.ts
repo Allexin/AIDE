@@ -5,7 +5,7 @@ import { app, BrowserWindow } from 'electron'
 import { initDiagnostics, logEvent } from './diagnostics'
 import { initAppConfig } from './config/appConfig'
 import { initAppState, isOnboardingCompleted, setActivatedTools, setOnboardingCompleted } from './config/appState'
-import { initAccountStorage } from './config/accountStorage'
+import { initAccountStorage, registerAccountStorageShutdown } from './config/accountStorage'
 import { runFirstRunOnboarding } from './onboarding'
 import { getRegisteredTools } from './pty/cliTools/registry'
 import { initUpdater } from './updater/updater'
@@ -173,3 +173,5 @@ app.on('before-quit', () => {
   // Removes this instance's discovery files so agents do not find a dead AIDE.
   void stopPipelineServer()
 })
+
+registerAccountStorageShutdown(app)
