@@ -1,5 +1,6 @@
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,8 +9,8 @@ import {
   writeFileSync
 } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { delimiter, dirname, join, posix, win32 } from 'path'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const hoisted = vi.hoisted(() => {
   const { mkdtempSync: mkdtemp, mkdirSync: mkdir } = require('fs') as typeof import('fs')
@@ -45,6 +46,63 @@ vi.mock('os', async (importOriginal) => {
 vi.mock('node-pty', () => ({
   spawn: vi.fn()
 }))
+
+interface NodeSqliteDb {
+  exec(sql: string): void
+  prepare(sql: string): {
+    all(...params: unknown[]): unknown[]
+    get(...params: unknown[]): unknown
+    run(...params: unknown[]): unknown
+  }
+  close(): void
+}
+
+function createNodeSqliteShim(): new (dbPath: string, opts?: { readonly?: boolean }) => NodeSqliteDb {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { DatabaseSync } = require('node:sqlite') as {
+    DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => NodeSqliteDb
+  }
+  return class BetterSqlite3Shim {
+    private readonly db: NodeSqliteDb
+    constructor(dbPath: string, opts?: { readonly?: boolean }) {
+      this.db = new DatabaseSync(dbPath, { readOnly: Boolean(opts?.readonly) })
+    }
+    exec(sql: string): void {
+      this.db.exec(sql)
+    }
+    prepare(sql: string) {
+      return this.db.prepare(sql)
+    }
+    transaction<T>(fn: () => T): () => T {
+      return () => {
+        this.db.exec('BEGIN')
+        try {
+          const result = fn()
+          this.db.exec('COMMIT')
+          return result
+        } catch (err) {
+          this.db.exec('ROLLBACK')
+          throw err
+        }
+      }
+    }
+    close(): void {
+      this.db.close()
+    }
+  }
+}
+
+const BETTER_SQLITE3_RESOLVED = require.resolve('better-sqlite3')
+const ORIG_BETTER_SQLITE3_CACHE = require.cache[BETTER_SQLITE3_RESOLVED]
+
+beforeAll(() => {
+  require.cache[BETTER_SQLITE3_RESOLVED] = {
+    id: BETTER_SQLITE3_RESOLVED,
+    filename: BETTER_SQLITE3_RESOLVED,
+    loaded: true,
+    exports: createNodeSqliteShim()
+  } as unknown as NodeModule
+})
 
 vi.mock('electron', () => ({
   app: { getPath: () => hoisted.fakeUserData },
@@ -108,6 +166,36 @@ import {
   getChatsDir as getQwenChatsDir,
   qwenCodeTool
 } from './qwenCode'
+import {
+  OPENCODE_ISOLATION_UNSET_ENV,
+  openCodeTool
+} from './openCode'
+import {
+  buildOpenCodeAuthEnv,
+  configKeyProviders,
+  refreshOrphanIntegrations
+} from './openCodeAuth'
+import {
+  getDbPath as getOpenCodeDbPath,
+  getOpenCodeDataDir,
+  readOpenCodeCredentials,
+  readOpenCodeRetry,
+  readOpenCodeRunCost,
+  readOpenCodeRunModels
+} from './openCodeScanner'
+import {
+  CURSOR_ISOLATION_UNSET_AUTH_ENV,
+  cursorAgentTool,
+  getCursorAuthPath,
+  getCursorCliConfigPath,
+  getCursorRootDir,
+  getCursorStateDbPath
+} from './cursorAgent'
+import {
+  getCursorChatsRoot,
+  locateSessionStoreDbPath,
+  readCursorStoreHistory
+} from './cursorAgentStoreScanner'
 import { disposeCache, flush } from './sessionMetaCache'
 import type { CliTool, HistoryEntry, LaunchMcpServer } from './types'
 
@@ -182,6 +270,8 @@ afterEach(() => {
 })
 
 afterAll(() => {
+  if (ORIG_BETTER_SQLITE3_CACHE) require.cache[BETTER_SQLITE3_RESOLVED] = ORIG_BETTER_SQLITE3_CACHE
+  else delete require.cache[BETTER_SQLITE3_RESOLVED]
   if (ORIGINAL_CODEX_HOME === undefined) delete process.env.CODEX_HOME
   else process.env.CODEX_HOME = ORIGINAL_CODEX_HOME
   rmSync(hoisted.root, { recursive: true, force: true })
@@ -1136,5 +1226,955 @@ describe('Qwen Code isolation', () => {
       await new Promise((r) => setTimeout(r, 700))
       expect(emitted).toEqual([])
     }
+  })
+
+  it('strips mixed-case inherited auth env vars across Claude, Codex (including login status), and Qwen via the shared helper', () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('mixed-case-ccq-')
+    const mixedEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      anthropic_api_key: 'lower-ant',
+      Anthropic_Auth_Token: 'mixed-ant',
+      openai_api_key: 'lower-openai',
+      Codex_Api_Key: 'mixed-codex',
+      dashscope_api_key: 'lower-dash',
+      Qwen_Api_Key: 'mixed-qwen',
+      KEEP_CUSTOM: 'stay'
+    }
+
+    const claudeEnv = buildPtyLaunchEnv(
+      mixedEnv,
+      'tab-mc-claude',
+      isoProj,
+      undefined,
+      undefined,
+      undefined,
+      isoCtx,
+      claudeCodeTool.getIsolationEnvOverrides?.(isoCtx)
+    )
+    expect(claudeEnv.anthropic_api_key).toBeUndefined()
+    expect(claudeEnv.Anthropic_Auth_Token).toBeUndefined()
+    expect(claudeEnv.KEEP_CUSTOM).toBe('stay')
+
+    const codexEnv = buildPtyLaunchEnv(
+      mixedEnv,
+      'tab-mc-codex',
+      isoProj,
+      undefined,
+      undefined,
+      undefined,
+      isoCtx,
+      codexTool.getIsolationEnvOverrides?.(isoCtx)
+    )
+    expect(codexEnv.openai_api_key).toBeUndefined()
+    expect(codexEnv.Codex_Api_Key).toBeUndefined()
+    expect(codexEnv.KEEP_CUSTOM).toBe('stay')
+
+    const codexStatus = buildCodexLoginStatusOptions(isoCtx, mixedEnv)
+    expect(codexStatus.env?.openai_api_key).toBeUndefined()
+    expect(codexStatus.env?.Codex_Api_Key).toBeUndefined()
+    expect(codexStatus.env?.KEEP_CUSTOM).toBe('stay')
+
+    const qwenEnv = buildPtyLaunchEnv(
+      mixedEnv,
+      'tab-mc-qwen',
+      isoProj,
+      undefined,
+      undefined,
+      undefined,
+      isoCtx,
+      qwenCodeTool.getIsolationEnvOverrides?.(isoCtx)
+    )
+    expect(qwenEnv.dashscope_api_key).toBeUndefined()
+    expect(qwenEnv.Qwen_Api_Key).toBeUndefined()
+    expect(qwenEnv.anthropic_api_key).toBeUndefined()
+    expect(qwenEnv.openai_api_key).toBeUndefined()
+    expect(qwenEnv.KEEP_CUSTOM).toBe('stay')
+  })
+})
+
+function createOpenCodeTestDb(dbPath: string): import('better-sqlite3').Database {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const Database = require('better-sqlite3') as typeof import('better-sqlite3')
+  mkdirSync(dirname(dbPath), { recursive: true })
+  const db = new Database(dbPath)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_v2 (
+      id TEXT PRIMARY KEY,
+      project_id TEXT,
+      parent_id TEXT,
+      directory TEXT,
+      title TEXT,
+      slug TEXT,
+      time_created INTEGER,
+      time_updated INTEGER,
+      time_archived INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS session_message (
+      id TEXT PRIMARY KEY,
+      session_id TEXT,
+      type TEXT,
+      seq INTEGER,
+      time_created INTEGER,
+      time_updated INTEGER,
+      data TEXT
+    );
+    CREATE TABLE IF NOT EXISTS credential (
+      id TEXT PRIMARY KEY,
+      integration_id TEXT,
+      label TEXT,
+      value TEXT,
+      active INTEGER,
+      time_created INTEGER
+    );
+  `)
+  return db
+}
+
+function createCursorStoreTestDb(
+  dbPath: string,
+  messages: Array<{ role: string; content: unknown }>
+): void {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const Database = require('better-sqlite3') as typeof import('better-sqlite3')
+  mkdirSync(dirname(dbPath), { recursive: true })
+  const db = new Database(dbPath)
+  db.exec('CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB);')
+  const insert = db.prepare('INSERT INTO blobs (id, data) VALUES (?, ?)')
+  messages.forEach((msg, idx) => {
+    insert.run(`blob-${idx}`, Buffer.from(JSON.stringify(msg), 'utf-8'))
+  })
+  db.close()
+}
+
+describe('OpenCode 2 isolation', () => {
+  it('declares supportsIsolation, retains --standalone, strips config/db/provider env vars case-insensitively, and never merges host OPENCODE_CONFIG_CONTENT when isolated', () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('oc-env-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('oc-env-std-')
+
+    expect(openCodeTool.supportsIsolation).toBe(true)
+    expect(openCodeTool.newSessionCommand()).toContain('--standalone')
+    expect(openCodeTool.resumeCommand('ses_1')).toContain('--standalone')
+
+    const isoOverrides = openCodeTool.getIsolationEnvOverrides?.(isoCtx)
+    for (const key of OPENCODE_ISOLATION_UNSET_ENV) {
+      expect(Object.prototype.hasOwnProperty.call(isoOverrides, key)).toBe(true)
+      expect(isoOverrides?.[key]).toBeUndefined()
+    }
+    expect(openCodeTool.getIsolationEnvOverrides?.(stdCtx)).toEqual({})
+
+    // skillDirs.global ignores host XDG_CONFIG_HOME when isolated, honors it when Standard
+    const prevXdgConfig = process.env.XDG_CONFIG_HOME
+    process.env.XDG_CONFIG_HOME = join(hoisted.root, 'host-xdg-config')
+    try {
+      expect(openCodeTool.skillDirs?.global?.(hoisted.fakeHostHome, isoCtx)).toEqual([
+        join(isoCtx.xdgConfigHome, 'opencode', 'skills')
+      ])
+      expect(openCodeTool.skillDirs?.global?.(hoisted.fakeHostHome, stdCtx)).toEqual([
+        join(hoisted.root, 'host-xdg-config', 'opencode', 'skills')
+      ])
+    } finally {
+      if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = prevXdgConfig
+    }
+
+    // Populated host env (including mixed-case variants): isolated PTY + headless strip them; Standard preserves them
+    const hostEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      OPENCODE_DATA_DIR: '/host/oc-data',
+      opencode_config: '/host/opencode.json',
+      OpenCode_Config_Content: '{"theme":"host-secret"}',
+      OPENCODE_CONFIG_DIR: '/host/oc-cfg',
+      opencode_db: '/host/oc.db',
+      OPENCODE_API_KEY: 'oc-host-key',
+      anthropic_api_key: 'sk-ant-host',
+      OPENAI_API_KEY: 'sk-openai-host',
+      DeepSeek_Api_Key: 'sk-ds-host',
+      OPENROUTER_API_KEY: 'sk-or-host',
+      XAI_API_KEY: 'sk-xai-host',
+      UNRELATED_KEEP: 'ok'
+    }
+
+    const isoPtyEnv = buildPtyLaunchEnv(
+      hostEnv,
+      'tab-oc-iso',
+      isoProj,
+      undefined,
+      undefined,
+      undefined,
+      isoCtx,
+      isoOverrides
+    )
+    expect(isoPtyEnv.XDG_DATA_HOME).toBe(isoCtx.xdgDataHome)
+    expect(isoPtyEnv.XDG_CONFIG_HOME).toBe(isoCtx.xdgConfigHome)
+    expect(isoPtyEnv.OPENCODE_DATA_DIR).toBeUndefined()
+    expect(isoPtyEnv.opencode_config).toBeUndefined()
+    expect(isoPtyEnv.OpenCode_Config_Content).toBeUndefined()
+    expect(isoPtyEnv.OPENCODE_CONFIG_DIR).toBeUndefined()
+    expect(isoPtyEnv.opencode_db).toBeUndefined()
+    expect(isoPtyEnv.OPENCODE_API_KEY).toBeUndefined()
+    expect(isoPtyEnv.anthropic_api_key).toBeUndefined()
+    expect(isoPtyEnv.OPENAI_API_KEY).toBeUndefined()
+    expect(isoPtyEnv.DeepSeek_Api_Key).toBeUndefined()
+    expect(isoPtyEnv.OPENROUTER_API_KEY).toBeUndefined()
+    expect(isoPtyEnv.XAI_API_KEY).toBeUndefined()
+    expect(isoPtyEnv.UNRELATED_KEEP).toBe('ok')
+
+    const stdPtyEnv = buildPtyLaunchEnv(
+      hostEnv,
+      'tab-oc-std',
+      stdProj,
+      undefined,
+      undefined,
+      undefined,
+      stdCtx,
+      openCodeTool.getIsolationEnvOverrides?.(stdCtx)
+    )
+    expect(stdPtyEnv.OPENCODE_DATA_DIR).toBe('/host/oc-data')
+    expect(stdPtyEnv.OPENAI_API_KEY).toBe('sk-openai-host')
+
+    // startHeadless strips inherited vars case-insensitively
+    const captured: HeadlessRunOptions[] = []
+    const wrappedOc: CliTool = {
+      ...openCodeTool,
+      headless: {
+        run: (opts) => {
+          captured.push(opts)
+          return {
+            result: Promise.resolve({
+              ok: true,
+              sessionId: 'ses_1',
+              structured: null,
+              finalText: 'ok',
+              costUsd: null,
+              warnings: [],
+              error: null
+            }),
+            cancel: async () => {}
+          }
+        }
+      }
+    }
+    startHeadless(wrappedOc, {
+      cwd: isoProj,
+      runDir: isoProj,
+      prompt: 'hi',
+      permissions: 'read-only',
+      label: 'oc-iso-env',
+      isolation: isoCtx,
+      env: hostEnv
+    })
+    expect(captured).toHaveLength(1)
+    expect(captured[0].env.XDG_DATA_HOME).toBe(isoCtx.xdgDataHome)
+    expect(captured[0].env.OPENCODE_DATA_DIR).toBeUndefined()
+    expect(captured[0].env.opencode_config).toBeUndefined()
+    expect(captured[0].env.anthropic_api_key).toBeUndefined()
+    expect(captured[0].env.DeepSeek_Api_Key).toBeUndefined()
+
+    // prepareLaunch: isolated never merges host process.env.OPENCODE_CONFIG_CONTENT, while Standard merges it
+    const prevContent = process.env.OPENCODE_CONFIG_CONTENT
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ theme: 'host-theme', plugins: ['host-plugin'] })
+    try {
+      const mcp: LaunchMcpServer = {
+        name: 'aide',
+        url: 'http://127.0.0.1:43210/mcp',
+        headers: { 'x-aide-token': 'tok' },
+        tabHeaders: { 'x-aide-tab': 'tab-oc-1' }
+      }
+      const isoLaunch = openCodeTool.prepareLaunch!({
+        tabId: 'tab-oc-1',
+        projectPath: isoProj,
+        hook: { port: 43210, token: 'tok' },
+        mcpServers: [mcp],
+        isolation: isoCtx
+      })
+      const isoCfg = JSON.parse(isoLaunch.env!.OPENCODE_CONFIG_CONTENT) as Record<string, unknown>
+      expect(isoCfg.theme).toBeUndefined()
+      expect(isoCfg.plugins).toHaveLength(1)
+      expect(String((isoCfg.plugins as string[])[0])).not.toContain('host-plugin')
+
+      const stdLaunch = openCodeTool.prepareLaunch!({
+        tabId: 'tab-oc-2',
+        projectPath: stdProj,
+        hook: { port: 43210, token: 'tok' },
+        mcpServers: [mcp],
+        isolation: stdCtx
+      })
+      const stdCfg = JSON.parse(stdLaunch.env!.OPENCODE_CONFIG_CONTENT) as Record<string, unknown>
+      expect(stdCfg.theme).toBe('host-theme')
+      expect(stdCfg.plugins).toContain('host-plugin')
+    } finally {
+      if (prevContent === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+      else process.env.OPENCODE_CONFIG_CONTENT = prevContent
+    }
+  })
+
+  it('resolves opencode.db strictly under ctx.xdgDataHome/opencode and isolates scanner/history/cost/retry/models/watchers from host DB', async () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('oc-db-iso-')
+    const { ctx: stdCtx } = makeStandardProject('oc-db-std-')
+
+    const hostDataDir = makeTempDir('oc-host-data-')
+    const hostXdgData = makeTempDir('oc-host-xdg-data-')
+    const prevDataDir = process.env.OPENCODE_DATA_DIR
+    const prevXdgData = process.env.XDG_DATA_HOME
+    process.env.OPENCODE_DATA_DIR = hostDataDir
+    process.env.XDG_DATA_HOME = hostXdgData
+
+    try {
+      // Path resolution: isolated ignores host OPENCODE_DATA_DIR and XDG_DATA_HOME
+      expect(getOpenCodeDataDir(process.env, hoisted.fakeHostHome, isoCtx)).toBe(
+        join(isoCtx.xdgDataHome, 'opencode')
+      )
+      expect(getOpenCodeDbPath(isoCtx)).toBe(join(isoCtx.xdgDataHome, 'opencode', 'opencode.db'))
+      // Standard still honors OPENCODE_DATA_DIR
+      expect(getOpenCodeDbPath(stdCtx)).toBe(join(hostDataDir, 'opencode.db'))
+
+      // Populate host DB with decoy session/messages for isoProj
+      const now = Date.now()
+      const hostDb = createOpenCodeTestDb(join(hostDataDir, 'opencode.db'))
+      hostDb
+        .prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('ses-host', 'proj-1', null, isoProj, 'Host Session', 'host', now, now, null)
+      hostDb
+        .prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('hm-1', 'ses-host', 'user', 1, now, now, JSON.stringify({ text: 'Host user msg' }))
+      hostDb
+        .prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          'hm-2',
+          'ses-host',
+          'assistant',
+          2,
+          now + 10,
+          now + 10,
+          JSON.stringify({
+            content: [{ type: 'text', text: 'Host reply' }],
+            cost: 12.5,
+            model: { providerID: 'host', id: 'm1' },
+            time: { completed: now + 20 },
+            retry: { attempt: 2, error: { type: 'provider.rate-limit', message: 'host retry', retryAfterMs: 5000 } }
+          })
+        )
+      hostDb.close()
+
+      // Isolated project sees nothing from host DB
+      expect(await openCodeTool.scanSessions(isoProj, isoCtx)).toEqual([])
+      expect(await openCodeTool.getSessionPreview!(isoProj, 'ses-host', isoCtx)).toEqual([])
+      expect(await openCodeTool.getSessionHistory!(isoProj, 'ses-host', isoCtx)).toEqual([])
+      expect(readOpenCodeRunCost('ses-host', now - 1000, isoCtx)).toBeNull()
+      expect(readOpenCodeRetry('ses-host', isoCtx)).toBeNull()
+      expect(readOpenCodeRunModels('ses-host', now - 1000, isoCtx)).toEqual([])
+
+      // Watch before isolated DB exists, then create isolated DB with a session
+      let resolveWatched!: (id: string) => void
+      const watchedPromise = new Promise<string>((resolve) => {
+        resolveWatched = resolve
+      })
+      const unsubWatch = openCodeTool.watchForNewSessions(
+        isoProj,
+        (session) => resolveWatched(session.sessionId),
+        isoCtx
+      )
+      activeCleanups.push(unsubWatch)
+
+      const isoDbPath = getOpenCodeDbPath(isoCtx)
+      const isoDb = createOpenCodeTestDb(isoDbPath)
+      isoDb
+        .prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('ses-iso', 'proj-iso', null, isoProj, 'Isolated Session', 'iso', now, now, null)
+      isoDb
+        .prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('im-1', 'ses-iso', 'user', 1, now, now, JSON.stringify({ text: 'Hello isolated OpenCode' }))
+      isoDb
+        .prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          'im-2',
+          'ses-iso',
+          'assistant',
+          2,
+          now + 10,
+          now + 10,
+          JSON.stringify({
+            content: [{ type: 'text', text: 'Isolated OpenCode reply' }],
+            cost: 0.125,
+            model: { providerID: 'deepseek', id: 'chat' },
+            time: { completed: now + 20 },
+            retry: { attempt: 3, error: { type: 'provider.quota', message: 'iso quota', retryAfterMs: 30_000 } }
+          })
+        )
+      isoDb.close()
+
+      expect(
+        await Promise.race([
+          watchedPromise,
+          new Promise<string>((_, reject) => setTimeout(() => reject(new Error('OpenCode watcher timed out')), 3000))
+        ])
+      ).toBe('ses-iso')
+
+      expect((await openCodeTool.scanSessions(isoProj, isoCtx)).map((s) => s.sessionId)).toEqual(['ses-iso'])
+      expect(await openCodeTool.getSessionPreview!(isoProj, 'ses-iso', isoCtx)).toEqual([
+        { role: 'user', text: 'Hello isolated OpenCode' },
+        { role: 'assistant', text: 'Isolated OpenCode reply' }
+      ])
+      expect(await openCodeTool.getSessionHistory!(isoProj, 'ses-iso', isoCtx)).toHaveLength(2)
+      expect(readOpenCodeRunCost('ses-iso', now - 1000, isoCtx)).toBe(0.125)
+      expect(readOpenCodeRetry('ses-iso', isoCtx)).toMatchObject({
+        attempt: 3,
+        errorType: 'provider.quota',
+        message: 'iso quota'
+      })
+      expect(readOpenCodeRunModels('ses-iso', now - 1000, isoCtx)).toEqual(['deepseek/chat'])
+
+      // Live message subscription reads new completed messages from isolated DB
+      const liveEntries: HistoryEntry[] = []
+      let resolveLive!: () => void
+      const livePromise = new Promise<void>((resolve) => {
+        resolveLive = resolve
+      })
+      const unsubMsg = openCodeTool.subscribeToSessionHistory!(
+        isoProj,
+        'ses-iso',
+        (entry) => {
+          liveEntries.push(entry)
+          resolveLive()
+        },
+        isoCtx
+      )
+      activeCleanups.push(unsubMsg)
+
+      const isoDbAppend = createOpenCodeTestDb(isoDbPath)
+      isoDbAppend
+        .prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          'im-3',
+          'ses-iso',
+          'assistant',
+          3,
+          now + 100,
+          now + 100,
+          JSON.stringify({
+            content: [{ type: 'text', text: 'Live isolated OC message' }],
+            time: { completed: now + 110 }
+          })
+        )
+      isoDbAppend.close()
+
+      await Promise.race([
+        livePromise,
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('OpenCode message subscription timed out')), 3000))
+      ])
+      expect(liveEntries[0]).toEqual({
+        role: 'assistant',
+        blocks: [{ type: 'text', text: 'Live isolated OC message' }]
+      })
+    } finally {
+      if (prevDataDir === undefined) delete process.env.OPENCODE_DATA_DIR
+      else process.env.OPENCODE_DATA_DIR = prevDataDir
+      if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = prevXdgData
+    }
+  })
+
+  it('preserves Standard watcher behavior (absent and false isolation) when opencode.db appears after watching starts', () => {
+    const prevDataDir = process.env.OPENCODE_DATA_DIR
+    try {
+      for (const mode of ['absent', 'false'] as const) {
+        const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject(`oc-std-watch-${mode}-`)
+        const hostDataDir = makeTempDir(`oc-std-watch-data-${mode}-`)
+        process.env.OPENCODE_DATA_DIR = hostDataDir
+
+        vi.useFakeTimers()
+        const emitted: string[] = []
+        let unsub: (() => void) | null = null
+        try {
+          unsub = openCodeTool.watchForNewSessions(
+            stdProj,
+            (session) => emitted.push(session.sessionId),
+            mode === 'absent' ? undefined : stdCtx
+          )
+
+          // Create DB with an existing session BEFORE the 2000ms existence poll fires
+          const now = Date.now()
+          const db = createOpenCodeTestDb(join(hostDataDir, 'opencode.db'))
+          db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+            `ses-std-${mode}`,
+            'proj-std',
+            null,
+            stdProj,
+            'Standard Session',
+            'std',
+            now,
+            now,
+            null
+          )
+          db.close()
+
+          // At 2000ms the watcher detects the DB and attaches watchDb without an immediate scan
+          vi.advanceTimersByTime(2000)
+          expect(emitted).toEqual([])
+
+          // Still nothing before the 5000ms poll cycle completes
+          vi.advanceTimersByTime(1000)
+          expect(emitted).toEqual([])
+
+          // Next 5000ms poll cycle + 500ms debounce emits the session
+          vi.advanceTimersByTime(4500)
+          expect(emitted).toEqual([`ses-std-${mode}`])
+        } finally {
+          unsub?.()
+          vi.useRealTimers()
+        }
+      }
+    } finally {
+      if (prevDataDir === undefined) delete process.env.OPENCODE_DATA_DIR
+      else process.env.OPENCODE_DATA_DIR = prevDataDir
+    }
+  })
+
+  it('scopes orphanIntegrations cache per DB path and passes case-insensitively filtered isolated env to openCodeAuth subprocesses', async () => {
+    const { ctx: isoCtxA } = makeIsolatedProject('oc-auth-a-')
+    const { ctx: isoCtxB } = makeIsolatedProject('oc-auth-b-')
+    const { ctx: stdCtx } = makeStandardProject('oc-auth-std-')
+
+    // Provide a fake opencode binary on PATH so resolveOpenCodeExecutable succeeds on any machine
+    const fakeBinDir = makeTempDir('oc-fake-bin-')
+    const fakeBinPath = join(fakeBinDir, process.platform === 'win32' ? 'opencode.exe' : 'opencode')
+    writeFileSync(fakeBinPath, '', 'utf-8')
+    if (process.platform !== 'win32') chmodSync(fakeBinPath, 0o755)
+
+    // Verify buildOpenCodeAuthEnv strips mixed-case inherited keys for isolated, returns undefined for Standard
+    const authEnv = buildOpenCodeAuthEnv(isoCtxA, {
+      PATH: fakeBinDir,
+      opencode_data_dir: '/host/oc',
+      OpenCode_Config: '/host/cfg.json',
+      OPENCODE_CONFIG_CONTENT: '{"bad":1}',
+      anthropic_api_key: 'sk-ant-host',
+      OpenAI_Api_Key: 'sk-openai-host',
+      xdg_data_home: '/host/xdg-data',
+      KEEP_ME: 'yes'
+    })
+    expect(authEnv?.XDG_DATA_HOME).toBe(isoCtxA.xdgDataHome)
+    expect(authEnv?.XDG_CONFIG_HOME).toBe(isoCtxA.xdgConfigHome)
+    expect(authEnv?.xdg_data_home).toBeUndefined()
+    expect(authEnv?.opencode_data_dir).toBeUndefined()
+    expect(authEnv?.OpenCode_Config).toBeUndefined()
+    expect(authEnv?.OPENCODE_CONFIG_CONTENT).toBeUndefined()
+    expect(authEnv?.anthropic_api_key).toBeUndefined()
+    expect(authEnv?.OpenAI_Api_Key).toBeUndefined()
+    expect(authEnv?.KEEP_ME).toBe('yes')
+    expect(buildOpenCodeAuthEnv(stdCtx)).toBeUndefined()
+
+    // Seed identical provider 'custom_p' in both isoCtxA and isoCtxB DBs
+    const seedCred = (ctx: ProjectIsolationContext, key: string) => {
+      const db = createOpenCodeTestDb(getOpenCodeDbPath(ctx))
+      db.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?, ?)').run(
+        'cred-1',
+        'custom_p',
+        'Custom',
+        JSON.stringify({ type: 'key', key }),
+        1,
+        1000
+      )
+      db.close()
+    }
+    seedCred(isoCtxA, 'sk-aaaa-1111')
+    seedCred(isoCtxB, 'sk-bbbb-2222')
+
+    // Config key providers in isolated A vs host
+    const hostXdgConfig = makeTempDir('oc-host-cfg-')
+    mkdirSync(join(hostXdgConfig, 'opencode'), { recursive: true })
+    writeFileSync(
+      join(hostXdgConfig, 'opencode', 'opencode.json'),
+      JSON.stringify({ provider: { host_only: { options: { apiKey: 'sk-host' } } } })
+    )
+    mkdirSync(join(isoCtxA.xdgConfigHome, 'opencode'), { recursive: true })
+    writeFileSync(
+      join(isoCtxA.xdgConfigHome, 'opencode', 'opencode.json'),
+      JSON.stringify({ provider: { iso_only: { options: { apiKey: 'sk-iso' } } } })
+    )
+    expect(configKeyProviders({ XDG_CONFIG_HOME: hostXdgConfig }, isoCtxA)).toEqual(['iso_only'])
+    expect(configKeyProviders({ XDG_CONFIG_HOME: hostXdgConfig }, stdCtx)).toEqual(['host_only'])
+
+    const prevPath = process.env.PATH
+    const prevAnt = process.env.ANTHROPIC_API_KEY
+    const prevOcData = process.env.OPENCODE_DATA_DIR
+    process.env.PATH = `${fakeBinDir}${delimiter}${prevPath ?? ''}`
+    process.env.ANTHROPIC_API_KEY = 'sk-host-leak'
+    process.env.OPENCODE_DATA_DIR = makeTempDir('oc-host-leak-data-')
+
+    try {
+      // In scope A, `auth list` does NOT recognize 'custom_p' -> orphan in A
+      hoisted.execFileMock.mockImplementationOnce(
+        (_cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+          cb(null, '[]', '')
+          return {}
+        }
+      )
+      const orphansA = await refreshOrphanIntegrations(isoCtxA)
+      expect(orphansA.has('custom_p')).toBe(true)
+
+      // Verify execFile received isolated env with host vars stripped and --standalone
+      const callA = hoisted.execFileMock.mock.calls[0]
+      expect(callA[1]).toEqual(['auth', 'list', '--format', 'json', '--standalone'])
+      const callAEnv = (callA[2] as { env: NodeJS.ProcessEnv }).env
+      expect(callAEnv.XDG_DATA_HOME).toBe(isoCtxA.xdgDataHome)
+      expect(callAEnv.ANTHROPIC_API_KEY).toBeUndefined()
+      expect(callAEnv.OPENCODE_DATA_DIR).toBeUndefined()
+
+      // In scope B, `auth list` DOES recognize 'custom_p' -> NOT an orphan in B
+      hoisted.execFileMock.mockImplementationOnce(
+        (_cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+          cb(null, JSON.stringify([{ id: 'custom_p' }]), '')
+          return {}
+        }
+      )
+      const orphansB = await refreshOrphanIntegrations(isoCtxB)
+      expect(orphansB.has('custom_p')).toBe(false)
+
+      // Cached lookups stay strictly scoped: A sees no active creds, B sees its active cred
+      expect(await openCodeTool.isLoggedIn!(isoCtxA)).toBe(false)
+      expect(await openCodeTool.getLoginIdentifier!(isoCtxA)).toBeNull()
+      expect(await openCodeTool.isLoggedIn!(isoCtxB)).toBe(true)
+      expect(await openCodeTool.getLoginIdentifier!(isoCtxB)).toContain('2222')
+      expect(readOpenCodeCredentials(isoCtxB)).toHaveLength(1)
+
+      // clearCredentials in scope B calls `auth logout` with isolated env
+      hoisted.execFileMock.mockClear()
+      hoisted.execFileMock.mockImplementation(
+        (_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+          if (args[0] === 'auth' && args[1] === 'list') cb(null, JSON.stringify([{ id: 'custom_p' }]), '')
+          else cb(null, '', '')
+          return {}
+        }
+      )
+      await openCodeTool.clearCredentials!(isoCtxB)
+      const logoutCall = hoisted.execFileMock.mock.calls.find(
+        (c) => Array.isArray(c[1]) && c[1][0] === 'auth' && c[1][1] === 'logout'
+      )
+      expect(logoutCall).toBeDefined()
+      expect((logoutCall![2] as { env: NodeJS.ProcessEnv }).env.XDG_DATA_HOME).toBe(isoCtxB.xdgDataHome)
+      expect((logoutCall![2] as { env: NodeJS.ProcessEnv }).env.ANTHROPIC_API_KEY).toBeUndefined()
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
+      if (prevAnt === undefined) delete process.env.ANTHROPIC_API_KEY
+      else process.env.ANTHROPIC_API_KEY = prevAnt
+      if (prevOcData === undefined) delete process.env.OPENCODE_DATA_DIR
+      else process.env.OPENCODE_DATA_DIR = prevOcData
+    }
+  })
+})
+
+describe('Cursor Agent isolation', () => {
+  it('declares supportsIsolation, sets CURSOR_CONFIG_DIR/CURSOR_DATA_DIR, strips auth/WCM env vars case-insensitively, and isolates skillDirs.global', () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('cursor-env-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('cursor-env-std-')
+
+    expect(cursorAgentTool.supportsIsolation).toBe(true)
+    const expectedCursorDir = join(isoCtx.homeDir, '.cursor')
+    const isoOverrides = cursorAgentTool.getIsolationEnvOverrides?.(isoCtx)
+    expect(isoOverrides?.CURSOR_CONFIG_DIR).toBe(expectedCursorDir)
+    expect(isoOverrides?.CURSOR_DATA_DIR).toBe(expectedCursorDir)
+    for (const key of CURSOR_ISOLATION_UNSET_AUTH_ENV) {
+      expect(Object.prototype.hasOwnProperty.call(isoOverrides, key)).toBe(true)
+      expect(isoOverrides?.[key]).toBeUndefined()
+    }
+    expect(cursorAgentTool.getIsolationEnvOverrides?.(stdCtx)).toEqual({})
+
+    // skillDirs.global
+    expect(cursorAgentTool.skillDirs?.global?.(hoisted.fakeHostHome, isoCtx)).toEqual([
+      join(expectedCursorDir, 'skills')
+    ])
+    expect(cursorAgentTool.skillDirs?.global?.(hoisted.fakeHostHome, stdCtx)).toEqual([
+      join(hoisted.fakeHostHome, '.cursor', 'skills')
+    ])
+
+    // Populated host env with mixed-case variants: isolated PTY + headless strip them; Standard preserves them
+    const hostEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      cursor_auth_token: 'tok-host',
+      Cursor_Api_Key: 'key-host',
+      CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER: '1',
+      cursor_config_dir: '/host/.cursor',
+      UNRELATED_VAR: 'keep'
+    }
+    const isoPtyEnv = buildPtyLaunchEnv(
+      hostEnv,
+      'tab-cursor-iso',
+      isoProj,
+      undefined,
+      undefined,
+      undefined,
+      isoCtx,
+      isoOverrides
+    )
+    expect(isoPtyEnv.CURSOR_CONFIG_DIR).toBe(expectedCursorDir)
+    expect(isoPtyEnv.CURSOR_DATA_DIR).toBe(expectedCursorDir)
+    expect(isoPtyEnv.cursor_config_dir).toBeUndefined()
+    expect(isoPtyEnv.cursor_auth_token).toBeUndefined()
+    expect(isoPtyEnv.Cursor_Api_Key).toBeUndefined()
+    expect(isoPtyEnv.CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER).toBeUndefined()
+    expect(isoPtyEnv.UNRELATED_VAR).toBe('keep')
+
+    const stdPtyEnv = buildPtyLaunchEnv(
+      hostEnv,
+      'tab-cursor-std',
+      stdProj,
+      undefined,
+      undefined,
+      undefined,
+      stdCtx,
+      cursorAgentTool.getIsolationEnvOverrides?.(stdCtx)
+    )
+    expect(stdPtyEnv.cursor_auth_token).toBe('tok-host')
+    expect(stdPtyEnv.CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER).toBe('1')
+
+    // Headless strips them too
+    const captured: HeadlessRunOptions[] = []
+    const wrappedCursor: CliTool = {
+      ...cursorAgentTool,
+      headless: {
+        run: (opts) => {
+          captured.push(opts)
+          return {
+            result: Promise.resolve({
+              ok: true,
+              sessionId: 'c1',
+              structured: null,
+              finalText: 'ok',
+              costUsd: null,
+              warnings: [],
+              error: null
+            }),
+            cancel: async () => {}
+          }
+        }
+      }
+    }
+    startHeadless(wrappedCursor, {
+      cwd: isoProj,
+      runDir: isoProj,
+      prompt: 'hi',
+      permissions: 'read-only',
+      label: 'cursor-iso-env',
+      isolation: isoCtx,
+      env: hostEnv
+    })
+    expect(captured).toHaveLength(1)
+    expect(captured[0].env.CURSOR_CONFIG_DIR).toBe(expectedCursorDir)
+    expect(captured[0].env.CURSOR_DATA_DIR).toBe(expectedCursorDir)
+    expect(captured[0].env.cursor_auth_token).toBeUndefined()
+    expect(captured[0].env.Cursor_Api_Key).toBeUndefined()
+    expect(captured[0].env.CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER).toBeUndefined()
+  })
+
+  it('resolves platform-specific auth, state, root, and cli-config paths and isolates credential methods', async () => {
+    // Cross-platform path layout verification (win32 vs linux)
+    const winCtx = resolveProjectIsolationContext('E:\\Proj\\Iso', {
+      isolated: true,
+      platform: 'win32',
+      userDir: 'E:\\Proj\\Iso\\.aide\\users\\u1'
+    })
+    expect(getCursorRootDir(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'Cursor'))
+    expect(getCursorAuthPath(winCtx, 'win32')).toBe(win32.join(winCtx.appDataDir, 'Cursor', 'auth.json'))
+    expect(getCursorStateDbPath(winCtx, 'win32')).toBe(
+      win32.join(winCtx.appDataDir, 'Cursor', 'User', 'globalStorage', 'state.vscdb')
+    )
+    expect(getCursorCliConfigPath(winCtx, 'win32')).toBe(win32.join(winCtx.homeDir, '.cursor', 'cli-config.json'))
+
+    const linuxCtx = resolveProjectIsolationContext('/proj/iso', {
+      isolated: true,
+      platform: 'linux',
+      userDir: '/proj/iso/.aide/users/u1'
+    })
+    expect(getCursorRootDir(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgConfigHome, 'Cursor'))
+    expect(getCursorAuthPath(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.xdgConfigHome, 'cursor', 'auth.json'))
+    expect(getCursorStateDbPath(linuxCtx, 'linux')).toBe(
+      posix.join(linuxCtx.xdgConfigHome, 'Cursor', 'User', 'globalStorage', 'state.vscdb')
+    )
+    expect(getCursorCliConfigPath(linuxCtx, 'linux')).toBe(posix.join(linuxCtx.homeDir, '.cursor', 'cli-config.json'))
+
+    // Live credential operations on current platform
+    const { ctx: isoCtx } = makeIsolatedProject('cursor-cred-iso-')
+    const { ctx: stdCtx } = makeStandardProject('cursor-cred-std-')
+
+    const hostAppData = makeTempDir('cursor-host-appdata-')
+    const hostXdgConfig = makeTempDir('cursor-host-xdg-')
+    const prevAppData = process.env.APPDATA
+    const prevXdgConfig = process.env.XDG_CONFIG_HOME
+    process.env.APPDATA = hostAppData
+    process.env.XDG_CONFIG_HOME = hostXdgConfig
+
+    try {
+      // Seed host credentials
+      const hostAuthPath = getCursorAuthPath(stdCtx)
+      mkdirSync(dirname(hostAuthPath), { recursive: true })
+      writeFileSync(hostAuthPath, JSON.stringify({ accessToken: 'host-acc', refreshToken: 'host-ref' }))
+      const hostCliCfgPath = getCursorCliConfigPath(stdCtx)
+      mkdirSync(dirname(hostCliCfgPath), { recursive: true })
+      writeFileSync(hostCliCfgPath, JSON.stringify({ authInfo: { email: 'host@cursor.test' } }))
+
+      // Isolated project starts logged out
+      expect(await cursorAgentTool.isLoggedIn!(isoCtx)).toBe(false)
+      expect(await cursorAgentTool.getLoginIdentifier!(isoCtx)).toBeNull()
+      expect(await cursorAgentTool.exportCredentials!(isoCtx)).toBeNull()
+
+      // Import into isolated project writes isolated auth.json + cli-config.json without touching host
+      await cursorAgentTool.importCredentials!(
+        { email: 'iso@cursor.test', accessToken: 'iso-acc', refreshToken: 'iso-ref' },
+        isoCtx
+      )
+      expect(existsSync(getCursorAuthPath(isoCtx))).toBe(true)
+      expect(existsSync(getCursorCliConfigPath(isoCtx))).toBe(true)
+      expect(await cursorAgentTool.isLoggedIn!(isoCtx)).toBe(true)
+      expect(await cursorAgentTool.getLoginIdentifier!(isoCtx)).toBe('iso@cursor.test')
+      const exported = await cursorAgentTool.exportCredentials!(isoCtx)
+      expect(exported?.accessToken).toBe('iso-acc')
+      expect(exported?.refreshToken).toBe('iso-ref')
+      expect(exported?.email).toBe('iso@cursor.test')
+
+      // Host credentials untouched
+      expect(await cursorAgentTool.getLoginIdentifier!(stdCtx)).toBe('host@cursor.test')
+
+      // Clearing isolated credentials logs out isolated project without touching host
+      await cursorAgentTool.clearCredentials!(isoCtx)
+      expect(await cursorAgentTool.isLoggedIn!(isoCtx)).toBe(false)
+      expect(await cursorAgentTool.getLoginIdentifier!(isoCtx)).toBeNull()
+      expect(await cursorAgentTool.exportCredentials!(isoCtx)).toBeNull()
+      expect(await cursorAgentTool.isLoggedIn!(stdCtx)).toBe(true)
+      expect(await cursorAgentTool.getLoginIdentifier!(stdCtx)).toBe('host@cursor.test')
+    } finally {
+      if (prevAppData === undefined) delete process.env.APPDATA
+      else process.env.APPDATA = prevAppData
+      if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = prevXdgConfig
+    }
+  })
+
+  it('isolates transcripts, chats store.db, scoped sessionDbPathCache, and watchers without host collisions', async () => {
+    const { projectPath: isoProj, ctx: isoCtx } = makeIsolatedProject('cursor-sess-iso-')
+    const { projectPath: stdProj, ctx: stdCtx } = makeStandardProject('cursor-sess-std-')
+
+    // 1. Transcripts path isolation + decoy in host ~/.cursor/projects ignored when isolated
+    const isoTranscriptPath = cursorAgentTool.getSessionFilePath!(isoProj, 'sess-1', isoCtx)!
+    const hostDecoyTranscriptPath = cursorAgentTool.getSessionFilePath!(isoProj, 'sess-1', {
+      ...isoCtx,
+      isolated: false
+    })!
+    expect(isoTranscriptPath.startsWith(join(isoCtx.homeDir, '.cursor', 'projects'))).toBe(true)
+    expect(hostDecoyTranscriptPath.startsWith(join(hoisted.fakeHostHome, '.cursor', 'projects'))).toBe(true)
+
+    mkdirSync(dirname(hostDecoyTranscriptPath), { recursive: true })
+    writeFileSync(
+      hostDecoyTranscriptPath,
+      JSON.stringify({ role: 'user', message: { content: 'Host transcript decoy' } }) + '\n',
+      'utf-8'
+    )
+    expect(await cursorAgentTool.scanSessions(isoProj, isoCtx)).toEqual([])
+
+    // Start isolated session watcher before transcriptsDir exists
+    let resolveWatched!: (id: string) => void
+    const watchedPromise = new Promise<string>((resolve) => {
+      resolveWatched = resolve
+    })
+    const unsubWatch = cursorAgentTool.watchForNewSessions(
+      isoProj,
+      (session) => resolveWatched(session.sessionId),
+      isoCtx
+    )
+    activeCleanups.push(unsubWatch)
+
+    mkdirSync(dirname(isoTranscriptPath), { recursive: true })
+    writeFileSync(
+      isoTranscriptPath,
+      [
+        JSON.stringify({ role: 'user', message: { content: 'Isolated Cursor prompt' } }),
+        JSON.stringify({ role: 'assistant', message: { content: [{ type: 'text', text: 'Isolated Cursor answer' }] } })
+      ].join('\n') + '\n',
+      'utf-8'
+    )
+
+    expect(
+      await Promise.race([
+        watchedPromise,
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Cursor watcher timed out')), 3000))
+      ])
+    ).toBe('sess-1')
+
+    expect((await cursorAgentTool.scanSessions(isoProj, isoCtx)).map((s) => s.sessionId)).toEqual(['sess-1'])
+    expect(await cursorAgentTool.getSessionPreview!(isoProj, 'sess-1', isoCtx)).toEqual([
+      { role: 'user', text: 'Isolated Cursor prompt' },
+      { role: 'assistant', text: 'Isolated Cursor answer' }
+    ])
+
+    // 2. Scoped chats store.db cache: SAME sessionId in host and isolated chats roots must NOT collide!
+    const sharedSessionId = 'shared-chat-id'
+    const hostStorePath = join(getCursorChatsRoot(stdCtx), 'ws-hash-host', sharedSessionId, 'store.db')
+    const isoStorePath = join(getCursorChatsRoot(isoCtx), 'ws-hash-iso', sharedSessionId, 'store.db')
+
+    createCursorStoreTestDb(hostStorePath, [
+      { role: 'user', content: 'Host store message' }
+    ])
+    createCursorStoreTestDb(isoStorePath, [
+      { role: 'user', content: 'Isolated store message' }
+    ])
+
+    // Populate cache for Standard first, then resolve Isolated (and vice versa)
+    expect(locateSessionStoreDbPath(sharedSessionId, stdCtx)).toBe(hostStorePath)
+    expect(locateSessionStoreDbPath(sharedSessionId, isoCtx)).toBe(isoStorePath)
+
+    expect(readCursorStoreHistory(sharedSessionId, stdCtx)).toEqual([
+      { role: 'user', blocks: [{ type: 'text', text: 'Host store message' }] }
+    ])
+    expect(readCursorStoreHistory(sharedSessionId, isoCtx)).toEqual([
+      { role: 'user', blocks: [{ type: 'text', text: 'Isolated store message' }] }
+    ])
+
+    expect(await cursorAgentTool.getSessionHistory!(stdProj, sharedSessionId, stdCtx)).toEqual([
+      { role: 'user', blocks: [{ type: 'text', text: 'Host store message' }] }
+    ])
+    expect(await cursorAgentTool.getSessionHistory!(isoProj, sharedSessionId, isoCtx)).toEqual([
+      { role: 'user', blocks: [{ type: 'text', text: 'Isolated store message' }] }
+    ])
+
+    // 3. Standard watcher regression: pre-existing session created before 500ms poll is seeded, not emitted; subsequent one IS emitted
+    const stdTranscriptBefore = cursorAgentTool.getSessionFilePath!(stdProj, 'std-before', stdCtx)!
+    const stdTranscriptAfter = cursorAgentTool.getSessionFilePath!(stdProj, 'std-after', stdCtx)!
+    const stdEmitted: string[] = []
+    let resolveStdAfter!: (id: string) => void
+    const stdAfterPromise = new Promise<string>((resolve) => {
+      resolveStdAfter = resolve
+    })
+    const unsubStd = cursorAgentTool.watchForNewSessions(
+      stdProj,
+      (s) => {
+        stdEmitted.push(s.sessionId)
+        if (s.sessionId === 'std-after') resolveStdAfter(s.sessionId)
+      },
+      stdCtx
+    )
+    activeCleanups.push(unsubStd)
+
+    mkdirSync(dirname(stdTranscriptBefore), { recursive: true })
+    writeFileSync(
+      stdTranscriptBefore,
+      JSON.stringify({ role: 'user', message: { content: 'Before detect' } }) + '\n',
+      'utf-8'
+    )
+    await new Promise((r) => setTimeout(r, 700))
+    expect(stdEmitted).toEqual([])
+
+    mkdirSync(dirname(stdTranscriptAfter), { recursive: true })
+    writeFileSync(
+      stdTranscriptAfter,
+      JSON.stringify({ role: 'user', message: { content: 'After detect' } }) + '\n',
+      'utf-8'
+    )
+    expect(
+      await Promise.race([
+        stdAfterPromise,
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Cursor Standard watcher timed out')), 3000))
+      ])
+    ).toBe('std-after')
+    expect(stdEmitted).toEqual(['std-after'])
   })
 })

@@ -2,6 +2,8 @@ import { existsSync, readdirSync, watch } from 'fs'
 import type { FSWatcher } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import { normalizePathForCompare } from '../../platform'
 import type { HistoryBlock, HistoryEntry } from './types'
 import { cliLog } from './cliLogger'
 
@@ -31,8 +33,9 @@ type BetterSqlite3Database = import('better-sqlite3').Database
 
 const sessionDbPathCache = new Map<string, string>()
 
-function getChatsRoot(): string {
-  return join(homedir(), '.cursor', 'chats')
+export function getCursorChatsRoot(isolation?: ProjectIsolationContext | null): string {
+  const baseHome = isolation?.isolated && isolation.homeDir ? isolation.homeDir : homedir()
+  return join(baseHome, '.cursor', 'chats')
 }
 
 function openDb(dbPath: string): BetterSqlite3Database | null {
@@ -278,33 +281,42 @@ function parseMessageToEntry(msg: CursorStoreMessage): HistoryEntry | null {
   return { role: role === 'tool' || role === 'system' ? 'assistant' : role, blocks }
 }
 
-function listWorkspaceHashes(): string[] {
-  const root = getChatsRoot()
-  if (!existsSync(root)) return []
+function listWorkspaceHashes(chatsRoot: string): string[] {
+  if (!existsSync(chatsRoot)) return []
   try {
-    return readdirSync(root).filter((name) => existsSync(join(root, name)))
+    return readdirSync(chatsRoot).filter((name) => existsSync(join(chatsRoot, name)))
   } catch {
     return []
   }
 }
 
-function locateSessionStoreDbPath(sessionId: string): string | null {
-  const cached = sessionDbPathCache.get(sessionId)
-  if (cached && existsSync(cached)) return cached
+export function locateSessionStoreDbPath(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): string | null {
+  const root = getCursorChatsRoot(isolation)
+  const cacheKey = `${normalizePathForCompare(root)}\0${sessionId}`
+  const cached = sessionDbPathCache.get(cacheKey)
+  if (cached) {
+    if (existsSync(cached)) return cached
+    sessionDbPathCache.delete(cacheKey)
+  }
 
-  const root = getChatsRoot()
-  for (const hash of listWorkspaceHashes()) {
+  for (const hash of listWorkspaceHashes(root)) {
     const p = join(root, hash, sessionId, STORE_DB_NAME)
     if (existsSync(p)) {
-      sessionDbPathCache.set(sessionId, p)
+      sessionDbPathCache.set(cacheKey, p)
       return p
     }
   }
   return null
 }
 
-export function readCursorStoreHistory(sessionId: string): HistoryEntry[] {
-  const dbPath = locateSessionStoreDbPath(sessionId)
+export function readCursorStoreHistory(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): HistoryEntry[] {
+  const dbPath = locateSessionStoreDbPath(sessionId, isolation)
   if (!dbPath) return []
 
   const db = openDb(dbPath)
@@ -372,10 +384,11 @@ function readRowsAfter(dbPath: string, afterRowId: number): Array<{ rowid: numbe
 
 export function watchCursorStoreHistory(
   sessionId: string,
-  onEntry: (entry: HistoryEntry) => void
+  onEntry: (entry: HistoryEntry) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
   let stopped = false
-  let dbPath: string | null = locateSessionStoreDbPath(sessionId)
+  let dbPath: string | null = locateSessionStoreDbPath(sessionId, isolation)
   let watcher: FSWatcher | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let retryTimer: ReturnType<typeof setInterval> | null = null
@@ -419,7 +432,7 @@ export function watchCursorStoreHistory(
   } else {
     retryTimer = setInterval(() => {
       if (stopped) return
-      const found = locateSessionStoreDbPath(sessionId)
+      const found = locateSessionStoreDbPath(sessionId, isolation)
       if (!found) return
       dbPath = found
       lastRowId = readLatestRowId(found)

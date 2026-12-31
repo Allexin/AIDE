@@ -17,6 +17,7 @@ import {
 import { getDefaultToolId, type SavedSessionEntry } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
 import {
+  applyIsolationEnvOverrides,
   buildBaseIsolationEnv,
   ensureIsolationDirectories,
   redactProjectPathForDiagnostics,
@@ -111,10 +112,7 @@ export function buildPtyLaunchEnv(
   }
   if (toolEnv) Object.assign(env, toolEnv)
   if (isolationCtx?.isolated && toolIsolationEnv) {
-    for (const [key, value] of Object.entries(toolIsolationEnv)) {
-      if (value === undefined) delete env[key]
-      else env[key] = value
-    }
+    applyIsolationEnvOverrides(env, toolIsolationEnv)
   }
   if (launchEnv) Object.assign(env, launchEnv)
   const resolved = ensurePosixLocalBinInPath(env, platformOpts)

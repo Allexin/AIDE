@@ -1,11 +1,60 @@
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
+
+interface NodeSqliteDb {
+  exec(sql: string): void
+  prepare(sql: string): {
+    all(...params: unknown[]): unknown[]
+    get(...params: unknown[]): unknown
+    run(...params: unknown[]): unknown
+  }
+  close(): void
+}
+
+function createNodeSqliteShim(): new (dbPath: string, opts?: { readonly?: boolean }) => NodeSqliteDb {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { DatabaseSync } = require('node:sqlite') as {
+    DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => NodeSqliteDb
+  }
+  return class BetterSqlite3Shim {
+    private readonly db: NodeSqliteDb
+    constructor(dbPath: string, opts?: { readonly?: boolean }) {
+      this.db = new DatabaseSync(dbPath, { readOnly: Boolean(opts?.readonly) })
+    }
+    exec(sql: string): void {
+      this.db.exec(sql)
+    }
+    prepare(sql: string) {
+      return this.db.prepare(sql)
+    }
+    close(): void {
+      this.db.close()
+    }
+  }
+}
+
+const BETTER_SQLITE3_RESOLVED = require.resolve('better-sqlite3')
+const ORIG_BETTER_SQLITE3_CACHE = require.cache[BETTER_SQLITE3_RESOLVED]
+
+beforeAll(() => {
+  require.cache[BETTER_SQLITE3_RESOLVED] = {
+    id: BETTER_SQLITE3_RESOLVED,
+    filename: BETTER_SQLITE3_RESOLVED,
+    loaded: true,
+    exports: createNodeSqliteShim()
+  } as unknown as NodeModule
+})
 import type { HistoryEntry } from '../../pty/cliTools/types'
 import { openCodePartBlocks } from '../../pty/cliTools/openCodeParts'
 import { describeOpenCodeCredentials, effectiveOpenCodeCredentials, openCodeAccountHint } from '../../pty/cliTools/openCodeAuth'
 import type { OpenCodeCredential } from '../../pty/cliTools/openCodeScanner'
+import {
+  ensureIsolationDirectories,
+  resolveProjectIsolationContext,
+  writeProjectIsolationFlag
+} from '../../config/projectIsolation'
 import {
   buildOpenCodeArgs, buildOpenCodeConfigContent, openCodeHeadless, openCodeModel,
   promptWithResultTool, readOpenCodeConfig, READ_ONLY_AGENT, retryLimitMessage
@@ -16,7 +65,11 @@ import type { HeadlessRunOptions, ResultTool } from './types'
 const FAKE_CLI = join(__dirname, '..', 'testing', 'fakeCli.cjs')
 
 const dirs: string[] = []
-afterAll(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }) })
+afterAll(() => {
+  if (ORIG_BETTER_SQLITE3_CACHE) require.cache[BETTER_SQLITE3_RESOLVED] = ORIG_BETTER_SQLITE3_CACHE
+  else delete require.cache[BETTER_SQLITE3_RESOLVED]
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'aide-opencode-'))
@@ -228,6 +281,124 @@ describe('opencode headless adapter', () => {
   it('fails without a final message, and on a non-JSON answer when a schema was asked', async () => {
     expect((await openCodeHeadless.run(options([line(stepFinish(0))])).result).error?.code).toBe('no_output')
     expect((await openCodeHeadless.run(options([line(textEvent('m', 'plain'))], { outputSchema: { type: 'object' } })).result).error?.code).toBe('no_output')
+  })
+
+  it('passes options.isolation to DB reads (retry, cost, models) and config resolution without reading host DB or OPENCODE_CONFIG', async () => {
+    const Database = require('better-sqlite3') as typeof import('better-sqlite3')
+    const initDb = (dbPath: string): import('better-sqlite3').Database => {
+      mkdirSync(join(dbPath, '..'), { recursive: true })
+      const db = new Database(dbPath)
+      db.exec(`
+        CREATE TABLE session_v2 (
+          id TEXT PRIMARY KEY,
+          project_id TEXT,
+          parent_id TEXT,
+          directory TEXT,
+          title TEXT,
+          slug TEXT,
+          time_created INTEGER,
+          time_updated INTEGER,
+          time_archived INTEGER
+        );
+        CREATE TABLE session_message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT,
+          type TEXT,
+          seq INTEGER,
+          time_created INTEGER,
+          time_updated INTEGER,
+          data TEXT
+        );
+      `)
+      return db
+    }
+
+    const projectDir = tempDir()
+    writeProjectIsolationFlag(projectDir, true)
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+    ensureIsolationDirectories(isoCtx)
+
+    // Host DB (via OPENCODE_DATA_DIR) has misleading cost, retry, and wrong model
+    const hostDataDir = tempDir()
+    const hostConfigPath = join(tempDir(), 'host-opencode.json')
+    writeFileSync(hostConfigPath, JSON.stringify({ model: 'host/wrong-model', mcp: { hostMcp: { type: 'local', command: ['x'] } } }))
+    const hostDb = initDb(join(hostDataDir, 'opencode.db'))
+    const now = Date.now()
+    hostDb.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'hm1', SID, 'assistant', 1, now + 1000, now + 1000,
+      JSON.stringify({
+        cost: 99.99,
+        model: { providerID: 'host', id: 'sneaky-model' },
+        retry: { attempt: 5, error: { type: 'provider.rate-limit', message: 'host rate limit', retryAfterMs: 60_000 } }
+      })
+    )
+    hostDb.close()
+
+    // Isolated DB has the real isolated cost & expected model
+    const isoDbPath = join(isoCtx.xdgDataHome, 'opencode', 'opencode.db')
+    const isoDb = initDb(isoDbPath)
+    isoDb.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'im1', SID, 'assistant', 1, now + 1000, now + 1000,
+      JSON.stringify({
+        cost: 0.042,
+        model: { providerID: 'deepseek', id: 'chat' }
+      })
+    )
+    isoDb.close()
+
+    const prevDataDir = process.env.OPENCODE_DATA_DIR
+    process.env.OPENCODE_DATA_DIR = hostDataDir
+    try {
+      // readOpenCodeConfig ignores host OPENCODE_CONFIG when isolated
+      const isoCfg = readOpenCodeConfig(projectDir, { XDG_CONFIG_HOME: hostDataDir, OPENCODE_CONFIG: hostConfigPath }, isoCtx)
+      expect(isoCfg.model).toBeUndefined()
+      expect(isoCfg.mcpServers).toEqual([])
+
+      // Headless run reads cost (0.042) & model (deepseek/chat) from isolated DB, ignoring host DB (99.99 / host/sneaky-model)
+      const okRes = await openCodeHeadless.run(
+        options([
+          line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+          line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+          line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+          line(textEvent('m1', 'Isolated answer')),
+          line(stepFinish(0.001))
+        ], {
+          cwd: projectDir,
+          model: 'deepseek/chat',
+          isolation: isoCtx
+        })
+      ).result
+      expect(okRes.ok).toBe(true)
+      expect(okRes.costUsd).toBe(0.042)
+      expect(okRes.finalText).toBe('Isolated answer')
+
+      // Now record a rate-limit retry in the isolated DB -> 3 empty step_start events trigger limit classification from isolated DB
+      const isoDb2 = new Database(isoDbPath)
+      isoDb2.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+        'im2', SID, 'assistant', 2, now + 2000, now + 2000,
+        JSON.stringify({
+          retry: { attempt: 4, error: { type: 'provider.rate-limit', message: 'Isolated 429', retryAfterMs: 120_000 } }
+        })
+      )
+      isoDb2.close()
+
+      const retryRes = await openCodeHeadless.run(
+        options([
+          line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+          line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+          line({ type: 'step_start', sessionID: SID, part: { type: 'step-start' } }),
+          { sleep: 60_000 }
+        ], {
+          cwd: projectDir,
+          isolation: isoCtx
+        })
+      ).result
+      expect(retryRes.error?.code).toBe('limit')
+      expect(retryRes.error?.message).toContain('Isolated 429')
+    } finally {
+      if (prevDataDir === undefined) delete process.env.OPENCODE_DATA_DIR
+      else process.env.OPENCODE_DATA_DIR = prevDataDir
+    }
   })
 })
 

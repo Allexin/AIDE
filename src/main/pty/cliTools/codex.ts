@@ -32,7 +32,9 @@ import {
 } from './codexScanner'
 import { getCodexUsageInfo } from './codexUsage'
 import {
+  applyIsolationEnvOverrides,
   buildBaseIsolationEnv,
+  buildCaseInsensitiveEnvUnsets,
   readProjectIsolationFlag,
   resolveProjectIsolationContext,
   type ProjectIsolationContext
@@ -54,22 +56,6 @@ export const CODEX_ISOLATION_UNSET_AUTH_ENV = [
   'CODEX_API_KEY',
   'AZURE_OPENAI_API_KEY'
 ] as const
-
-function buildCodexUnsetAuthOverrides(
-  parentEnv: NodeJS.ProcessEnv = process.env
-): Record<string, undefined> {
-  const overrides: Record<string, undefined> = {}
-  const upperNames = new Set(CODEX_ISOLATION_UNSET_AUTH_ENV.map((name) => name.toUpperCase()))
-  for (const name of CODEX_ISOLATION_UNSET_AUTH_ENV) {
-    overrides[name] = undefined
-  }
-  for (const key of Object.keys(parentEnv)) {
-    if (upperNames.has(key.toUpperCase())) {
-      overrides[key] = undefined
-    }
-  }
-  return overrides
-}
 
 function resolveEffectiveCodexIsolation(
   projectPath: string,
@@ -227,12 +213,10 @@ export function buildCodexLoginStatusOptions(
     ...baseEnv,
     ...buildBaseIsolationEnv(isolation)
   }
-  for (const key of Object.keys(buildCodexUnsetAuthOverrides(env))) {
-    delete env[key]
-  }
-  if (isolation.homeDir) {
-    env.CODEX_HOME = join(isolation.homeDir, '.codex')
-  }
+  applyIsolationEnvOverrides(env, {
+    ...buildCaseInsensitiveEnvUnsets(CODEX_ISOLATION_UNSET_AUTH_ENV, env),
+    ...(isolation.homeDir ? { CODEX_HOME: join(isolation.homeDir, '.codex') } : {})
+  })
   return {
     args: ['login', 'status', '-c', CODEX_FILE_AUTH_OVERRIDE],
     env
@@ -372,7 +356,7 @@ export const codexTool: CliTool = {
   getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
     if (!ctx.isolated || !ctx.homeDir) return {}
     return {
-      ...buildCodexUnsetAuthOverrides(),
+      ...buildCaseInsensitiveEnvUnsets(CODEX_ISOLATION_UNSET_AUTH_ENV),
       CODEX_HOME: join(ctx.homeDir, '.codex')
     }
   },

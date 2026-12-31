@@ -1,13 +1,18 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
-import { dirname, join } from 'path'
-import { findExecutable, isMac, isWindows, listProcesses } from '../../platform'
+import { dirname, join, posix, win32 } from 'path'
+import { findExecutable, listProcesses } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import { cursorHeadless } from '../../pipeline/headless/cursorHeadless'
 import type { CliTool, SettingsField, UsageInfo, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  buildCaseInsensitiveEnvUnsets,
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { removeLaunchPath, shellLiteral, tabLaunchPath, writeLaunchFile } from './launchFiles'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
 import { cliLog } from './cliLogger'
@@ -157,29 +162,79 @@ export function buildCursorProxyEnv(proxy: string | null | undefined): Record<st
   }
 }
 
-function getCursorRootDir(): string {
-  if (isWindows) {
-    const appData = process.env.APPDATA
-    return appData ? join(appData, 'Cursor') : join(homedir(), 'AppData', 'Roaming', 'Cursor')
+/** Inherited host auth / credential-store env vars stripped from isolated Cursor Agent launches (REQ-5). */
+export const CURSOR_ISOLATION_UNSET_AUTH_ENV = [
+  'CURSOR_AUTH_TOKEN',
+  'CURSOR_API_KEY',
+  'CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER'
+] as const
+
+function resolveEffectiveCursorIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (projectPath && readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
+function pathJoinFor(platform: NodeJS.Platform): (...paths: string[]) => string {
+  if (platform === process.platform) return join
+  return platform === 'win32' ? win32.join : posix.join
+}
+
+export function getCursorRootDir(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  if (isolation?.isolated) {
+    if (platform === 'win32') return pjoin(isolation.appDataDir, 'Cursor')
+    if (platform === 'darwin') return pjoin(isolation.homeDir, 'Library', 'Application Support', 'Cursor')
+    return pjoin(isolation.xdgConfigHome, 'Cursor')
   }
-  if (isMac) {
-    return join(homedir(), 'Library', 'Application Support', 'Cursor')
+  if (platform === 'win32') {
+    const appData = process.env.APPDATA
+    return appData ? pjoin(appData, 'Cursor') : pjoin(homedir(), 'AppData', 'Roaming', 'Cursor')
+  }
+  if (platform === 'darwin') {
+    return pjoin(homedir(), 'Library', 'Application Support', 'Cursor')
   }
   // Linux: follow XDG, defaulting to ~/.config/Cursor
   const xdg = process.env.XDG_CONFIG_HOME
-  return join(xdg && xdg.trim() ? xdg : join(homedir(), '.config'), 'Cursor')
+  return pjoin(xdg && xdg.trim() ? xdg : pjoin(homedir(), '.config'), 'Cursor')
 }
 
-function getCursorAuthPath(): string {
-  return join(getCursorRootDir(), 'auth.json')
+export function getCursorAuthPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  if (isolation?.isolated) {
+    if (platform === 'win32') return pjoin(isolation.appDataDir, 'Cursor', 'auth.json')
+    if (platform === 'darwin') return pjoin(isolation.homeDir, 'Library', 'Application Support', 'Cursor', 'auth.json')
+    // Linux: Cursor CLI's getAuthFilePath uses lowercase `<XDG_CONFIG_HOME>/cursor/auth.json`
+    return pjoin(isolation.xdgConfigHome, 'cursor', 'auth.json')
+  }
+  return pjoin(getCursorRootDir(isolation, platform), 'auth.json')
 }
 
-function getCursorStateDbPath(): string {
-  return join(getCursorRootDir(), 'User', 'globalStorage', 'state.vscdb')
+export function getCursorStateDbPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  return pjoin(getCursorRootDir(isolation, platform), 'User', 'globalStorage', 'state.vscdb')
 }
 
-function openStateDb(readonly: boolean): BetterSqlite3Database | null {
-  const dbPath = getCursorStateDbPath()
+function openStateDb(
+  readonly: boolean,
+  isolation?: ProjectIsolationContext | null
+): BetterSqlite3Database | null {
+  const dbPath = getCursorStateDbPath(isolation)
   if (!existsSync(dbPath)) return null
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -201,8 +256,8 @@ function decodeSqlValue(value: unknown): string | null {
   }
 }
 
-function readAuthJson(): CursorAuthJson {
-  const authPath = getCursorAuthPath()
+function readAuthJson(isolation?: ProjectIsolationContext | null): CursorAuthJson {
+  const authPath = getCursorAuthPath(isolation)
   if (!existsSync(authPath)) return {}
   try {
     return JSON.parse(readFileSync(authPath, 'utf-8')) as CursorAuthJson
@@ -211,8 +266,13 @@ function readAuthJson(): CursorAuthJson {
   }
 }
 
-function getCursorCliConfigPath(): string {
-  return join(homedir(), '.cursor', 'cli-config.json')
+export function getCursorCliConfigPath(
+  isolation?: ProjectIsolationContext | null,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pjoin = pathJoinFor(platform)
+  const baseHome = isolation?.isolated && isolation.homeDir ? isolation.homeDir : homedir()
+  return pjoin(baseHome, '.cursor', 'cli-config.json')
 }
 
 interface CursorCliAuthInfo {
@@ -224,8 +284,8 @@ interface CursorCliAuthInfo {
 
 // Cursor moved the CLI session token to auth.json, which carries no identity.
 // The signed-in email now lives in cli-config.json.
-function readCliAuthInfo(): CursorCliAuthInfo {
-  const configPath = getCursorCliConfigPath()
+function readCliAuthInfo(isolation?: ProjectIsolationContext | null): CursorCliAuthInfo {
+  const configPath = getCursorCliConfigPath(isolation)
   if (!existsSync(configPath)) return {}
   try {
     const parsed = JSON.parse(readFileSync(configPath, 'utf-8')) as { authInfo?: CursorCliAuthInfo }
@@ -243,9 +303,12 @@ function writeJsonAtomic(filePath: string, payload: unknown): void {
   renameSync(tmp, filePath)
 }
 
-function readStateKeyMap(keys: string[]): Record<string, string> {
+function readStateKeyMap(
+  keys: string[],
+  isolation?: ProjectIsolationContext | null
+): Record<string, string> {
   if (keys.length === 0) return {}
-  const db = openStateDb(true)
+  const db = openStateDb(true, isolation)
   if (!db) return {}
   try {
     const placeholders = keys.map(() => '?').join(', ')
@@ -270,8 +333,8 @@ function readStateKeyMap(keys: string[]): Record<string, string> {
   }
 }
 
-function readAppUserFromStateDb(): CursorStateAppUser {
-  const keyMap = readStateKeyMap([APP_USER_KEY])
+function readAppUserFromStateDb(isolation?: ProjectIsolationContext | null): CursorStateAppUser {
+  const keyMap = readStateKeyMap([APP_USER_KEY], isolation)
   const raw = keyMap[APP_USER_KEY]
   if (!raw) return {}
   try {
@@ -285,8 +348,8 @@ function readAppUserFromStateDb(): CursorStateAppUser {
   }
 }
 
-function loadCurrentAccountBundle(): CursorAccountBundle {
-  const auth = readAuthJson()
+function loadCurrentAccountBundle(isolation?: ProjectIsolationContext | null): CursorAccountBundle {
+  const auth = readAuthJson(isolation)
   const keyMap = readStateKeyMap([
     'cursorAuth/accessToken',
     'cursorAuth/refreshToken',
@@ -297,9 +360,9 @@ function loadCurrentAccountBundle(): CursorAccountBundle {
     'cursorAuth/openAIKey',
     'cursorAuth/claudeKey',
     'cursorAuth/googleKey'
-  ])
-  const appUser = readAppUserFromStateDb()
-  const cliAuthInfo = readCliAuthInfo()
+  ], isolation)
+  const appUser = readAppUserFromStateDb(isolation)
+  const cliAuthInfo = readCliAuthInfo(isolation)
   const stateAccessToken = keyMap['cursorAuth/accessToken']
   const stateRefreshToken = keyMap['cursorAuth/refreshToken']
   if (!stateAccessToken && !stateRefreshToken && (auth.accessToken || auth.refreshToken)) {
@@ -325,9 +388,12 @@ function loadCurrentAccountBundle(): CursorAccountBundle {
   }
 }
 
-function writeAccountBundle(bundle: CursorAccountBundle): void {
-  const authPath = getCursorAuthPath()
-  const prevAuth = readAuthJson()
+function writeAccountBundle(
+  bundle: CursorAccountBundle,
+  isolation?: ProjectIsolationContext | null
+): void {
+  const authPath = getCursorAuthPath(isolation)
+  const prevAuth = readAuthJson(isolation)
   const nextAuth: CursorAuthJson = {
     ...prevAuth,
     accessToken: bundle.accessToken ?? '',
@@ -335,11 +401,42 @@ function writeAccountBundle(bundle: CursorAccountBundle): void {
   }
   writeJsonAtomic(authPath, nextAuth)
 
-  const db = openStateDb(false)
+  if (isolation?.isolated) {
+    // Isolated projects run CLI-only (without Cursor IDE's state.vscdb), so mirror
+    // email identity into isolated cli-config.json (where Cursor CLI keeps authInfo).
+    const cliConfigPath = getCursorCliConfigPath(isolation)
+    let parsed: Record<string, unknown> = {}
+    if (existsSync(cliConfigPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(cliConfigPath, 'utf-8')) as unknown
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>
+        }
+      } catch {
+        parsed = {}
+      }
+    }
+    if (bundle.email) {
+      const prevAuthInfo =
+        parsed.authInfo && typeof parsed.authInfo === 'object' && !Array.isArray(parsed.authInfo)
+          ? (parsed.authInfo as Record<string, unknown>)
+          : {}
+      writeJsonAtomic(cliConfigPath, {
+        ...parsed,
+        authInfo: { ...prevAuthInfo, email: bundle.email }
+      })
+    } else if (bundle.email === '' && existsSync(cliConfigPath) && 'authInfo' in parsed) {
+      const nextConfig = { ...parsed }
+      delete nextConfig.authInfo
+      writeJsonAtomic(cliConfigPath, nextConfig)
+    }
+  }
+
+  const db = openStateDb(false, isolation)
   if (!db) return
 
   try {
-    const currentAppUser = readAppUserFromStateDb()
+    const currentAppUser = readAppUserFromStateDb(isolation)
     const tx = db.transaction(() => {
       const upsert = db.prepare(`
         INSERT INTO ItemTable(key, value)
@@ -751,11 +848,24 @@ export function cursorMcpPlugin(servers: LaunchMcpServer[]): string {
 export const cursorAgentTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
+  supportsIsolation: true,
   installUrl: 'https://cursor.com/docs/cli/installation',
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    if (!ctx.isolated || !ctx.homeDir) return {}
+    const cursorDir = join(ctx.homeDir, '.cursor')
+    return {
+      ...buildCaseInsensitiveEnvUnsets(CURSOR_ISOLATION_UNSET_AUTH_ENV),
+      CURSOR_CONFIG_DIR: cursorDir,
+      CURSOR_DATA_DIR: cursorDir
+    }
+  },
 
   skillDirs: {
     project: ['.cursor/skills'],
-    global: (home) => [join(home, '.cursor', 'skills')]
+    global: (home, isolation) => [
+      join(isolation?.isolated && isolation.homeDir ? isolation.homeDir : home, '.cursor', 'skills')
+    ]
   },
 
   headless: cursorHeadless,
@@ -808,31 +918,37 @@ export const cursorAgentTool: CliTool = {
     return 'pending'
   },
 
-  async scanSessions(projectPath: string) {
-    return scanCursorSessions(projectPath, TOOL_NAME)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext) {
+    return scanCursorSessions(projectPath, TOOL_NAME, isolation)
   },
 
-  watchForNewSessions(projectPath: string, onNew): () => void {
-    return watchCursorSessions(projectPath, TOOL_NAME, onNew)
+  watchForNewSessions(projectPath: string, onNew, isolation?: ProjectIsolationContext): () => void {
+    return watchCursorSessions(projectPath, TOOL_NAME, onNew, isolation)
   },
 
-  getSessionPreview(projectPath: string, sessionId: string) {
-    return readCursorSessionPreview(projectPath, sessionId)
+  getSessionPreview(projectPath: string, sessionId: string, isolation?: ProjectIsolationContext) {
+    return readCursorSessionPreview(projectPath, sessionId, isolation)
   },
 
-  async getSessionHistory(projectPath: string, sessionId: string) {
-    const fromStore = readCursorStoreHistory(sessionId)
+  async getSessionHistory(projectPath: string, sessionId: string, isolation?: ProjectIsolationContext) {
+    const effectiveIsolation = resolveEffectiveCursorIsolation(projectPath, isolation)
+    const fromStore = readCursorStoreHistory(sessionId, effectiveIsolation)
     if (fromStore.length > 0) return fromStore
-    return readCursorSessionHistory(projectPath, sessionId)
+    return readCursorSessionHistory(projectPath, sessionId, effectiveIsolation)
   },
 
-  subscribeToSessionHistory(projectPath: string, sessionId: string, onEntry) {
-    void projectPath
-    return watchCursorStoreHistory(sessionId, onEntry)
+  subscribeToSessionHistory(
+    projectPath: string,
+    sessionId: string,
+    onEntry,
+    isolation?: ProjectIsolationContext
+  ) {
+    const effectiveIsolation = resolveEffectiveCursorIsolation(projectPath, isolation)
+    return watchCursorStoreHistory(sessionId, onEntry, effectiveIsolation)
   },
 
-  getSessionFilePath(projectPath: string, sessionId: string): string {
-    return getCursorSessionFilePath(projectPath, sessionId)
+  getSessionFilePath(projectPath: string, sessionId: string, isolation?: ProjectIsolationContext): string {
+    return getCursorSessionFilePath(projectPath, sessionId, isolation)
   },
 
   async resolveOwnerPid(candidatePids: number[]): Promise<number | null> {
@@ -920,25 +1036,28 @@ export const cursorAgentTool: CliTool = {
     return true
   },
 
-  async isLoggedIn(): Promise<boolean> {
-    const bundle = loadCurrentAccountBundle()
+  async isLoggedIn(isolation?: ProjectIsolationContext): Promise<boolean> {
+    const bundle = loadCurrentAccountBundle(isolation)
     return !!bundle.accessToken
   },
 
-  async getLoginIdentifier(): Promise<string | null> {
-    const bundle = loadCurrentAccountBundle()
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    const bundle = loadCurrentAccountBundle(isolation)
     return bundle.email ?? null
   },
 
-  async exportCredentials(): Promise<Record<string, unknown> | null> {
-    const bundle = loadCurrentAccountBundle()
+  async exportCredentials(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null> {
+    const bundle = loadCurrentAccountBundle(isolation)
     if (!bundle.accessToken || !bundle.refreshToken) return null
     return bundle as Record<string, unknown>
   },
 
-  async importCredentials(credentials: Record<string, unknown>): Promise<void> {
-    usageSuppressed = true
-    const current = loadCurrentAccountBundle()
+  async importCredentials(
+    credentials: Record<string, unknown>,
+    isolation?: ProjectIsolationContext
+  ): Promise<void> {
+    if (!isolation?.isolated) usageSuppressed = true
+    const current = loadCurrentAccountBundle(isolation)
     const next: CursorAccountBundle = {
       ...current,
       email: typeof credentials.email === 'string' ? credentials.email : current.email,
@@ -952,12 +1071,12 @@ export const cursorAgentTool: CliTool = {
       googleKey: typeof credentials.googleKey === 'string' ? credentials.googleKey : current.googleKey,
       teamIds: Array.isArray(credentials.teamIds) ? credentials.teamIds : current.teamIds
     }
-    writeAccountBundle(next)
+    writeAccountBundle(next, isolation)
   },
 
-  async clearCredentials(): Promise<void> {
-    usageSuppressed = true
-    const current = loadCurrentAccountBundle()
+  async clearCredentials(isolation?: ProjectIsolationContext): Promise<void> {
+    if (!isolation?.isolated) usageSuppressed = true
+    const current = loadCurrentAccountBundle(isolation)
     const next: CursorAccountBundle = {
       ...current,
       email: '',
@@ -971,7 +1090,7 @@ export const cursorAgentTool: CliTool = {
       googleKey: '',
       teamIds: []
     }
-    writeAccountBundle(next)
+    writeAccountBundle(next, isolation)
   },
 
   async getUsageInfo(cacheMaxAgeMs = DEFAULT_USAGE_CACHE_MAX_AGE_MS, isolation?: ProjectIsolationContext): Promise<UsageInfo | null> {

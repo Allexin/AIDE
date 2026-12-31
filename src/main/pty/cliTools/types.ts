@@ -232,11 +232,11 @@ export interface CliTool {
 
   /** What the Account Manager should tell about the current login beyond logged in / not, e.g.
    *  why there is nothing to save although the CLI works. Null when there is nothing to add. */
-  accountHint?(): Promise<string | null>
+  accountHint?(isolation?: ProjectIsolationContext): Promise<string | null>
 
   /** Re-read what the account state depends on but is cached (the Account Manager calls it
    *  whenever it shows the tool, so what it shows is current). */
-  refreshAccountState?(): Promise<void>
+  refreshAccountState?(isolation?: ProjectIsolationContext): Promise<void>
 
   /** Whether running sessions must be restarted to pick up credentials written
    *  by importCredentials/clearCredentials. Omitted means true. Return false

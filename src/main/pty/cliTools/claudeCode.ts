@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto'
 import { session } from 'electron'
 import type { CliTool, CliSession, CompactionSource, SettingsField, UsageInfo, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
 import {
+  buildCaseInsensitiveEnvUnsets,
   readProjectIsolationFlag,
   resolveProjectIsolationContext,
   type ProjectIsolationContext
@@ -241,23 +242,6 @@ export const CLAUDE_ISOLATION_UNSET_AUTH_ENV = [
   'ANTHROPIC_FOUNDRY_API_KEY'
 ] as const
 
-function buildUnsetAuthOverrides(
-  names: readonly string[],
-  parentEnv: NodeJS.ProcessEnv = process.env
-): Record<string, undefined> {
-  const overrides: Record<string, undefined> = {}
-  const upperNames = new Set(names.map((name) => name.toUpperCase()))
-  for (const name of names) {
-    overrides[name] = undefined
-  }
-  for (const key of Object.keys(parentEnv)) {
-    if (upperNames.has(key.toUpperCase())) {
-      overrides[key] = undefined
-    }
-  }
-  return overrides
-}
-
 export const claudeCodeTool: CliTool = {
   id: 'claude-code',
   name: TOOL_NAME,
@@ -267,7 +251,7 @@ export const claudeCodeTool: CliTool = {
   getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
     if (!ctx.isolated || !ctx.homeDir) return {}
     return {
-      ...buildUnsetAuthOverrides(CLAUDE_ISOLATION_UNSET_AUTH_ENV),
+      ...buildCaseInsensitiveEnvUnsets(CLAUDE_ISOLATION_UNSET_AUTH_ENV),
       CLAUDE_CONFIG_DIR: join(ctx.homeDir, '.claude')
     }
   },

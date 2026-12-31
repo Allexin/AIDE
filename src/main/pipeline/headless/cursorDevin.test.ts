@@ -3,7 +3,19 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { join } from 'path'
 import { tmpdir } from 'os'
 import type { HistoryEntry } from '../../pty/cliTools/types'
-import { buildCursorArgs, buildCursorConfig, cursorHeadless, latestCursorVersion, prepareCursorHome } from './cursorHeadless'
+import {
+  buildCursorArgs,
+  buildCursorConfig,
+  cursorHeadless,
+  latestCursorVersion,
+  prepareCursorHome,
+  resolveCursorExecutable
+} from './cursorHeadless'
+import {
+  ensureIsolationDirectories,
+  resolveProjectIsolationContext,
+  writeProjectIsolationFlag
+} from '../../config/projectIsolation'
 import { buildDevinArgs, buildDevinConfig, devinHeadless, readDevinExport } from './devinHeadless'
 import type { HeadlessRunOptions } from './types'
 
@@ -119,6 +131,68 @@ describe('cursor headless adapter', () => {
   it('needs a state directory', async () => {
     const result = await cursorHeadless.run({ ...options([]), stateDir: undefined }).result
     expect(result.error?.code).toBe('spawn_failed')
+  })
+
+  it('falls back to host LOCALAPPDATA when locating cursor-agent on Windows with isolated LOCALAPPDATA', () => {
+    const hostLocalAppData = tempDir()
+    const isolatedLocalAppData = tempDir()
+    const versionDir = join(hostLocalAppData, 'cursor-agent', 'versions', '2026.10.01-abcdef1')
+    mkdirSync(versionDir, { recursive: true })
+    writeFileSync(join(versionDir, 'node.exe'), '')
+    writeFileSync(join(versionDir, 'index.js'), '')
+
+    // Redirected LOCALAPPDATA has no cursor-agent -> falls back to hostLocalAppData
+    const resolved = resolveCursorExecutable(
+      { PATH: '', LOCALAPPDATA: isolatedLocalAppData },
+      { platform: 'win32', hostLocalAppData }
+    )
+    expect(resolved).toEqual({
+      command: join(versionDir, 'node.exe'),
+      args: [join(versionDir, 'index.js')]
+    })
+
+    // When env.LOCALAPPDATA itself contains cursor-agent, it wins over hostLocalAppData
+    const overrideVersionDir = join(isolatedLocalAppData, 'cursor-agent', 'versions', '2026.11.02-1234567')
+    mkdirSync(overrideVersionDir, { recursive: true })
+    writeFileSync(join(overrideVersionDir, 'node.exe'), '')
+    writeFileSync(join(overrideVersionDir, 'index.js'), '')
+    const preferred = resolveCursorExecutable(
+      { PATH: '', LOCALAPPDATA: isolatedLocalAppData },
+      { platform: 'win32', hostLocalAppData }
+    )
+    expect(preferred).toEqual({
+      command: join(overrideVersionDir, 'node.exe'),
+      args: [join(overrideVersionDir, 'index.js')]
+    })
+  })
+
+  it('prepareCursorHome reads user model strictly from isolated .cursor/cli-config.json when isolated', () => {
+    const projectDir = tempDir()
+    writeProjectIsolationFlag(projectDir, true)
+    const isoCtx = resolveProjectIsolationContext(projectDir, { isolated: true })
+    ensureIsolationDirectories(isoCtx)
+
+    const hostConfigDir = tempDir()
+    writeFileSync(
+      join(hostConfigDir, 'cli-config.json'),
+      JSON.stringify({ model: { modelId: 'host-model' } })
+    )
+    const isoCursorDir = join(isoCtx.homeDir, '.cursor')
+    mkdirSync(isoCursorDir, { recursive: true })
+    writeFileSync(
+      join(isoCursorDir, 'cli-config.json'),
+      JSON.stringify({ model: { modelId: 'isolated-model' } })
+    )
+
+    const stateDir = join(isoCtx.headlessDir, 'cursor-agent')
+    const home = prepareCursorHome(
+      stateDir,
+      'read-only',
+      { CURSOR_CONFIG_DIR: hostConfigDir, XDG_CONFIG_HOME: hostConfigDir },
+      isoCtx
+    )
+    const config = JSON.parse(readFileSync(join(home, 'cli-config.json'), 'utf8'))
+    expect(config.model).toEqual({ modelId: 'isolated-model' })
   })
 })
 

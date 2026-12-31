@@ -1,5 +1,6 @@
 import { join } from 'path'
 import {
+  applyIsolationEnvOverrides,
   buildBaseIsolationEnv,
   ensureIsolationDirectories,
   resolveProjectIsolationContext,
@@ -71,11 +72,7 @@ export function startHeadless(
   const toolEnv = tool.getEnvOverrides?.()
   if (toolEnv) Object.assign(env, toolEnv)
   if (isolated && isolation && tool.getIsolationEnvOverrides) {
-    const isoOverrides = tool.getIsolationEnvOverrides(isolation)
-    for (const [k, v] of Object.entries(isoOverrides)) {
-      if (v === undefined) delete env[k]
-      else env[k] = v
-    }
+    applyIsolationEnvOverrides(env, tool.getIsolationEnvOverrides(isolation))
   }
 
   return tool.headless.run({

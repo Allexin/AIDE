@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFil
 import { delimiter, join } from 'path'
 import { homedir } from 'os'
 import { runProcess } from '../processRunner'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { classifyFailure, isClassifiedFailure, failedRun, parseFinalJson, parseJsonLine, processError, promptWithRoleAndSchema, resolveExecutable } from './common'
 import { cursorToolView } from '../../pty/cliTools/toolViews'
 import type { HistoryBlock } from '../../pty/cliTools/types'
@@ -68,13 +69,21 @@ export function latestCursorVersion(root: string): { command: string; args: stri
  * PATH; they run the newest version's bundled node with its index.js, which is
  * what is spawned here.
  */
-export function resolveCursorExecutable(env: NodeJS.ProcessEnv = process.env): { command: string; args: string[] } | null {
-  if (process.platform !== 'win32') {
-    const direct = resolveExecutable('cursor-agent', env) ?? resolveExecutable('agent', env)
+export function resolveCursorExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  opts?: { platform?: NodeJS.Platform; hostLocalAppData?: string }
+): { command: string; args: string[] } | null {
+  const platform = opts?.platform ?? process.platform
+  if (platform !== 'win32') {
+    const direct = resolveExecutable('cursor-agent', env, { platform }) ?? resolveExecutable('agent', env, { platform })
     return direct ? { command: direct, args: [] } : null
   }
   const roots = (env.PATH ?? env.Path ?? '').split(delimiter).filter((dir) => dir && existsSync(join(dir, 'cursor-agent.ps1')))
   if (env.LOCALAPPDATA) roots.push(join(env.LOCALAPPDATA, 'cursor-agent'))
+  const hostLocalAppData = opts?.hostLocalAppData ?? process.env.LOCALAPPDATA
+  if (hostLocalAppData && hostLocalAppData !== env.LOCALAPPDATA) {
+    roots.push(join(hostLocalAppData, 'cursor-agent'))
+  }
   for (const root of roots) {
     const found = latestCursorVersion(root)
     if (found) return found
@@ -85,7 +94,8 @@ export function resolveCursorExecutable(env: NodeJS.ProcessEnv = process.env): {
 // ── Config homes ──────────────────────────────────────────────────────────────
 
 /** The user's own Cursor config directory, resolved the way Cursor does. */
-function userConfigDir(env: NodeJS.ProcessEnv): string {
+function userConfigDir(env: NodeJS.ProcessEnv, isolation?: ProjectIsolationContext | null): string {
+  if (isolation?.isolated && isolation.homeDir) return join(isolation.homeDir, '.cursor')
   if (env.CURSOR_CONFIG_DIR?.trim()) return env.CURSOR_CONFIG_DIR
   if (env.XDG_CONFIG_HOME?.trim()) return join(env.XDG_CONFIG_HOME, 'cursor')
   return join(homedir(), '.cursor')
@@ -112,7 +122,12 @@ export function buildCursorConfig(existing: Record<string, unknown>, user: Recor
 }
 
 /** Prepare <stateDir>/<profile> with its config and the shared chats junction; returns the config dir. */
-export function prepareCursorHome(stateDir: string, permissions: PermissionProfile, env: NodeJS.ProcessEnv): string {
+export function prepareCursorHome(
+  stateDir: string,
+  permissions: PermissionProfile,
+  env: NodeJS.ProcessEnv,
+  isolation?: ProjectIsolationContext | null
+): string {
   const chats = join(stateDir, 'chats')
   const home = join(stateDir, permissions)
   mkdirSync(chats, { recursive: true })
@@ -120,7 +135,11 @@ export function prepareCursorHome(stateDir: string, permissions: PermissionProfi
   const link = join(home, 'chats')
   if (!existsSync(link)) symlinkSync(chats, link, 'junction')
   const configPath = join(home, 'cli-config.json')
-  const config = buildCursorConfig(readJson(configPath), readJson(join(userConfigDir(env), 'cli-config.json')), permissions)
+  const config = buildCursorConfig(
+    readJson(configPath),
+    readJson(join(userConfigDir(env, isolation), 'cli-config.json')),
+    permissions
+  )
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
   return home
 }
@@ -185,7 +204,7 @@ export const cursorHeadless: HeadlessCapability = {
 
     let configDir: string
     try {
-      configDir = prepareCursorHome(options.stateDir, options.permissions, options.env)
+      configDir = prepareCursorHome(options.stateDir, options.permissions, options.env, options.isolation)
     } catch (err) {
       return failedRun('spawn_failed', `Cursor Agent config home could not be prepared: ${err instanceof Error ? err.message : String(err)}`)
     }

@@ -349,6 +349,62 @@ export function buildBaseIsolationEnv(
   return env
 }
 
+/**
+ * Builds an environment-override map setting each listed variable name — plus
+ * any case-variant key currently present in `parentEnv` (e.g. `openai_api_key`
+ * on Windows) — to `undefined` so child-process env builders strip them.
+ */
+export function buildCaseInsensitiveEnvUnsets(
+  names: readonly string[],
+  parentEnv: NodeJS.ProcessEnv = process.env
+): Record<string, undefined> {
+  const overrides: Record<string, undefined> = {}
+  const upperNames = new Set(names.map((name) => name.toUpperCase()))
+  for (const name of names) {
+    overrides[name] = undefined
+  }
+  for (const key of Object.keys(parentEnv)) {
+    if (upperNames.has(key.toUpperCase())) {
+      overrides[key] = undefined
+    }
+  }
+  return overrides
+}
+
+/**
+ * Applies isolation environment overrides to `targetEnv` in place, matching
+ * existing keys case-insensitively so mixed-case inherited variables (e.g.
+ * `openai_api_key` or `cursor_config_dir`) are removed before applying unsets
+ * or replacements.
+ */
+export function applyIsolationEnvOverrides(
+  targetEnv: Record<string, string | undefined>,
+  overrides: Record<string, string | undefined>
+): void {
+  const existingByUpper = new Map<string, string[]>()
+  for (const existingKey of Object.keys(targetEnv)) {
+    const upper = existingKey.toUpperCase()
+    const list = existingByUpper.get(upper)
+    if (list) list.push(existingKey)
+    else existingByUpper.set(upper, [existingKey])
+  }
+
+  for (const [key, value] of Object.entries(overrides)) {
+    const upper = key.toUpperCase()
+    const matches = existingByUpper.get(upper)
+    if (matches) {
+      for (const match of matches) {
+        delete targetEnv[match]
+      }
+      existingByUpper.delete(upper)
+    }
+    if (value !== undefined) {
+      targetEnv[key] = value
+      existingByUpper.set(upper, [key])
+    }
+  }
+}
+
 interface GitExcludeTarget {
   excludePath: string
   /** POSIX-style path of `projectDir` relative to the repo/worktree root (`''` at root). */

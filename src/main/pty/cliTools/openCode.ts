@@ -16,7 +16,12 @@ import { join } from 'path'
 import { listProcesses, waitForPosixShellPathHydration } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import type { CliTool, CliSession, UsageInfo, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
+import {
+  buildCaseInsensitiveEnvUnsets,
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import type { HookBinding } from '../../hooks/hookServer'
 import { tabActivity } from '../tabActivity'
 import { getToolConfig, updateToolConfig } from '../../config/appConfig'
@@ -32,7 +37,18 @@ import {
   watchOpenCodeMessages
 } from './openCodeScanner'
 import type { OpenCodeCredential } from './openCodeScanner'
-import { activeOpenCodeCredentials, clearOpenCodeCredentials, configKeyProviders, describeOpenCodeCredentials, exportOpenCodeCredentials, importOpenCodeAccount, openCodeAccountHint, refreshOrphanIntegrations } from './openCodeAuth'
+import {
+  OPENCODE_ISOLATION_UNSET_ENV,
+  activeOpenCodeCredentials,
+  clearOpenCodeCredentials,
+  configKeyProviders,
+  describeOpenCodeCredentials,
+  exportOpenCodeCredentials,
+  importOpenCodeAccount,
+  openCodeAccountHint,
+  refreshOrphanIntegrations
+} from './openCodeAuth'
+export { OPENCODE_ISOLATION_UNSET_ENV } from './openCodeAuth'
 import { openCodeHeadless, openCodeMajorVersion, resolveOpenCodeExecutable } from '../../pipeline/headless/openCodeHeadless'
 
 const TOOL_ID = 'open-code'
@@ -155,14 +171,40 @@ function openCodeCommandName(): string {
   return 'opencode'
 }
 
+function resolveEffectiveOpenCodeIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (projectPath && readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
 export const openCodeTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
+  supportsIsolation: true,
   installUrl: 'https://opencode.ai',
+
+  getIsolationEnvOverrides(ctx: ProjectIsolationContext): Record<string, string | undefined> {
+    if (!ctx.isolated || !ctx.xdgDataHome) return {}
+    return buildCaseInsensitiveEnvUnsets(OPENCODE_ISOLATION_UNSET_ENV)
+  },
 
   skillDirs: {
     project: ['.opencode/skills'],
-    global: (home) => [join(process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'opencode', 'skills')]
+    global: (home, isolation) => [
+      join(
+        isolation?.isolated && isolation.xdgConfigHome
+          ? isolation.xdgConfigHome
+          : process.env.XDG_CONFIG_HOME?.trim() || join(home, '.config'),
+        'opencode',
+        'skills'
+      )
+    ]
   },
 
   headless: openCodeHeadless,
@@ -185,11 +227,13 @@ export const openCodeTool: CliTool = {
   aideMcp: { supported: true },
 
   prepareLaunch(ctx: LaunchContext): LaunchAdditions {
+    const effectiveIsolation = resolveEffectiveOpenCodeIsolation(ctx.projectPath, ctx.isolation)
+    const isolated = Boolean(effectiveIsolation?.isolated)
     let pluginDir: string | null = null
     let hookUrl: string | null = null
     if (ctx.hook) {
       try {
-        pluginDir = ensureOpenCodeHookPlugin(launchFilesDir(ctx.isolation))
+        pluginDir = ensureOpenCodeHookPlugin(launchFilesDir(effectiveIsolation))
         hookUrl = buildOpenCodeHookUrl(ctx.tabId, ctx.hook)
       } catch (err) {
         cliLog(LOG_CH, `[hooks] failed to prepare hook plugin for ${ctx.tabId}: ${err instanceof Error ? err.message : String(err)}`)
@@ -202,7 +246,7 @@ export const openCodeTool: CliTool = {
       OPENCODE_CONFIG_CONTENT: openCodeLaunchConfigContent({
         mcpServers: ctx.mcpServers,
         pluginDir,
-        existing: process.env.OPENCODE_CONFIG_CONTENT
+        existing: isolated ? undefined : process.env.OPENCODE_CONFIG_CONTENT
       })
     }
     if (hookUrl) env.AIDE_OPENCODE_HOOK_URL = hookUrl
@@ -282,8 +326,8 @@ export const openCodeTool: CliTool = {
 
   // ── Sessions (SQLite) ─────────────────────────────────────────────────────
 
-  async scanSessions(projectPath: string): Promise<CliSession[]> {
-    const rows = scanOpenCodeSessions(projectPath)
+  async scanSessions(projectPath: string, isolation?: ProjectIsolationContext): Promise<CliSession[]> {
+    const rows = scanOpenCodeSessions(projectPath, isolation)
     return rows.map((r) => ({
       sessionId: r.sessionId,
       slug: r.title || r.slug || TOOL_NAME,
@@ -292,11 +336,15 @@ export const openCodeTool: CliTool = {
     }))
   },
 
-  watchForNewSessions(projectPath: string, onNew: (session: CliSession) => void): () => void {
+  watchForNewSessions(
+    projectPath: string,
+    onNew: (session: CliSession) => void,
+    isolation?: ProjectIsolationContext
+  ): () => void {
     const knownIds = new Set<string>()
 
     // Seed known IDs from current scan so we only emit genuinely NEW sessions
-    const existing = scanOpenCodeSessions(projectPath)
+    const existing = scanOpenCodeSessions(projectPath, isolation)
     for (const s of existing) knownIds.add(s.sessionId)
 
     return watchOpenCodeSessions(projectPath, knownIds, (s) => {
@@ -306,28 +354,34 @@ export const openCodeTool: CliTool = {
         firstMessage: s.title || undefined,
         lastModified: new Date(s.timeUpdated)
       })
-    })
+    }, isolation)
   },
 
   // ── Session history ───────────────────────────────────────────────────────
 
   async getSessionPreview(
-    _projectPath: string,
-    sessionId: string
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
   ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-    return readOpenCodeSessionPreview(sessionId)
+    return readOpenCodeSessionPreview(sessionId, resolveEffectiveOpenCodeIsolation(projectPath, isolation))
   },
 
-  async getSessionHistory(_projectPath: string, sessionId: string): Promise<HistoryEntry[]> {
-    return readOpenCodeSessionHistory(sessionId)
+  async getSessionHistory(
+    projectPath: string,
+    sessionId: string,
+    isolation?: ProjectIsolationContext
+  ): Promise<HistoryEntry[]> {
+    return readOpenCodeSessionHistory(sessionId, resolveEffectiveOpenCodeIsolation(projectPath, isolation))
   },
 
   subscribeToSessionHistory(
-    _projectPath: string,
+    projectPath: string,
     sessionId: string,
-    onEntry: (entry: HistoryEntry) => void
+    onEntry: (entry: HistoryEntry) => void,
+    isolation?: ProjectIsolationContext
   ): () => void {
-    return watchOpenCodeMessages(sessionId, onEntry)
+    return watchOpenCodeMessages(sessionId, onEntry, resolveEffectiveOpenCodeIsolation(projectPath, isolation))
   },
 
   // getSessionFilePath — not applicable; OpenCode uses SQLite, not a single file.
@@ -406,33 +460,33 @@ export const openCodeTool: CliTool = {
   // An AIDE account is the set of active provider credentials (see openCodeAuth.ts);
   // AIDE stores and switches them like any CLI's, not through OpenCode's own accounts.
 
-  async isLoggedIn(): Promise<boolean> {
-    return activeOpenCodeCredentials().length > 0
+  async isLoggedIn(isolation?: ProjectIsolationContext): Promise<boolean> {
+    return activeOpenCodeCredentials(isolation).length > 0
   },
 
-  async getLoginIdentifier(): Promise<string | null> {
-    return describeOpenCodeCredentials(activeOpenCodeCredentials())
+  async getLoginIdentifier(isolation?: ProjectIsolationContext): Promise<string | null> {
+    return describeOpenCodeCredentials(activeOpenCodeCredentials(isolation))
   },
 
   hasAccountSystem(): boolean {
     return true
   },
 
-  async refreshAccountState(): Promise<void> {
-    await refreshOrphanIntegrations()
+  async refreshAccountState(isolation?: ProjectIsolationContext): Promise<void> {
+    await refreshOrphanIntegrations(isolation)
   },
 
-  async accountHint(): Promise<string | null> {
-    return openCodeAccountHint(activeOpenCodeCredentials(), configKeyProviders())
+  async accountHint(isolation?: ProjectIsolationContext): Promise<string | null> {
+    return openCodeAccountHint(activeOpenCodeCredentials(isolation), configKeyProviders(undefined, isolation))
   },
 
-  async exportCredentials(): Promise<Record<string, unknown> | null> {
-    const credentials = await exportOpenCodeCredentials()
+  async exportCredentials(isolation?: ProjectIsolationContext): Promise<Record<string, unknown> | null> {
+    const credentials = await exportOpenCodeCredentials(isolation)
     return credentials.length > 0 ? { credentials } : null
   },
 
-  async clearCredentials(): Promise<void> {
-    await clearOpenCodeCredentials()
+  async clearCredentials(isolation?: ProjectIsolationContext): Promise<void> {
+    await clearOpenCodeCredentials(isolation)
   },
 
   async importCredentials(saved: Record<string, unknown>, isolation?: ProjectIsolationContext): Promise<void> {

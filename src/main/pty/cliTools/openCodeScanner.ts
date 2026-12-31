@@ -22,21 +22,45 @@ import { existsSync, readFileSync, watch } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
 import type { HistoryBlock, HistoryEntry } from './types'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { cliLog } from './cliLogger'
 import { openCodePartBlocks } from './openCodeParts'
 
 const LOG_CH = 'OpenCode'
 
+function resolveEffectiveOpenCodeIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
+
 // ── DB path helpers ───────────────────────────────────────────────────────────
 
-export function getOpenCodeDataDir(env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+export function getOpenCodeDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir(),
+  isolation?: ProjectIsolationContext | null
+): string {
+  if (isolation?.isolated && isolation.xdgDataHome) {
+    return join(isolation.xdgDataHome, 'opencode')
+  }
   if (env.OPENCODE_DATA_DIR) return env.OPENCODE_DATA_DIR
   if (env.XDG_DATA_HOME) return join(env.XDG_DATA_HOME, 'opencode')
   return join(home, '.local', 'share', 'opencode')
 }
 
-export function getDbPath(): string {
-  return join(getOpenCodeDataDir(), 'opencode.db')
+export function getDbPath(isolation?: ProjectIsolationContext | null): string {
+  return join(getOpenCodeDataDir(process.env, homedir(), isolation), 'opencode.db')
 }
 
 // ── ProjectID resolution ──────────────────────────────────────────────────────
@@ -58,8 +82,8 @@ export function readProjectId(projectPath: string): string | null {
  * Open the OpenCode SQLite database in read-only mode, or null.
  * Lazy require() so a missing or wrong-ABI better-sqlite3 degrades gracefully.
  */
-function openDb(): import('better-sqlite3').Database | null {
-  const dbPath = getDbPath()
+function openDb(isolation?: ProjectIsolationContext | null): import('better-sqlite3').Database | null {
+  const dbPath = getDbPath(isolation)
   if (!existsSync(dbPath)) return null
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -71,8 +95,13 @@ function openDb(): import('better-sqlite3').Database | null {
   }
 }
 
-function withDb<T>(what: string, fallback: T, fn: (db: import('better-sqlite3').Database) => T): T {
-  const db = openDb()
+function withDb<T>(
+  what: string,
+  fallback: T,
+  fn: (db: import('better-sqlite3').Database) => T,
+  isolation?: ProjectIsolationContext | null
+): T {
+  const db = openDb(isolation)
   if (!db) return fallback
   try {
     return fn(db)
@@ -111,7 +140,11 @@ function normalizeDir(path: string): string {
 }
 
 /** The project's top-level sessions (no subagent children, no archived ones), newest first. */
-export function scanOpenCodeSessions(projectPath: string): OpenCodeSession[] {
+export function scanOpenCodeSessions(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): OpenCodeSession[] {
+  const effectiveIsolation = resolveEffectiveOpenCodeIsolation(projectPath, isolation)
   const projectId = readProjectId(projectPath)
   const root = normalizeDir(projectPath)
   return withDb('scanSessions', [], (db) => {
@@ -132,7 +165,7 @@ export function scanOpenCodeSessions(projectPath: string): OpenCodeSession[] {
         timeUpdated: r.time_updated ?? 0,
         timeCreated: r.time_created ?? 0
       }))
-  })
+  }, effectiveIsolation)
 }
 
 // ── Messages ──────────────────────────────────────────────────────────────────
@@ -196,7 +229,10 @@ function messageEntry(row: MessageRow): HistoryEntry | null {
 }
 
 /** The session's conversation; an assistant turn still streaming is left to the live watcher. */
-export function readOpenCodeSessionHistory(sessionId: string): HistoryEntry[] {
+export function readOpenCodeSessionHistory(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): HistoryEntry[] {
   return withDb('history', [], (db) => {
     const rows = db.prepare(`${MESSAGE_COLUMNS} ORDER BY seq ASC`).all(sessionId) as MessageRow[]
     const entries: HistoryEntry[] = []
@@ -205,11 +241,14 @@ export function readOpenCodeSessionHistory(sessionId: string): HistoryEntry[] {
       if (entry) entries.push(entry)
     }
     return entries
-  })
+  }, isolation)
 }
 
 /** The last few text messages for the session preview (hover card in Session Picker). */
-export function readOpenCodeSessionPreview(sessionId: string): Array<{ role: 'user' | 'assistant'; text: string }> {
+export function readOpenCodeSessionPreview(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): Array<{ role: 'user' | 'assistant'; text: string }> {
   return withDb('preview', [], (db) => {
     const rows = (db.prepare(`${MESSAGE_COLUMNS} ORDER BY seq DESC LIMIT 10`).all(sessionId) as MessageRow[]).reverse()
     const result: Array<{ role: 'user' | 'assistant'; text: string }> = []
@@ -220,7 +259,7 @@ export function readOpenCodeSessionPreview(sessionId: string): Array<{ role: 'us
       if (text) result.push({ role: entry.role, text: text.slice(0, 200) })
     }
     return result.slice(-3)
-  })
+  }, isolation)
 }
 
 /**
@@ -228,7 +267,11 @@ export function readOpenCodeSessionPreview(sessionId: string): Array<{ role: 'us
  * — one headless run. `opencode run` exits before streaming the last step's cost,
  * so the stream alone undercounts. Null when nothing is recorded.
  */
-export function readOpenCodeRunCost(sessionId: string, sinceMs: number): number | null {
+export function readOpenCodeRunCost(
+  sessionId: string,
+  sinceMs: number,
+  isolation?: ProjectIsolationContext | null
+): number | null {
   return withDb('runCost', null, (db) => {
     const rows = db
       .prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND time_created >= ?")
@@ -241,7 +284,7 @@ export function readOpenCodeRunCost(sessionId: string, sinceMs: number): number 
       } catch { /* skip */ }
     }
     return total
-  })
+  }, isolation)
 }
 
 /** A provider credential (`credential` table), in the shape `opencode auth export` prints and `auth import` reads. */
@@ -254,7 +297,9 @@ export interface OpenCodeCredential {
   value: Record<string, unknown>
 }
 
-export function readOpenCodeCredentials(): OpenCodeCredential[] {
+export function readOpenCodeCredentials(
+  isolation?: ProjectIsolationContext | null
+): OpenCodeCredential[] {
   return withDb('credentials', [], (db) => {
     const rows = db.prepare('SELECT id, integration_id, label, value, active FROM credential ORDER BY time_created').all() as Array<{
       id: string; integration_id: string; label: string | null; value: string; active: number | null
@@ -267,7 +312,7 @@ export function readOpenCodeCredentials(): OpenCodeCredential[] {
       } catch { /* unreadable value */ }
     }
     return credentials
-  })
+  }, isolation)
 }
 
 export interface OpenCodeRetry {
@@ -282,7 +327,10 @@ export interface OpenCodeRetry {
  * retries provider errors such as a rate limit (429) by itself, indefinitely,
  * and the stream shows only a new `step_start` per attempt.
  */
-export function readOpenCodeRetry(sessionId: string): OpenCodeRetry | null {
+export function readOpenCodeRetry(
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): OpenCodeRetry | null {
   return withDb('retry', null, (db) => {
     const row = db.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq DESC LIMIT 1")
       .get(sessionId) as { data: string } | undefined
@@ -296,11 +344,15 @@ export function readOpenCodeRetry(sessionId: string): OpenCodeRetry | null {
       message: typeof error.message === 'string' ? error.message : '',
       retryAfterMs: typeof error.retryAfterMs === 'number' ? error.retryAfterMs : null
     }
-  })
+  }, isolation)
 }
 
 /** `provider/model` of the assistant turns that started at or after `sinceMs` — what actually answered. */
-export function readOpenCodeRunModels(sessionId: string, sinceMs: number): string[] {
+export function readOpenCodeRunModels(
+  sessionId: string,
+  sinceMs: number,
+  isolation?: ProjectIsolationContext | null
+): string[] {
   return withDb('runModels', [], (db) => {
     const rows = db.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND time_created >= ?")
       .all(sessionId, sinceMs) as Array<{ data: string }>
@@ -312,7 +364,7 @@ export function readOpenCodeRunModels(sessionId: string, sinceMs: number): strin
       } catch { /* skip */ }
     }
     return [...models]
-  })
+  }, isolation)
 }
 
 // ── Live session / message watching ──────────────────────────────────────────
@@ -325,10 +377,10 @@ const POLL_INTERVAL_MS = 5000
  * files — the directory reports more of them than a watch on the WAL file alone,
  * and survives the WAL being recreated. Returns a cleanup function.
  */
-function watchDb(onChange: () => void): () => void {
+function watchDb(onChange: () => void, isolation?: ProjectIsolationContext | null): () => void {
   let watcher: ReturnType<typeof watch> | null = null
   try {
-    watcher = watch(getOpenCodeDataDir(), (_event, name) => {
+    watcher = watch(getOpenCodeDataDir(process.env, homedir(), isolation), (_event, name) => {
       if (!name || String(name).startsWith('opencode.db')) onChange()
     })
   } catch (e) {
@@ -348,20 +400,35 @@ function watchDb(onChange: () => void): () => void {
 export function watchOpenCodeSessions(
   projectPath: string,
   knownIds: Set<string>,
-  onNew: (session: OpenCodeSession) => void
+  onNew: (session: OpenCodeSession) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
-  const dbPath = getDbPath()
+  const effectiveIsolation = resolveEffectiveOpenCodeIsolation(projectPath, isolation)
+  const dbPath = getDbPath(effectiveIsolation)
   if (!existsSync(dbPath)) {
     // DB doesn't exist yet — poll until it appears
     let stopped = false
     const cleanupFns: Array<() => void> = []
+    const pollMs = effectiveIsolation?.isolated ? 500 : 2000
     const interval = setInterval(() => {
       if (stopped) { clearInterval(interval); return }
       if (existsSync(dbPath)) {
         clearInterval(interval)
-        cleanupFns.push(watchOpenCodeSessions(projectPath, knownIds, onNew))
+        if (effectiveIsolation?.isolated) {
+          for (const s of scanOpenCodeSessions(projectPath, effectiveIsolation)) {
+            if (stopped) return
+            if (!knownIds.has(s.sessionId)) {
+              knownIds.add(s.sessionId)
+              onNew(s)
+            }
+          }
+        }
+        if (!stopped) {
+          cleanupFns.push(watchOpenCodeSessions(projectPath, knownIds, onNew, effectiveIsolation))
+        }
       }
-    }, 2000)
+    }, pollMs)
+    interval.unref?.()
     return () => {
       stopped = true
       clearInterval(interval)
@@ -374,7 +441,7 @@ export function watchOpenCodeSessions(
 
   const checkForNew = (): void => {
     if (stopped) return
-    for (const s of scanOpenCodeSessions(projectPath)) {
+    for (const s of scanOpenCodeSessions(projectPath, effectiveIsolation)) {
       if (!knownIds.has(s.sessionId)) {
         knownIds.add(s.sessionId)
         onNew(s)
@@ -385,7 +452,7 @@ export function watchOpenCodeSessions(
   const unwatch = watchDb(() => {
     if (debounceTimer) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(checkForNew, 500)
-  })
+  }, effectiveIsolation)
 
   return () => {
     stopped = true
@@ -403,9 +470,10 @@ export function watchOpenCodeSessions(
  */
 export function watchOpenCodeMessages(
   sessionId: string,
-  onEntry: (entry: HistoryEntry) => void
+  onEntry: (entry: HistoryEntry) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
-  if (!existsSync(getDbPath())) return () => {}
+  if (!existsSync(getDbPath(isolation))) return () => {}
 
   let stopped = false
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -446,7 +514,7 @@ export function watchOpenCodeMessages(
         if (blocks.length > 0) onEntry({ role: msg.role, blocks })
       }
       since = minPendingUpdated < Infinity ? Math.min(maxUpdated, minPendingUpdated) : maxUpdated
-    })
+    }, isolation)
     return hasPendingReady
   }
 
@@ -464,7 +532,7 @@ export function watchOpenCodeMessages(
 
   if (hasPendingReady) scheduleCheck()
 
-  const unwatch = watchDb(scheduleCheck)
+  const unwatch = watchDb(scheduleCheck, isolation)
 
   return () => {
     stopped = true

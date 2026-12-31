@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'fs'
 import { delimiter, dirname, join } from 'path'
 import { homedir } from 'os'
 import { runProcess } from '../processRunner'
+import type { ProjectIsolationContext } from '../../config/projectIsolation'
 import { classifyFailure, isClassifiedFailure, failedRun, parseFinalJson, parseJsonLine, processError, promptWithRoleAndSchema, resolveExecutable, type ResolveExecutableOptions } from './common'
 import { openCodePartBlocks } from '../../pty/cliTools/openCodeParts'
 import { readOpenCodeRetry, readOpenCodeRunCost, readOpenCodeRunModels, type OpenCodeRetry } from '../../pty/cliTools/openCodeScanner'
@@ -102,12 +103,21 @@ export function readJsonc(path: string): Record<string, unknown> | null {
 }
 
 /** The user's, the custom (OPENCODE_CONFIG) and the project's config files, in that order. */
-function configFiles(cwd: string, env: NodeJS.ProcessEnv): string[] {
-  const configDir = env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'opencode') : join(homedir(), '.config', 'opencode')
+function configFiles(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  isolation?: ProjectIsolationContext | null
+): string[] {
+  const isolated = Boolean(isolation?.isolated && isolation.xdgConfigHome)
+  const configDir = isolated
+    ? join(isolation!.xdgConfigHome, 'opencode')
+    : env.XDG_CONFIG_HOME
+      ? join(env.XDG_CONFIG_HOME, 'opencode')
+      : join(homedir(), '.config', 'opencode')
   const names = ['opencode.json', 'opencode.jsonc', 'config.json']
   return [
     ...names.map((name) => join(configDir, name)),
-    ...(env.OPENCODE_CONFIG ? [env.OPENCODE_CONFIG] : []),
+    ...(!isolated && env.OPENCODE_CONFIG ? [env.OPENCODE_CONFIG] : []),
     ...names.map((name) => join(cwd, name)),
     ...names.map((name) => join(cwd, '.opencode', name))
   ]
@@ -119,9 +129,13 @@ export interface OpenCodeConfigSummary {
   mcpServers: string[]
 }
 
-export function readOpenCodeConfig(cwd: string, env: NodeJS.ProcessEnv): OpenCodeConfigSummary {
+export function readOpenCodeConfig(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  isolation?: ProjectIsolationContext | null
+): OpenCodeConfigSummary {
   const summary: OpenCodeConfigSummary = { mcpServers: [] }
-  for (const file of configFiles(cwd, env)) {
+  for (const file of configFiles(cwd, env, isolation)) {
     const config = readJsonc(file)
     if (!config) continue
     if (typeof config.model === 'string' && config.model) summary.model = config.model
@@ -200,7 +214,7 @@ export const openCodeHeadless: HeadlessCapability = {
     if (!executable) return failedRun('not_installed', 'OpenCode 2 executable was not found')
 
     const warnings: string[] = []
-    const config = readOpenCodeConfig(options.cwd, options.env)
+    const config = readOpenCodeConfig(options.cwd, options.env, options.isolation)
     const model = openCodeModel(options.model, options.effort, config.model)
     if (options.effort && !model) warnings.push(`effort "${options.effort}" ignored: no model is set for the step or in the OpenCode config`)
 
@@ -247,7 +261,7 @@ export const openCodeHeadless: HeadlessCapability = {
           }
           emptySteps++
           if (emptySteps >= RETRIES_BEFORE_LIMIT && sessionId && !limit) {
-            const retry = readOpenCodeRetry(sessionId)
+            const retry = readOpenCodeRetry(sessionId, options.isolation)
             if (retry && LIMIT_ERROR_TYPES.has(retry.errorType)) {
               limit = retryLimitMessage(retry)
               void handle.cancel()
@@ -273,7 +287,7 @@ export const openCodeHeadless: HeadlessCapability = {
     })
 
     const result = handle.done.then((exit): HeadlessResult => {
-      const costUsd = (sessionId ? readOpenCodeRunCost(sessionId, startedAt) : null) ?? streamedCost
+      const costUsd = (sessionId ? readOpenCodeRunCost(sessionId, startedAt, options.isolation) : null) ?? streamedCost
       const base: HeadlessResult = { ok: false, sessionId, structured: null, finalText: finalText || null, costUsd, warnings, error: null }
       if (limit) return { ...base, error: { code: 'limit', message: limit } }
       const exitError = stoppedAfterSubmit ? null : processError(exit, 'OpenCode')
@@ -288,7 +302,7 @@ export const openCodeHeadless: HeadlessCapability = {
       }
       // OpenCode silently answers with another model (its free one) when the requested one is unavailable.
       const expected = model ?? config.model
-      const answered = sessionId && expected ? readOpenCodeRunModels(sessionId, startedAt) : []
+      const answered = sessionId && expected ? readOpenCodeRunModels(sessionId, startedAt, options.isolation) : []
       const other = answered.filter((m) => m !== baseModel(expected ?? ''))
       if (other.length > 0) return { ...base, error: { code: 'failed', message: `OpenCode answered with ${other.join(', ')} instead of ${baseModel(expected ?? '')}; is the model available to the configured provider?` } }
       if (submitted !== undefined) return { ...base, ok: true, structured: submitted }

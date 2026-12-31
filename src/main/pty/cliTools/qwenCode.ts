@@ -4,6 +4,7 @@ import { homedir, platform } from 'os'
 import { dirname, join } from 'path'
 import type { CliTool, CliSession, UsageInfo, HistoryEntry, SettingsField } from './types'
 import {
+  buildCaseInsensitiveEnvUnsets,
   readProjectIsolationFlag,
   resolveProjectIsolationContext,
   type ProjectIsolationContext
@@ -259,22 +260,6 @@ export const QWEN_ISOLATION_UNSET_AUTH_ENV = [
   'GOOGLE_API_KEY'
 ] as const
 
-function buildQwenUnsetAuthOverrides(
-  parentEnv: NodeJS.ProcessEnv = process.env
-): Record<string, undefined> {
-  const overrides: Record<string, undefined> = {}
-  const upperNames = new Set(QWEN_ISOLATION_UNSET_AUTH_ENV.map((name) => name.toUpperCase()))
-  for (const name of QWEN_ISOLATION_UNSET_AUTH_ENV) {
-    overrides[name] = undefined
-  }
-  for (const key of Object.keys(parentEnv)) {
-    if (upperNames.has(key.toUpperCase())) {
-      overrides[key] = undefined
-    }
-  }
-  return overrides
-}
-
 export const qwenCodeTool: CliTool = {
   id: TOOL_ID,
   name: TOOL_NAME,
@@ -284,7 +269,7 @@ export const qwenCodeTool: CliTool = {
     if (!ctx.isolated || !ctx.homeDir) return {}
     const qwenDir = join(ctx.homeDir, '.qwen')
     return {
-      ...buildQwenUnsetAuthOverrides(),
+      ...buildCaseInsensitiveEnvUnsets(QWEN_ISOLATION_UNSET_AUTH_ENV),
       QWEN_HOME: qwenDir,
       QWEN_RUNTIME_DIR: qwenDir
     }

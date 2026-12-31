@@ -1,10 +1,15 @@
 import { execFile } from 'child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { tmpdir } from 'os'
-import type { ProjectIsolationContext } from '../../config/projectIsolation'
-import { readOpenCodeCredentials, type OpenCodeCredential } from './openCodeScanner'
-import { homedir } from 'os'
+import { homedir, tmpdir } from 'os'
+import {
+  applyIsolationEnvOverrides,
+  buildBaseIsolationEnv,
+  buildCaseInsensitiveEnvUnsets,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
+import { normalizePathForCompare } from '../../platform'
+import { getDbPath, readOpenCodeCredentials, type OpenCodeCredential } from './openCodeScanner'
 import { readJsonc, resolveOpenCodeExecutable } from '../../pipeline/headless/openCodeHeadless'
 import { cliLog } from './cliLogger'
 
@@ -24,20 +29,76 @@ import { cliLog } from './cliLogger'
 
 const LOG_CH = 'OpenCode'
 
+/**
+ * Inherited host config, database, and provider API key environment variables
+ * stripped from isolated OpenCode 2 launches and auth subprocesses (REQ-5).
+ */
+export const OPENCODE_ISOLATION_UNSET_ENV = [
+  'OPENCODE_DATA_DIR',
+  'OPENCODE_CONFIG',
+  'OPENCODE_CONFIG_CONTENT',
+  'OPENCODE_CONFIG_DIR',
+  'OPENCODE_DB',
+  'OPENCODE_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'OPENAI_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'OPENROUTER_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'XAI_API_KEY',
+  'ZHIPU_API_KEY',
+  'ZAI_API_KEY',
+  'GROQ_API_KEY',
+  'MISTRAL_API_KEY',
+  'CEREBRAS_API_KEY',
+  'COHERE_API_KEY',
+  'TOGETHER_API_KEY',
+  'FIREWORKS_API_KEY',
+  'PERPLEXITY_API_KEY',
+  'MOONSHOT_API_KEY',
+  'DASHSCOPE_API_KEY'
+] as const
+
 export interface OpenCodeAccount {
   credentials: OpenCodeCredential[]
 }
 
-function run(args: string[]): Promise<string> {
+/**
+ * Build the child-process environment for `opencode auth` commands. Returns
+ * `undefined` for Standard projects (preserving host env unchanged) and an
+ * isolated environment with case-insensitive unsets for Isolated projects.
+ */
+export function buildOpenCodeAuthEnv(
+  isolation?: ProjectIsolationContext | null,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv | undefined {
+  if (!isolation?.isolated) return undefined
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  applyIsolationEnvOverrides(env, buildBaseIsolationEnv(isolation))
+  applyIsolationEnvOverrides(env, buildCaseInsensitiveEnvUnsets(OPENCODE_ISOLATION_UNSET_ENV, env))
+  return env
+}
+
+function run(args: string[], isolation?: ProjectIsolationContext | null): Promise<string> {
   const executable = resolveOpenCodeExecutable()
   if (!executable) return Promise.reject(new Error('OpenCode 2 executable was not found'))
+  const env = buildOpenCodeAuthEnv(isolation)
   return new Promise((resolve, reject) => {
-    execFile(executable, [...args, '--standalone'], { timeout: 60_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      // eslint-disable-next-line no-control-regex
-      const detail = String(stderr || stdout || err?.message || '').replace(/\x1b\[[0-9;]*m/g, '').replace(/[│└■◇◆┌]/g, ' ').replace(/\s+/g, ' ').trim()
-      if (err) reject(new Error(`opencode ${args.slice(0, 2).join(' ')} failed: ${detail.slice(0, 300)}`))
-      else resolve(String(stdout))
-    })
+    execFile(
+      executable,
+      [...args, '--standalone'],
+      { timeout: 60_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, ...(env ? { env } : {}) },
+      (err, stdout, stderr) => {
+        // eslint-disable-next-line no-control-regex
+        const detail = String(stderr || stdout || err?.message || '').replace(/\x1b\[[0-9;]*m/g, '').replace(/[│└■◇◆┌]/g, ' ').replace(/\s+/g, ' ').trim()
+        if (err) reject(new Error(`opencode ${args.slice(0, 2).join(' ')} failed: ${detail.slice(0, 300)}`))
+        else resolve(String(stdout))
+      }
+    )
   })
 }
 
@@ -47,16 +108,23 @@ function run(args: string[]): Promise<string> {
  * from 1.x and no longer configured — is invisible to OpenCode: it is never sent, and
  * `auth logout` refuses it ("Integration not found"). AIDE leaves such credentials out.
  *
- * The orphans are remembered, not the providers listed: a provider logged in after the last
- * check is then counted at once. Refreshed by every account operation.
+ * The orphans are remembered per database scope, not globally: isolated projects and the host
+ * maintain independent caches. Refreshed by every account operation.
  */
-let orphanIntegrations: Set<string> | null = null
+const orphanIntegrationsByScope = new Map<string, Set<string>>()
 
-export async function refreshOrphanIntegrations(): Promise<Set<string>> {
-  const listed: unknown = JSON.parse(await run(['auth', 'list', '--format', 'json']))
+function orphanScopeKey(isolation?: ProjectIsolationContext | null): string {
+  return normalizePathForCompare(getDbPath(isolation))
+}
+
+export async function refreshOrphanIntegrations(
+  isolation?: ProjectIsolationContext | null
+): Promise<Set<string>> {
+  const listed: unknown = JSON.parse(await run(['auth', 'list', '--format', 'json'], isolation))
   const shown = new Set((Array.isArray(listed) ? listed : []).map((entry) => String((entry as { id?: unknown }).id ?? '')).filter(Boolean))
-  orphanIntegrations = new Set(readOpenCodeCredentials().map((c) => c.integrationID).filter((id) => !shown.has(id)))
-  return orphanIntegrations
+  const orphans = new Set(readOpenCodeCredentials(isolation).map((c) => c.integrationID).filter((id) => !shown.has(id)))
+  orphanIntegrationsByScope.set(orphanScopeKey(isolation), orphans)
+  return orphans
 }
 
 /**
@@ -74,14 +142,26 @@ export function effectiveOpenCodeCredentials(all: OpenCodeCredential[], orphans:
  * OpenCode (the status bar asks often). Until they are known, every credential is
  * counted; the first call looks them up in the background.
  */
-export function activeOpenCodeCredentials(): OpenCodeCredential[] {
-  if (!orphanIntegrations) refreshOrphanIntegrations().catch((err) => cliLog(LOG_CH, `[auth] ${err instanceof Error ? err.message : String(err)}`))
-  return effectiveOpenCodeCredentials(readOpenCodeCredentials(), orphanIntegrations)
+export function activeOpenCodeCredentials(
+  isolation?: ProjectIsolationContext | null
+): OpenCodeCredential[] {
+  const cached = orphanIntegrationsByScope.get(orphanScopeKey(isolation)) ?? null
+  if (!cached) {
+    refreshOrphanIntegrations(isolation).catch((err) =>
+      cliLog(LOG_CH, `[auth] ${err instanceof Error ? err.message : String(err)}`)
+    )
+  }
+  return effectiveOpenCodeCredentials(readOpenCodeCredentials(isolation), cached)
 }
 
 /** The credentials in effect, after asking OpenCode which providers it knows — for saving an account. */
-export async function exportOpenCodeCredentials(): Promise<OpenCodeCredential[]> {
-  return effectiveOpenCodeCredentials(readOpenCodeCredentials(), await refreshOrphanIntegrations())
+export async function exportOpenCodeCredentials(
+  isolation?: ProjectIsolationContext | null
+): Promise<OpenCodeCredential[]> {
+  return effectiveOpenCodeCredentials(
+    readOpenCodeCredentials(isolation),
+    await refreshOrphanIntegrations(isolation)
+  )
 }
 
 /**
@@ -100,8 +180,16 @@ export function describeOpenCodeCredentials(credentials: OpenCodeCredential[]): 
 }
 
 /** Providers whose API key is written in the user's opencode.json — keys OpenCode uses but AIDE cannot save. */
-export function configKeyProviders(env: NodeJS.ProcessEnv = process.env): string[] {
-  const dir = env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'opencode') : join(homedir(), '.config', 'opencode')
+export function configKeyProviders(
+  env: NodeJS.ProcessEnv = process.env,
+  isolation?: ProjectIsolationContext | null
+): string[] {
+  const dir =
+    isolation?.isolated && isolation.xdgConfigHome
+      ? join(isolation.xdgConfigHome, 'opencode')
+      : env.XDG_CONFIG_HOME
+        ? join(env.XDG_CONFIG_HOME, 'opencode')
+        : join(homedir(), '.config', 'opencode')
   const providers = new Set<string>()
   for (const name of ['opencode.json', 'opencode.jsonc', 'config.json']) {
     const provider = readJsonc(join(dir, name))?.provider
@@ -134,10 +222,12 @@ export function openCodeAccountHint(credentials: OpenCodeCredential[], keyedProv
  * (Credential.remove) only deletes the local record — tokens are not revoked, so
  * accounts saved in AIDE stay usable.
  */
-export async function clearOpenCodeCredentials(): Promise<void> {
-  const orphans = await refreshOrphanIntegrations()
-  for (const credential of readOpenCodeCredentials().filter((c) => !orphans.has(c.integrationID))) {
-    await run(['auth', 'logout', credential.integrationID, credential.id])
+export async function clearOpenCodeCredentials(
+  isolation?: ProjectIsolationContext | null
+): Promise<void> {
+  const orphans = await refreshOrphanIntegrations(isolation)
+  for (const credential of readOpenCodeCredentials(isolation).filter((c) => !orphans.has(c.integrationID))) {
+    await run(['auth', 'logout', credential.integrationID, credential.id], isolation)
   }
 }
 
@@ -167,9 +257,10 @@ export async function importOpenCodeAccount(
   account: OpenCodeAccount,
   options?: ImportOpenCodeAccountOptions
 ): Promise<void> {
-  const execCmd = options?.runCommand ?? run
-  const readCreds = options?.readCredentials ?? readOpenCodeCredentials
-  const getOrphans = options?.refreshOrphans ?? refreshOrphanIntegrations
+  const isolation = options?.isolation
+  const execCmd = options?.runCommand ?? ((args: string[]) => run(args, isolation))
+  const readCreds = options?.readCredentials ?? (() => readOpenCodeCredentials(isolation))
+  const getOrphans = options?.refreshOrphans ?? (() => refreshOrphanIntegrations(isolation))
   const orphans = await getOrphans()
   const current = readCreds().filter((c) => !orphans.has(c.integrationID))
   const dir = mkdtempSync(join(resolveOpenCodeAuthTmpBase(options), 'aide-opencode-auth-'))

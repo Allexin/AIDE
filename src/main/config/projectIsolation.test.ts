@@ -14,7 +14,9 @@ import {
 import { tmpdir } from 'os'
 import { join, posix, win32 } from 'path'
 import {
+  applyIsolationEnvOverrides,
   buildBaseIsolationEnv,
+  buildCaseInsensitiveEnvUnsets,
   ensureAideGitExclude,
   ensureIsolationDirectories,
   hasAideProjectMarker,
@@ -613,5 +615,50 @@ describe('redactProjectPathForDiagnostics', () => {
     expect(linuxUpper).toMatch(/^\[isolated:[0-9a-f]{8}\]$/)
     expect(linuxLower).not.toBe(linuxUpper)
     expect(redactProjectPathForDiagnostics('/home/dev/secret/', true, 'linux')).toBe(linuxLower)
+  })
+})
+
+describe('buildCaseInsensitiveEnvUnsets & applyIsolationEnvOverrides', () => {
+  it('marks canonical names and mixed-case inherited keys as undefined without touching unrelated keys', () => {
+    const parentEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      openai_api_key: 'sk-lower',
+      OpenAI_Api_Key: 'sk-mixed',
+      ANTHROPIC_API_KEY: 'sk-upper',
+      UNRELATED_VAR: 'keep-me'
+    }
+    const unsets = buildCaseInsensitiveEnvUnsets(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'CURSOR_API_KEY'], parentEnv)
+
+    expect(Object.keys(unsets).sort()).toEqual([
+      'ANTHROPIC_API_KEY',
+      'CURSOR_API_KEY',
+      'OPENAI_API_KEY',
+      'OpenAI_Api_Key',
+      'openai_api_key'
+    ])
+    for (const key of Object.keys(unsets)) {
+      expect(unsets[key]).toBeUndefined()
+    }
+    expect(Object.prototype.hasOwnProperty.call(unsets, 'UNRELATED_VAR')).toBe(false)
+  })
+
+  it('strips mixed-case keys on unset and replaces mixed-case keys on set in applyIsolationEnvOverrides', () => {
+    const target: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      anthropic_api_key: 'sk-ant',
+      Cursor_Config_Dir: '/host/.cursor',
+      KEEP_ME: 'ok'
+    }
+    applyIsolationEnvOverrides(target, {
+      ANTHROPIC_API_KEY: undefined,
+      CURSOR_CONFIG_DIR: '/isolated/.cursor'
+    })
+
+    expect(target.anthropic_api_key).toBeUndefined()
+    expect(target.ANTHROPIC_API_KEY).toBeUndefined()
+    expect(target.Cursor_Config_Dir).toBeUndefined()
+    expect(target.CURSOR_CONFIG_DIR).toBe('/isolated/.cursor')
+    expect(target.KEEP_ME).toBe('ok')
+    expect(target.PATH).toBe('/usr/bin')
   })
 })

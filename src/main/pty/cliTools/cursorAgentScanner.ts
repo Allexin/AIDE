@@ -4,10 +4,27 @@ import { readFile } from 'fs/promises'
 import { homedir, platform } from 'os'
 import { join } from 'path'
 import type { CliSession, HistoryBlock, HistoryEntry } from './types'
+import {
+  readProjectIsolationFlag,
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../../config/projectIsolation'
 import { cliLog } from './cliLogger'
 
 const LOG_CH = 'Cursor Agent CLI'
 const warnedKeys = new Set<string>()
+
+function resolveEffectiveCursorIsolation(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): ProjectIsolationContext | null {
+  return (
+    isolation ??
+    (readProjectIsolationFlag(projectPath)
+      ? resolveProjectIsolationContext(projectPath, { isolated: true })
+      : null)
+  )
+}
 
 function warnOnce(key: string, message: string): void {
   if (warnedKeys.has(key)) return
@@ -37,12 +54,23 @@ function projectSlug(projectPath: string): string {
   return normalized.replace(/^\/+/, '').replace(/[^A-Za-z0-9]/g, '-')
 }
 
-function getTranscriptsDir(projectPath: string): string {
-  return join(homedir(), '.cursor', 'projects', projectSlug(projectPath), 'agent-transcripts')
+function getTranscriptsDir(
+  projectPath: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  const effectiveIsolation = resolveEffectiveCursorIsolation(projectPath, isolation)
+  const baseHome = effectiveIsolation?.isolated && effectiveIsolation.homeDir
+    ? effectiveIsolation.homeDir
+    : homedir()
+  return join(baseHome, '.cursor', 'projects', projectSlug(projectPath), 'agent-transcripts')
 }
 
-export function getCursorSessionFilePath(projectPath: string, sessionId: string): string {
-  return join(getTranscriptsDir(projectPath), sessionId, `${sessionId}.jsonl`)
+export function getCursorSessionFilePath(
+  projectPath: string,
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): string {
+  return join(getTranscriptsDir(projectPath, isolation), sessionId, `${sessionId}.jsonl`)
 }
 
 function clip(text: string, max = 120): string {
@@ -183,8 +211,13 @@ function asHistoryBlocks(entry: CursorTranscriptEntry): HistoryBlock[] {
   return blocks
 }
 
-export async function scanCursorSessions(projectPath: string, fallbackSlug: string): Promise<CliSession[]> {
-  const dir = getTranscriptsDir(projectPath)
+export async function scanCursorSessions(
+  projectPath: string,
+  fallbackSlug: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<CliSession[]> {
+  const effectiveIsolation = resolveEffectiveCursorIsolation(projectPath, isolation)
+  const dir = getTranscriptsDir(projectPath, effectiveIsolation)
   if (!existsSync(dir)) return []
 
   let entries: string[]
@@ -196,7 +229,7 @@ export async function scanCursorSessions(projectPath: string, fallbackSlug: stri
 
   const sessions: CliSession[] = []
   for (const sessionId of entries) {
-    const filePath = getCursorSessionFilePath(projectPath, sessionId)
+    const filePath = getCursorSessionFilePath(projectPath, sessionId, effectiveIsolation)
     if (!existsSync(filePath)) continue
 
     let lastModified: Date
@@ -231,9 +264,10 @@ export async function scanCursorSessions(projectPath: string, fallbackSlug: stri
 
 export async function readCursorSessionPreview(
   projectPath: string,
-  sessionId: string
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
 ): Promise<Array<{ role: 'user' | 'assistant'; text: string }>> {
-  const filePath = getCursorSessionFilePath(projectPath, sessionId)
+  const filePath = getCursorSessionFilePath(projectPath, sessionId, isolation)
   if (!existsSync(filePath)) return []
 
   const entries = await readEntries(filePath)
@@ -248,8 +282,12 @@ export async function readCursorSessionPreview(
   return preview.slice(-3)
 }
 
-export async function readCursorSessionHistory(projectPath: string, sessionId: string): Promise<HistoryEntry[]> {
-  const filePath = getCursorSessionFilePath(projectPath, sessionId)
+export async function readCursorSessionHistory(
+  projectPath: string,
+  sessionId: string,
+  isolation?: ProjectIsolationContext | null
+): Promise<HistoryEntry[]> {
+  const filePath = getCursorSessionFilePath(projectPath, sessionId, isolation)
   if (!existsSync(filePath)) return []
 
   const entries = await readEntries(filePath)
@@ -274,9 +312,10 @@ function parseHistoryLine(line: string): HistoryEntry | null {
 export function watchCursorSessionHistory(
   projectPath: string,
   sessionId: string,
-  onEntry: (entry: HistoryEntry) => void
+  onEntry: (entry: HistoryEntry) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
-  const filePath = getCursorSessionFilePath(projectPath, sessionId)
+  const filePath = getCursorSessionFilePath(projectPath, sessionId, isolation)
   if (!existsSync(filePath)) return () => {}
 
   let stopped = false
@@ -335,9 +374,11 @@ export function watchCursorSessionHistory(
 export function watchCursorSessions(
   projectPath: string,
   fallbackSlug: string,
-  onNew: (session: CliSession) => void
+  onNew: (session: CliSession) => void,
+  isolation?: ProjectIsolationContext | null
 ): () => void {
-  const transcriptsDir = getTranscriptsDir(projectPath)
+  const effectiveIsolation = resolveEffectiveCursorIsolation(projectPath, isolation)
+  const transcriptsDir = getTranscriptsDir(projectPath, effectiveIsolation)
   let stopped = false
   let watcher: FSWatcher | null = null
   const known = new Set<string>()
@@ -346,7 +387,7 @@ export function watchCursorSessions(
     if (!existsSync(transcriptsDir)) return
     try {
       for (const entry of readdirSync(transcriptsDir)) {
-        const filePath = getCursorSessionFilePath(projectPath, entry)
+        const filePath = getCursorSessionFilePath(projectPath, entry, effectiveIsolation)
         if (existsSync(filePath)) known.add(entry)
       }
     } catch {
@@ -358,16 +399,16 @@ export function watchCursorSessions(
   // reports both, so a session whose file is not there yet is simply emitted on the later one.
   const emitIfReady = async (sessionId: string) => {
     if (stopped || known.has(sessionId)) return
-    if (!existsSync(getCursorSessionFilePath(projectPath, sessionId))) return
+    if (!existsSync(getCursorSessionFilePath(projectPath, sessionId, effectiveIsolation))) return
     known.add(sessionId)
-    const sessions = await scanCursorSessions(projectPath, fallbackSlug)
+    const sessions = await scanCursorSessions(projectPath, fallbackSlug, effectiveIsolation)
     const found = sessions.find((s) => s.sessionId === sessionId)
-    onNew(found ?? { sessionId, slug: fallbackSlug, lastModified: new Date() })
+    if (!stopped) onNew(found ?? { sessionId, slug: fallbackSlug, lastModified: new Date() })
   }
 
-  const start = () => {
+  const start = (snapshotExisting: boolean) => {
     if (stopped || !existsSync(transcriptsDir)) return
-    seedKnown()
+    if (snapshotExisting) seedKnown()
     try {
       watcher = watch(transcriptsDir, { recursive: true }, (_event, filename) => {
         if (!filename) return
@@ -377,10 +418,19 @@ export function watchCursorSessions(
     } catch {
       watcher = null
     }
+    if (!snapshotExisting) {
+      try {
+        for (const entry of readdirSync(transcriptsDir)) {
+          void emitIfReady(entry)
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
 
   if (existsSync(transcriptsDir)) {
-    start()
+    start(true)
   }
 
   const poll = setInterval(() => {
@@ -388,8 +438,9 @@ export function watchCursorSessions(
       clearInterval(poll)
       return
     }
-    if (!watcher && existsSync(transcriptsDir)) start()
+    if (!watcher && existsSync(transcriptsDir)) start(!effectiveIsolation?.isolated)
   }, 500)
+  poll.unref?.()
 
   return () => {
     stopped = true
