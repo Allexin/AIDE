@@ -30,7 +30,22 @@ const hoisted = vi.hoisted(() => ({
   closeProjectAccountManagerWindow: vi.fn(),
   closeProjectAccountStorage: vi.fn(),
   disposeSessionMetaCache: vi.fn(),
-  unregisterIsolatedDiagnosticPath: vi.fn()
+  unregisterIsolatedDiagnosticPath: vi.fn(),
+  saveProjectOpenSessions: vi.fn(),
+  lastPtyMgr: null as null | {
+    onSessionAssigned?: (
+      tabId: string,
+      sessionId: string,
+      tool: { getSessionFilePath?: (...args: unknown[]) => string | null },
+      transcriptPath?: string | null
+    ) => void
+    getActiveSessions: () => Array<{ tabId: string; sessionId: string | null; title: string; toolId: string }>
+  },
+  lastThinkingWatcher: null as null | {
+    startWatching: ReturnType<typeof vi.fn>
+    stopWatching: ReturnType<typeof vi.fn>
+    disposeAll: ReturnType<typeof vi.fn>
+  }
 }))
 
 vi.mock('electron', async () => {
@@ -71,7 +86,7 @@ vi.mock('../config/toolbarConfig', () => ({ ensureDefaultToolbar: vi.fn() }))
 vi.mock('../config/legacyDocs', () => ({ removeLegacyProjectDocs: vi.fn() }))
 vi.mock('../config/appState', () => ({
   addRecentProject: vi.fn(),
-  saveProjectOpenSessions: vi.fn()
+  saveProjectOpenSessions: (...args: unknown[]) => hoisted.saveProjectOpenSessions(...args)
 }))
 vi.mock('../config/appConfig', () => ({
   getAppConfig: () => ({ sessions: { maxRecentProjects: 10 } })
@@ -102,8 +117,13 @@ vi.mock('../pty/ptyManager', () => ({
   PtyManager: class {
     onSessionAssigned?: unknown
     onTabClosed?: unknown
-    getActiveSessions(): unknown[] { return [] }
+    getActiveSessions = vi.fn(() => [
+      { tabId: 'tab-1', sessionId: 'sess-1', title: 'Main', toolId: 'codex' }
+    ])
     disposeAll = vi.fn()
+    constructor() {
+      hoisted.lastPtyMgr = this as unknown as typeof hoisted.lastPtyMgr
+    }
   }
 }))
 vi.mock('../pty/registry', () => ({
@@ -114,6 +134,9 @@ vi.mock('../thinking/thinkingWatcher', () => ({
     startWatching = vi.fn()
     stopWatching = vi.fn()
     disposeAll = vi.fn()
+    constructor() {
+      hoisted.lastThinkingWatcher = this
+    }
   }
 }))
 vi.mock('../thinking/thinkingRegistry', () => ({
@@ -162,12 +185,14 @@ vi.mock('./projectTrust', () => ({
   prepareProjectOpen: vi.fn(async () => hoisted.preparedResult)
 }))
 
-import { openProjectAndTrack } from './editor'
+import { openProjectAndTrack, setWindowIsolationContext } from './editor'
 
 beforeEach(() => {
   hoisted.tempDir = mkdtempSync(join(tmpdir(), 'aide-editor-test-'))
   hoisted.createdWindows.length = 0
   hoisted.preparedResult = null
+  hoisted.lastPtyMgr = null
+  hoisted.lastThinkingWatcher = null
   vi.clearAllMocks()
 })
 
@@ -231,5 +256,99 @@ describe('editor window account-scope lifecycle', () => {
     expect(hoisted.closeProjectAccountManagerWindow).not.toHaveBeenCalled()
     expect(hoisted.closeProjectAccountStorage).not.toHaveBeenCalled()
     expect(hoisted.rebuildMenu).not.toHaveBeenCalled()
+  })
+
+  it('uses live window isolation context in onSessionAssigned, focus, and closed after switching Standard -> Isolated', async () => {
+    const projectPath = '/projects/editor-switched'
+    const stdCtx = resolveProjectIsolationContext(projectPath, { isolated: false })
+    const isoCtx = resolveProjectIsolationContext(projectPath, { isolated: true })
+    hoisted.preparedResult = {
+      status: 'ok',
+      projectPath,
+      isolated: false,
+      isolationCtx: stdCtx,
+      skipGlobalState: false
+    }
+
+    const openProjects = new Map<string, BrowserWindow>()
+    await openProjectAndTrack(projectPath, openProjects)
+
+    const win = hoisted.createdWindows[0] as unknown as BrowserWindow & MockEditorWindowLike
+    // Switch live isolation context in place (simulating Standard -> Isolated switch)
+    setWindowIsolationContext(win, isoCtx)
+
+    const getSessionFilePath = vi.fn(() => '/isolated/transcript.jsonl')
+    hoisted.lastPtyMgr?.onSessionAssigned?.('tab-2', 'sess-2', { getSessionFilePath })
+
+    expect(getSessionFilePath).toHaveBeenCalledWith(projectPath, 'sess-2', isoCtx)
+    expect(hoisted.lastThinkingWatcher?.startWatching).toHaveBeenCalledWith(
+      'tab-2',
+      'sess-2',
+      projectPath,
+      '/isolated/transcript.jsonl',
+      { getSessionFilePath },
+      isoCtx
+    )
+
+    win.emit('focus')
+    expect(hoisted.rebuildMenuIfAccountScopeChanged).toHaveBeenCalledWith(isoCtx, win)
+
+    win.emit('closed')
+    expect(hoisted.saveProjectOpenSessions).toHaveBeenCalledWith(
+      projectPath,
+      { tabs: [{ sessionId: 'sess-1', title: 'Main', toolId: 'codex' }] },
+      isoCtx
+    )
+    expect(hoisted.disposeSessionMetaCache).toHaveBeenCalledWith(isoCtx.sessionMetaCachePath)
+    expect(hoisted.closeProjectAccountManagerWindow).toHaveBeenCalledWith(projectPath)
+    expect(hoisted.closeProjectAccountStorage).toHaveBeenCalledWith(projectPath)
+    expect(hoisted.unregisterIsolatedDiagnosticPath).toHaveBeenCalledWith(projectPath)
+  })
+
+  it('uses live window isolation context in onSessionAssigned, focus, and closed after switching Isolated -> Standard', async () => {
+    const projectPath = '/projects/editor-switched-to-std'
+    const isoCtx = resolveProjectIsolationContext(projectPath, { isolated: true })
+    const stdCtx = resolveProjectIsolationContext(projectPath, { isolated: false })
+    hoisted.preparedResult = {
+      status: 'ok',
+      projectPath,
+      isolated: true,
+      isolationCtx: isoCtx,
+      skipGlobalState: true
+    }
+
+    const openProjects = new Map<string, BrowserWindow>()
+    await openProjectAndTrack(projectPath, openProjects)
+
+    const win = hoisted.createdWindows[0] as unknown as BrowserWindow & MockEditorWindowLike
+    // Switch live isolation context in place (simulating Isolated -> Standard switch)
+    setWindowIsolationContext(win, stdCtx)
+
+    const getSessionFilePath = vi.fn(() => '/global/transcript.jsonl')
+    hoisted.lastPtyMgr?.onSessionAssigned?.('tab-3', 'sess-3', { getSessionFilePath })
+
+    expect(getSessionFilePath).toHaveBeenCalledWith(projectPath, 'sess-3', stdCtx)
+    expect(hoisted.lastThinkingWatcher?.startWatching).toHaveBeenCalledWith(
+      'tab-3',
+      'sess-3',
+      projectPath,
+      '/global/transcript.jsonl',
+      { getSessionFilePath },
+      stdCtx
+    )
+
+    win.emit('focus')
+    expect(hoisted.rebuildMenuIfAccountScopeChanged).toHaveBeenCalledWith(stdCtx, win)
+
+    win.emit('closed')
+    expect(hoisted.saveProjectOpenSessions).toHaveBeenCalledWith(
+      projectPath,
+      { tabs: [{ sessionId: 'sess-1', title: 'Main', toolId: 'codex' }] },
+      stdCtx
+    )
+    expect(hoisted.disposeSessionMetaCache).not.toHaveBeenCalled()
+    expect(hoisted.closeProjectAccountManagerWindow).not.toHaveBeenCalled()
+    expect(hoisted.closeProjectAccountStorage).not.toHaveBeenCalled()
+    expect(hoisted.unregisterIsolatedDiagnosticPath).not.toHaveBeenCalled()
   })
 })

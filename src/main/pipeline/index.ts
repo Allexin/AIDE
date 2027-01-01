@@ -5,6 +5,7 @@ import { readFileSync } from 'fs'
 import { join, relative, sep } from 'path'
 import { logEvent } from '../diagnostics'
 import { pipelineServer } from './server/pipelineServer'
+export { pipelineServer }
 import { writeLauncher } from './server/runtimeFiles'
 import { AIDE_WORK_INSTRUCTION, buildPipelineTools, filterToolsByScope, serverInstructions } from './mcp/tools'
 import { getAppConfig } from '../config/appConfig'
@@ -20,6 +21,10 @@ import {
   resolveProjectTmpDir,
   type ProjectIsolationContext
 } from '../config/projectIsolation'
+import {
+  isProjectIsolationSwitching,
+  PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE
+} from '../config/projectIsolationSwitchState'
 import { assertToolAllowedInProject, getRegisteredTools, getToolById } from '../pty/cliTools/registry'
 import { startHeadless } from './headless'
 import { AccountPool, poolHandles } from './accountPool'
@@ -80,6 +85,77 @@ function isCliEnabled(cli: string): boolean {
   return getActivatedTools().includes(cli)
 }
 
+export interface LivePipelineDepsOverrides {
+  resolveIsolation?: (projectPath: string) => ProjectIsolationContext
+  resolveTmpDir?: (projectPath: string, isolation: ProjectIsolationContext) => string
+  getTool?: typeof getToolById
+  isEnabled?: (cli: string) => boolean
+  startHeadlessRun?: typeof startHeadless
+  openResultChannel?: typeof pipelineServer.openResultChannel
+  workingDiffFn?: typeof workingDiff
+  poolHandlesFn?: typeof poolHandles
+  shadowRoot?: (projectPath: string) => string
+}
+
+/**
+ * Build per-project `EngineDeps` whose closures resolve the live `ProjectIsolationContext`
+ * dynamically on every call (startAgent, accountPool, workingDiff, shadow). A paused or
+ * stopped run resumed after a live `Standard <-> Isolated` switch therefore always uses
+ * the current project scope rather than a frozen open-time context.
+ */
+export function createLivePipelineDeps(
+  projectPath: string,
+  overrides: LivePipelineDepsOverrides = {}
+) {
+  const resolveIso = overrides.resolveIsolation ?? resolveProjectIsolationFromRegistry
+  const resolveTmp = overrides.resolveTmpDir ?? resolveProjectTmpDir
+  const getTool = overrides.getTool ?? getToolById
+  const enabledCheck = overrides.isEnabled ?? isCliEnabled
+  const startHeadlessFn = overrides.startHeadlessRun ?? startHeadless
+  const openChannel = overrides.openResultChannel ?? ((cwd, schema) => pipelineServer.openResultChannel(cwd, schema))
+  const workingDiffFn = overrides.workingDiffFn ?? workingDiff
+  const poolHandlesFn = overrides.poolHandlesFn ?? poolHandles
+  const shadowRoot = overrides.shadowRoot ?? ((p: string) => getProjectUserPath(p, 'shadow'))
+
+  const liveIsolation = (): ProjectIsolationContext => resolveIso(projectPath)
+  const liveTmpDir = (): string | undefined => {
+    const isolation = liveIsolation()
+    return isolation.isolated ? resolveTmp(projectPath, isolation) : undefined
+  }
+
+  return {
+    startAgent: ({ cli, ...options }: Parameters<ReturnType<import('./manager').ManagerEnvironment['deps']>['startAgent']>[0]) => {
+      const isolation = liveIsolation()
+      const tool = getTool(cli)
+      if (!tool) return failedRun('not_installed', `CLI "${cli}" is not registered in AIDE`)
+      const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
+      if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
+      if (!enabledCheck(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
+      // CLIs without a structured-output mode take the answer as a tool call (see ResultTool).
+      const channel = tool.headless?.resultTool && options.outputSchema ? openChannel(options.cwd, options.outputSchema) : null
+      if (!channel) return startHeadlessFn(tool, { ...options, isolation })
+      const run = startHeadlessFn(tool, { ...options, isolation, resultTool: channel })
+      return { result: run.result.finally(() => channel.close()), cancel: () => run.cancel() }
+    },
+    runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }: Parameters<ReturnType<import('./manager').ManagerEnvironment['deps']>['runCheck']>[0]) =>
+      runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (line) => onOutput(line + '\n'), onStderr: onOutput }),
+    git: {
+      workingDiff: (target: Parameters<typeof workingDiff>[0]) => {
+        const projectTmpDir = liveTmpDir()
+        return workingDiffFn(target, projectTmpDir ? { tmpDir: projectTmpDir } : undefined)
+      },
+      stagedDiff,
+      status,
+      stagedRecordPaths,
+      headSha,
+      commitIndex,
+      checkRepos
+    },
+    shadow: new ShadowStore(shadowRoot(projectPath), undefined, liveTmpDir),
+    accountPool: (cli: string) => poolHandlesFn(cli, liveIsolation())
+  }
+}
+
 export const pipelineManager = new PipelineManager({
   runsRoot: (projectPath) => getProjectUserPath(projectPath, 'runs'),
   memoryDir: (projectPath) => getProjectUserPath(projectPath, 'memory'),
@@ -89,38 +165,12 @@ export const pipelineManager = new PipelineManager({
   ],
   headlessClis: () => getRegisteredTools().filter((tool) => tool.headless).map((tool) => tool.id),
   enabledHeadlessClis: () => activeHeadlessTools().map((tool) => tool.id),
-  deps: (projectPath) => {
-    const isolation = resolveProjectIsolationFromRegistry(projectPath)
-    const projectTmpDir = isolation.isolated ? resolveProjectTmpDir(projectPath, isolation) : undefined
-    return {
-      startAgent: ({ cli, ...options }) => {
-        const tool = getToolById(cli)
-        if (!tool) return failedRun('not_installed', `CLI "${cli}" is not registered in AIDE`)
-        const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
-        if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
-        if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
-        // CLIs without a structured-output mode take the answer as a tool call (see ResultTool).
-        const channel = tool.headless?.resultTool && options.outputSchema ? pipelineServer.openResultChannel(options.cwd, options.outputSchema) : null
-        if (!channel) return startHeadless(tool, { ...options, isolation })
-        const run = startHeadless(tool, { ...options, isolation, resultTool: channel })
-        return { result: run.result.finally(() => channel.close()), cancel: () => run.cancel() }
-      },
-      runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }) =>
-        runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (line) => onOutput(line + '\n'), onStderr: onOutput }),
-      git: {
-        workingDiff: (target) => workingDiff(target, projectTmpDir ? { tmpDir: projectTmpDir } : undefined),
-        stagedDiff,
-        status,
-        stagedRecordPaths,
-        headSha,
-        commitIndex,
-        checkRepos
-      },
-      shadow: new ShadowStore(getProjectUserPath(projectPath, 'shadow'), undefined, projectTmpDir),
-      accountPool: (cli) => poolHandles(cli, isolation)
-    }
-  },
-  gitSetup: (projectPath) => resolveGitSetup(projectPath)
+  deps: (projectPath) => createLivePipelineDeps(projectPath),
+  gitSetup: (projectPath) => resolveGitSetup(projectPath),
+  startRefusal: (projectPath) =>
+    isProjectIsolationSwitching(projectPath)
+      ? PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE
+      : null
 })
 
 /** Run views (the desktop pipeline tab, the remote pipeline page) read and control runs through this. */
@@ -132,7 +182,12 @@ export const planService = new PlanService(pipelineManager, {
   headSha,
   commitsSince,
   // Plans run through pipelines: with pipelines off the autopilot cannot start (§10 of the tracker implementation doc).
-  runRefusal: (projectPath) => projectFeatures(projectPath).pipelines ? null : PLAN_RUN_OFF_TEXT,
+  runRefusal: (projectPath) => {
+    if (isProjectIsolationSwitching(projectPath)) {
+      return PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE
+    }
+    return projectFeatures(projectPath).pipelines ? null : PLAN_RUN_OFF_TEXT
+  },
   accountSnapshot: (cli, projectPath) => {
     const isolation = resolveProjectIsolationFromRegistry(projectPath)
     return readAccountSnapshot(

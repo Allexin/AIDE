@@ -55,6 +55,16 @@ export function getWindowIsolationContext(win: BrowserWindow): ProjectIsolationC
   return windowIsolationMap.get(win) ?? null
 }
 
+/** Update an open editor window's live isolation context in place (used on mode switch). */
+export function setWindowIsolationContext(
+  win: BrowserWindow,
+  ctx: ProjectIsolationContext
+): void {
+  if (!win.isDestroyed()) {
+    windowIsolationMap.set(win, ctx)
+  }
+}
+
 function findOpenProjectWindow(
   openProjects: Map<string, BrowserWindow>,
   projectPath: string
@@ -177,10 +187,11 @@ export async function openProjectAndTrack(
   const thinkingWatcher = new ThinkingWatcher(editorWin)
   thinkingRegistry.set(editorWin, thinkingWatcher)
   ptyMgr.onSessionAssigned = (tabId, sessionId, tool, transcriptPath) => {
+    const liveIsolation = getWindowIsolationContext(editorWin) ?? isolationCtx
     // Prefer the authoritative transcript_path from a Claude Code hook; fall back
     // to reconstructing it from the sessionId for tools/paths without hooks.
-    const filePath = transcriptPath ?? tool.getSessionFilePath?.(projectPath, sessionId, isolationCtx) ?? null
-    thinkingWatcher.startWatching(tabId, sessionId, projectPath, filePath, tool, isolationCtx)
+    const filePath = transcriptPath ?? tool.getSessionFilePath?.(projectPath, sessionId, liveIsolation) ?? null
+    thinkingWatcher.startWatching(tabId, sessionId, projectPath, filePath, tool, liveIsolation)
   }
   ptyMgr.onTabClosed = (tabId) => {
     thinkingWatcher.stopWatching(tabId)

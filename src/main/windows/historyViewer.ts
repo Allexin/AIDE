@@ -2,8 +2,12 @@ import { BrowserWindow, shell } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
-import { appIconPath } from '../platform'
+import { appIconPath, normalizePathForCompare } from '../platform'
 import type { ProjectIsolationContext } from '../config/projectIsolation'
+import {
+  getProjectIsolationSwitchEpoch,
+  isProjectIsolationSwitching
+} from '../config/projectIsolationSwitchState'
 import type { HistoryEntry } from '../pty/cliTools/types'
 import { getToolById } from '../pty/cliTools/registry'
 
@@ -52,6 +56,76 @@ function stopSubscribing(win: BrowserWindow): void {
   }
 }
 
+/** Close all History Viewer windows belonging to `projectPath` and tear down their live subscriptions. */
+export function closeProjectHistoryViewerWindows(projectPath: string): void {
+  if (!projectPath) return
+  const target = normalizePathForCompare(projectPath)
+  for (const [win, ctx] of [...historyViewerDataMap.entries()]) {
+    if (normalizePathForCompare(ctx.projectPath) !== target) continue
+    stopSubscribing(win)
+    historyViewerDataMap.delete(win)
+    if (!win.isDestroyed()) {
+      win.close()
+    }
+  }
+}
+
+export interface OpenScopedHistoryViewerParams {
+  projectPath: string
+  sessionId: string
+  toolId: string
+  title: string
+  editorWin: BrowserWindow
+  getWindowIsolation: (win: BrowserWindow) => ProjectIsolationContext | null
+  resolveIsolation: (projectPath: string) => ProjectIsolationContext
+  loadEntries: (
+    projectPath: string,
+    sessionId: string,
+    isolation: ProjectIsolationContext
+  ) => Promise<HistoryEntry[]>
+  openWindow?: (context: HistoryViewerContext) => BrowserWindow
+}
+
+/**
+ * Load session history for `editorWin`'s current isolation scope and open a
+ * History Viewer only if no isolation switch began or completed while loading.
+ */
+export async function openHistoryViewerIfScopeUnchanged(
+  params: OpenScopedHistoryViewerParams
+): Promise<BrowserWindow | null> {
+  const { projectPath, sessionId, toolId, title, editorWin } = params
+  if (editorWin.isDestroyed() || isProjectIsolationSwitching(projectPath)) {
+    return null
+  }
+  const epochBefore = getProjectIsolationSwitchEpoch(projectPath)
+  const isolationCtx =
+    params.getWindowIsolation(editorWin) ?? params.resolveIsolation(projectPath)
+
+  const entries = await params.loadEntries(projectPath, sessionId, isolationCtx)
+
+  if (
+    editorWin.isDestroyed() ||
+    isProjectIsolationSwitching(projectPath) ||
+    getProjectIsolationSwitchEpoch(projectPath) !== epochBefore
+  ) {
+    return null
+  }
+  const liveIso = params.getWindowIsolation(editorWin)
+  if (liveIso && liveIso.isolated !== isolationCtx.isolated) {
+    return null
+  }
+
+  const openFn = params.openWindow ?? createHistoryViewerWindow
+  return openFn({
+    projectPath,
+    sessionId,
+    toolId,
+    title: title || 'Session History',
+    entries,
+    isolation: isolationCtx
+  })
+}
+
 export function createHistoryViewerWindow(context: HistoryViewerContext): BrowserWindow {
   const win = new BrowserWindow({
     width: 780,
@@ -84,8 +158,13 @@ export function createHistoryViewerWindow(context: HistoryViewerContext): Browse
     stopSubscribing(win)
   })
 
-  // Start live subscription only after the renderer has loaded its IPC listeners
-  win.webContents.once('did-finish-load', () => subscribeToHistory(win, context))
+  // Start live subscription only after the renderer has loaded its IPC listeners,
+  // and only if this viewer was not invalidated/closed by a mode switch in the meantime.
+  win.webContents.once('did-finish-load', () => {
+    if (!win.isDestroyed() && historyViewerDataMap.get(win) === context) {
+      subscribeToHistory(win, context)
+    }
+  })
 
   if (is.dev && rendererDevUrl) {
     win.loadURL(rendererDevUrl + '/?window=history-viewer')

@@ -2,6 +2,7 @@ import { app } from 'electron'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { readProjectIsolationFlag, resolveProjectIsolationContext, type ProjectIsolationContext } from '../../config/projectIsolation'
+import { normalizePathForCompare } from '../../platform'
 
 /**
  * Persistent cache of per-transcript metadata.
@@ -98,13 +99,12 @@ function getOrLoadStore(cacheFilePath?: string): CacheStore {
   return store
 }
 
-function flushStore(store: CacheStore): void {
+function flushStore(store: CacheStore, options?: { throwOnError?: boolean }): void {
   if (store.persistTimer) {
     clearTimeout(store.persistTimer)
     store.persistTimer = null
   }
   if (!store.dirty) return
-  store.dirty = false
   try {
     const dir = dirname(store.path)
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
@@ -112,8 +112,14 @@ function flushStore(store: CacheStore): void {
     const tmp = `${store.path}.tmp`
     writeFileSync(tmp, JSON.stringify(store.cache), 'utf-8')
     renameSync(tmp, store.path)
-  } catch {
-    // Losing the cache costs a slow scan, nothing more.
+    store.dirty = false
+  } catch (err) {
+    if (options?.throwOnError) {
+      // Keep store.dirty = true so a subsequent retry knows disk is still stale.
+      throw err
+    }
+    // Keep store.dirty = true (persistTimer is already cleared, so this does not spin)
+    // so a later flush or scrub retry knows on-disk state has not caught up.
   }
 }
 
@@ -146,6 +152,107 @@ export function disposeCache(cacheFilePath: string): void {
   if (!store) return
   flushStore(store)
   stores.delete(key)
+}
+
+/**
+ * Cancel any pending debounce timer and evict a cache store from memory WITHOUT
+ * writing back to disk. Used when deleting an isolated project's cache file on
+ * `Isolated → Standard` mode switch so a queued timer cannot recreate it.
+ */
+export function evictCacheWithoutFlush(cacheFilePath: string): void {
+  const key = storeKey(cacheFilePath)
+  const store = stores.get(key)
+  if (!store) return
+  if (store.persistTimer) {
+    clearTimeout(store.persistTimer)
+    store.persistTimer = null
+  }
+  store.dirty = false
+  stores.delete(key)
+}
+
+function encodeClaudeProjectPathForCache(
+  projectPath: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  let clean = projectPath
+  if (platform === 'win32') {
+    clean = clean.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+  }
+  const trimmed = /^[A-Za-z]:[\\/]+$/.test(clean)
+    ? clean.slice(0, 3)
+    : clean.replace(/[\\/]+$/, '') || clean
+  return trimmed
+    .replace(/^([A-Za-z]):[/\\]/, '$1--')
+    .replace(/[^A-Za-z0-9-]/g, '-')
+}
+
+function extractClaudeEncodedDir(filePath: string): string | null {
+  const forward = filePath.replace(/\\/g, '/')
+  const marker = '/.claude/projects/'
+  const idx = forward.toLowerCase().lastIndexOf(marker)
+  if (idx === -1) return null
+  const rest = forward.slice(idx + marker.length)
+  const slashIdx = rest.indexOf('/')
+  if (slashIdx <= 0) return null
+  return rest.slice(0, slashIdx)
+}
+
+/**
+ * Scrub all entries belonging to `projectPath` from the global `session-meta-cache.json`
+ * (matching Codex `cwd` entries and Claude Code `<encoded>` project transcript entries)
+ * and flush the updated global cache to disk immediately.
+ */
+export function removeProjectEntriesFromGlobalCache(
+  projectPath: string,
+  options: { cacheFilePath?: string; platform?: NodeJS.Platform } = {}
+): number {
+  if (!projectPath) return 0
+  const platform = options.platform ?? process.platform
+  const path = options.cacheFilePath || defaultGlobalCachePath()
+  const key = storeKey(path)
+  if (!stores.has(key) && !existsSync(path)) return 0
+
+  const store = getOrLoadStore(path)
+  const targetNormalized = normalizePathForCompare(projectPath, platform)
+  const targetClaudeEncoded = encodeClaudeProjectPathForCache(projectPath, platform)
+  const caseInsensitive = platform === 'win32' || platform === 'darwin'
+  const targetClaudeCompare = caseInsensitive
+    ? targetClaudeEncoded.toLowerCase()
+    : targetClaudeEncoded
+
+  let removed = 0
+  for (const [namespace, entries] of Object.entries(store.cache)) {
+    if (!entries || typeof entries !== 'object') continue
+    for (const [filePath, entry] of Object.entries(entries)) {
+      let match = false
+      const entryCwd = entry?.data?.cwd
+      if (typeof entryCwd === 'string' && entryCwd) {
+        if (normalizePathForCompare(entryCwd, platform) === targetNormalized) {
+          match = true
+        }
+      }
+      if (!match && namespace === 'claude-code') {
+        const encodedDir = extractClaudeEncodedDir(filePath)
+        if (encodedDir) {
+          const compareDir = caseInsensitive ? encodedDir.toLowerCase() : encodedDir
+          if (compareDir === targetClaudeCompare) {
+            match = true
+          }
+        }
+      }
+      if (match) {
+        delete entries[filePath]
+        removed += 1
+      }
+    }
+  }
+
+  if (removed > 0 || store.dirty) {
+    store.dirty = true
+    flushStore(store, { throwOnError: true })
+  }
+  return removed
 }
 
 /**

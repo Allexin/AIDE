@@ -26,6 +26,7 @@ interface SessionState {
 
   initWithTab: (tab: SessionTabInfo) => void
   initWithTabs: (tabs: SessionTabInfo[], activeTabId: string | null) => void
+  resetTabs: (tabs: SessionTabInfo[]) => void
   addTab: (tab: SessionTabInfo) => void
   setActiveTab: (tabId: string) => void
   updateSlug: (tabId: string, slug: string) => void
@@ -66,6 +67,14 @@ export const useSessionStore = create<SessionState>((set) => ({
       tabs: tabs.map((t) => tabFromInfo(t)),
       activeTabId: activeTabId ?? tabs[0]?.tabId ?? null,
       initialized: true
+    }),
+
+  resetTabs: (tabs: SessionTabInfo[]) =>
+    set({
+      tabs: tabs.map((t) => tabFromInfo(t)),
+      activeTabId: tabs[0]?.tabId ?? null,
+      initialized: true,
+      remoteLockedTabs: new Set<string>()
     }),
 
   addTab: (tab: SessionTabInfo) =>

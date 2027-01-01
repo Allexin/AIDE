@@ -96,6 +96,23 @@ export interface WorkInstruction {
   override: string | null
 }
 
+export interface ProjectIsolationSettingsInfo {
+  projectPath: string
+  isolated: boolean
+}
+
+export interface ProjectIsolationSwitchResult {
+  ok: boolean
+  isolated?: boolean
+  cancelled?: boolean
+  error?: string
+}
+
+export interface SettingsNavigationTarget {
+  tab?: 'general' | 'features' | 'cli' | 'remote'
+  section?: 'project-environment'
+}
+
 export interface SettingsAPI {
   getEditorConfig: () => Promise<EditorSettingsConfig>
   saveEditorConfig: (config: Partial<EditorSettingsConfig>) => Promise<void>
@@ -130,6 +147,9 @@ export interface SettingsAPI {
   getFeatures: () => Promise<FeatureSettings>
   /** Null when saved; the reason when refused (nothing is written then). */
   saveFeatures: (global: FeatureLayerPatch, personal: FeatureLayerPatch | null, options?: { patch?: boolean }) => Promise<string | null>
+  getProjectIsolation: () => Promise<ProjectIsolationSettingsInfo | null>
+  switchProjectIsolation: (targetIsolated: boolean) => Promise<ProjectIsolationSwitchResult>
+  onNavigate: (cb: (target: SettingsNavigationTarget) => void) => () => void
 }
 
 const settingsApi: SettingsAPI = {
@@ -164,7 +184,14 @@ const settingsApi: SettingsAPI = {
   getActivatedTools: () => ipcRenderer.invoke('settings:get-activated-tools'),
   askAiAboutRemote: (toolId) => ipcRenderer.invoke('settings:ask-ai-remote', toolId),
   getFeatures: () => ipcRenderer.invoke('settings:get-features'),
-  saveFeatures: (global, personal, options) => ipcRenderer.invoke('settings:save-features', global, personal, options)
+  saveFeatures: (global, personal, options) => ipcRenderer.invoke('settings:save-features', global, personal, options),
+  getProjectIsolation: () => ipcRenderer.invoke('settings:get-project-isolation'),
+  switchProjectIsolation: (targetIsolated) => ipcRenderer.invoke('settings:switch-project-isolation', targetIsolated),
+  onNavigate: (cb) => {
+    const handler = (_: unknown, target: SettingsNavigationTarget): void => cb(target)
+    ipcRenderer.on('settings:navigate', handler)
+    return () => ipcRenderer.removeListener('settings:navigate', handler)
+  }
 }
 
 contextBridge.exposeInMainWorld('settingsApi', settingsApi)

@@ -10,11 +10,13 @@ vi.mock('electron', () => ({
 
 import {
   addRecentProject,
+  clearOpenSessions,
   clearProjectOpenSessions,
   getAppState,
   initAppState,
   loadOpenSessions,
   loadProjectOpenSessions,
+  removeRecentProject,
   saveOpenSessions,
   saveProjectOpenSessions
 } from './appState'
@@ -115,5 +117,34 @@ describe('appState host-leak guards and project-local open-sessions.json', () =>
 
     clearProjectOpenSessions(standardProj)
     expect(loadProjectOpenSessions(standardProj)).toBeNull()
+  })
+
+  it('removes recentProjects and openSessions case-insensitively across slash variants on Windows', () => {
+    const userData = makeTempDir('aide-state-win-case-')
+    mockUserDataDir = userData
+    const statePath = join(userData, 'aide-state.json')
+    initAppState(statePath)
+
+    const targetWin = 'E:\\Projects\\MyApp'
+    const otherWin = 'E:\\Projects\\MyAppTwo'
+    addRecentProject(targetWin, 10)
+    addRecentProject(otherWin, 10)
+    saveOpenSessions(targetWin, {
+      tabs: [{ sessionId: 's1', title: 'One', toolId: 'codex' }]
+    })
+    saveOpenSessions(otherWin, {
+      tabs: [{ sessionId: 's2', title: 'Two', toolId: 'codex' }]
+    })
+
+    // Remove using lowercase + forward slashes + trailing slash on win32
+    removeRecentProject('e:/projects/myapp/', 'win32')
+    clearOpenSessions('e:/projects/myapp/', 'win32')
+
+    expect(getAppState().recentProjects.map((r) => r.path)).toEqual([otherWin])
+    expect(Object.keys(getAppState().openSessions)).toEqual([otherWin])
+
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'))
+    expect(persisted.recentProjects.map((r: { path: string }) => r.path)).toEqual([otherWin])
+    expect(Object.keys(persisted.openSessions)).toEqual([otherWin])
   })
 })

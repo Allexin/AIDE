@@ -211,6 +211,8 @@ interface EditorAPI {
 
   getProjectPath: () => Promise<string | null>
   getProjectIsolation: () => Promise<{ isolated: boolean }>
+  onProjectIsolationChanged: (cb: (payload: { isolated: boolean }) => void) => () => void
+  openProjectEnvironmentSettings: () => Promise<void>
   getProjectSettings: () => Promise<ProjectSettings>
   getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
@@ -265,6 +267,7 @@ interface EditorAPI {
   onTerminalSwitchTab: (cb: (tabId: string) => void) => () => void
   onTerminalNewTab: (cb: (tab: SessionTabInfo) => void) => () => void
   onTerminalTabClosed: (cb: (tabId: string) => void) => () => void
+  onTerminalResetTabs: (cb: (tabs: SessionTabInfo[]) => void) => () => void
   onTerminalTabEvent: (cb: (tabId: string, event: string) => void) => () => void
 
   // Toolbar
@@ -633,6 +636,19 @@ interface SettingsAPI {
     personal: import('../../shared/features').FeatureLayerPatch | null,
     options?: { patch?: boolean }
   ) => Promise<string | null>
+  getProjectIsolation: () => Promise<{ projectPath: string; isolated: boolean } | null>
+  switchProjectIsolation: (targetIsolated: boolean) => Promise<{
+    ok: boolean
+    isolated?: boolean
+    cancelled?: boolean
+    error?: string
+  }>
+  onNavigate: (
+    cb: (target: {
+      tab?: 'general' | 'features' | 'cli' | 'remote'
+      section?: 'project-environment'
+    }) => void
+  ) => () => void
 }
 
 interface SettingsField {

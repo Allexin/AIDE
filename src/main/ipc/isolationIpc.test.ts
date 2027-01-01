@@ -49,16 +49,25 @@ vi.mock('@electron-toolkit/utils', () => ({
 
 vi.mock('../windows/editor', () => ({
   getWindowIsolationContext: (win: BrowserWindow) => hoisted.windowIsolation.get(win) ?? null,
+  setWindowIsolationContext: vi.fn(),
   openProjectAndTrack: vi.fn()
 }))
 
-vi.mock('../windows/historyViewer', () => ({
-  historyViewerDataMap: new Map<BrowserWindow, HistoryViewerContext>(),
-  createHistoryViewerWindow: vi.fn((ctx: HistoryViewerContext) => {
+vi.mock('../windows/historyViewer', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../windows/historyViewer')>()
+  const mockCreate = vi.fn((ctx: HistoryViewerContext) => {
     hoisted.openedHistoryViewers.push(ctx)
     return {} as BrowserWindow
   })
-}))
+  return {
+    ...actual,
+    historyViewerDataMap: new Map<BrowserWindow, HistoryViewerContext>(),
+    createHistoryViewerWindow: mockCreate,
+    openHistoryViewerIfScopeUnchanged: (
+      params: Parameters<typeof actual.openHistoryViewerIfScopeUnchanged>[0]
+    ) => actual.openHistoryViewerIfScopeUnchanged({ ...params, openWindow: mockCreate })
+  }
+})
 
 vi.mock('../pty/cliTools/registry', () => ({
   assertToolAllowedInProject: () => ({ allowed: true }),

@@ -191,4 +191,45 @@ describe('keyed Settings windows', () => {
     win.webContents.emit('did-finish-load')
     expect(win.title).toBe('AIDE Settings')
   })
+
+  it('passes navigation query params when opening at Project Environment and sends settings:navigate when already open', () => {
+    const parentA = makeParent('proj-a')
+    const parentB = makeParent('proj-b')
+
+    // Opening a brand-new per-parent Settings window with navigation target passes query params
+    const winA = createSettingsWindow(parentA, {
+      tab: 'general',
+      section: 'project-environment'
+    }) as unknown as MockSettingsWindowLike & { loadFile: ReturnType<typeof vi.fn> }
+
+    expect(winA.loadFile).toHaveBeenCalledWith(
+      expect.stringContaining('index.html'),
+      {
+        query: {
+          window: 'settings',
+          tab: 'general',
+          section: 'project-environment'
+        }
+      }
+    )
+
+    // Opening a second parent's Settings window keeps parentA's window open
+    const winB = createSettingsWindow(parentB) as unknown as MockSettingsWindowLike
+    expect(winB).not.toBe(winA)
+    expect(winA.closeCount).toBe(0)
+
+    // Clicking the badge on parentA again focuses parentA's existing Settings window and sends settings:navigate
+    const focused = createSettingsWindow(parentA, {
+      tab: 'general',
+      section: 'project-environment'
+    }) as unknown as MockSettingsWindowLike
+
+    expect(focused).toBe(winA)
+    expect(winA.focusCount).toBe(1)
+    expect(winA.webContents.send).toHaveBeenCalledWith('settings:navigate', {
+      tab: 'general',
+      section: 'project-environment'
+    })
+    expect(winB.closeCount).toBe(0)
+  })
 })

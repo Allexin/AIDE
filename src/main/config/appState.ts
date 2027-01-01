@@ -2,6 +2,7 @@ import { app } from 'electron'
 import { randomBytes } from 'crypto'
 import { dirname, join } from 'path'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs'
+import { normalizePathForCompare } from '../platform'
 import {
   readProjectIsolationFlag,
   resolveProjectIsolationContext,
@@ -83,8 +84,14 @@ export function addRecentProject(projectPath: string, maxRecent: number): void {
   saveAppState()
 }
 
-export function removeRecentProject(projectPath: string): void {
-  state.recentProjects = state.recentProjects.filter(p => p.path !== projectPath)
+export function removeRecentProject(
+  projectPath: string,
+  platform: NodeJS.Platform = process.platform
+): void {
+  const target = normalizePathForCompare(projectPath, platform)
+  state.recentProjects = state.recentProjects.filter(
+    (p) => normalizePathForCompare(p.path, platform) !== target
+  )
   saveAppState()
 }
 
@@ -100,8 +107,16 @@ export function loadOpenSessions(projectPath: string): ProjectOpenSessions | nul
   return state.openSessions[projectPath] ?? null
 }
 
-export function clearOpenSessions(projectPath: string): void {
-  delete state.openSessions[projectPath]
+export function clearOpenSessions(
+  projectPath: string,
+  platform: NodeJS.Platform = process.platform
+): void {
+  const target = normalizePathForCompare(projectPath, platform)
+  for (const key of Object.keys(state.openSessions)) {
+    if (normalizePathForCompare(key, platform) === target) {
+      delete state.openSessions[key]
+    }
+  }
   saveAppState()
 }
 

@@ -10,9 +10,11 @@ vi.mock('electron', () => ({
 
 import {
   disposeCache,
+  evictCacheWithoutFlush,
   flush,
   getCachedMeta,
   pruneCache,
+  removeProjectEntriesFromGlobalCache,
   resolveSessionMetaCachePath,
   setCachedMeta
 } from './sessionMetaCache'
@@ -209,5 +211,108 @@ describe('sessionMetaCache per-project isolation', () => {
       unsub()
       disposeCache(isoCtx.sessionMetaCachePath)
     }
+  })
+
+  it('evictCacheWithoutFlush cancels pending debounce timer so a deleted isolated cache is never recreated', () => {
+    vi.useFakeTimers()
+    try {
+      const dir = makeTempDir('aide-meta-evict-')
+      const isoCachePath = join(dir, 'session-meta-cache.json')
+      setCachedMeta('codex', join(dir, 'r1.jsonl'), 1000, 50, { sessionId: 's1', cwd: dir }, isoCachePath)
+
+      // Timer is pending; evict without flushing before the debounce fires
+      evictCacheWithoutFlush(isoCachePath)
+      vi.advanceTimersByTime(5000)
+
+      expect(existsSync(isoCachePath)).toBe(false)
+      expect(getCachedMeta('codex', join(dir, 'r1.jsonl'), 1000, 50, isoCachePath)).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('removeProjectEntriesFromGlobalCache scrubs matching codex cwd and claude-code project entries immediately', () => {
+    const dir = makeTempDir('aide-meta-scrub-')
+    const globalCachePath = join(dir, 'session-meta-cache.json')
+
+    const targetProject = 'E:\\Projects\\SecretRepo'
+    const similarProject = 'E:\\Projects\\SecretRepoTwo'
+    const otherProject = 'E:\\Projects\\OtherRepo'
+
+    // Codex entries: one matching with different casing/slashes, one prefix-similar, one other
+    setCachedMeta('codex', 'C:\\Users\\Me\\.codex\\sessions\\r-target.jsonl', 1, 10, { sessionId: 'c1', cwd: 'e:/projects/secretrepo/' }, globalCachePath)
+    setCachedMeta('codex', 'C:\\Users\\Me\\.codex\\sessions\\r-similar.jsonl', 1, 10, { sessionId: 'c2', cwd: similarProject }, globalCachePath)
+    setCachedMeta('codex', 'C:\\Users\\Me\\.codex\\sessions\\r-other.jsonl', 1, 10, { sessionId: 'c3', cwd: otherProject }, globalCachePath)
+
+    // Claude Code entries: encoded project dir matching case-insensitively, plus similar & other
+    setCachedMeta('claude-code', 'C:\\Users\\Me\\.claude\\projects\\e--projects-secretrepo\\s1.jsonl', 1, 10, { title: 'secret' }, globalCachePath)
+    setCachedMeta('claude-code', 'C:\\Users\\Me\\.claude\\projects\\E--Projects-SecretRepoTwo\\s2.jsonl', 1, 10, { title: 'similar' }, globalCachePath)
+    setCachedMeta('claude-code', 'C:\\Users\\Me\\.claude\\projects\\E--Projects-OtherRepo\\s3.jsonl', 1, 10, { title: 'other' }, globalCachePath)
+    flush(globalCachePath)
+
+    const removed = removeProjectEntriesFromGlobalCache(targetProject, {
+      cacheFilePath: globalCachePath,
+      platform: 'win32'
+    })
+    expect(removed).toBe(2)
+
+    const persisted = JSON.parse(readFileSync(globalCachePath, 'utf8'))
+    expect(Object.keys(persisted.codex)).toEqual([
+      'C:\\Users\\Me\\.codex\\sessions\\r-similar.jsonl',
+      'C:\\Users\\Me\\.codex\\sessions\\r-other.jsonl'
+    ])
+    expect(Object.keys(persisted['claude-code'])).toEqual([
+      'C:\\Users\\Me\\.claude\\projects\\E--Projects-SecretRepoTwo\\s2.jsonl',
+      'C:\\Users\\Me\\.claude\\projects\\E--Projects-OtherRepo\\s3.jsonl'
+    ])
+    disposeCache(globalCachePath)
+  })
+
+  it('propagates real write/rename persistence errors from removeProjectEntriesFromGlobalCache and keeps store dirty', () => {
+    const dir = makeTempDir('aide-meta-flush-fail-')
+    const globalCachePath = join(dir, 'session-meta-cache.json')
+    const targetProject = 'E:\\Projects\\FailFlushRepo'
+    const otherProject = 'E:\\Projects\\KeepRepo'
+
+    setCachedMeta('codex', 'C:\\Users\\Me\\.codex\\sessions\\r-target.jsonl', 1, 10, { sessionId: 'c1', cwd: targetProject }, globalCachePath)
+    setCachedMeta('codex', 'C:\\Users\\Me\\.codex\\sessions\\r-other.jsonl', 1, 10, { sessionId: 'c2', cwd: otherProject }, globalCachePath)
+    flush(globalCachePath)
+
+    // Block atomic temp-file write with a real directory at `<cache>.tmp` (triggers EISDIR on all platforms)
+    const blockingTmpDir = `${globalCachePath}.tmp`
+    mkdirSync(blockingTmpDir)
+
+    expect(() =>
+      removeProjectEntriesFromGlobalCache(targetProject, {
+        cacheFilePath: globalCachePath,
+        platform: 'win32'
+      })
+    ).toThrow()
+
+    // A second consecutive scrub attempt while the write obstacle is STILL present MUST also fail
+    // (even though matching entries were already deleted in memory and even after a best-effort flush)
+    flush(globalCachePath)
+    expect(() =>
+      removeProjectEntriesFromGlobalCache(targetProject, {
+        cacheFilePath: globalCachePath,
+        platform: 'win32'
+      })
+    ).toThrow()
+
+    // On-disk file still contains the target entry (scrub was NOT persisted)
+    const onDiskAfterFail = JSON.parse(readFileSync(globalCachePath, 'utf8'))
+    expect(Object.keys(onDiskAfterFail.codex)).toContain('C:\\Users\\Me\\.codex\\sessions\\r-target.jsonl')
+
+    // Once the obstacle is cleared, the next scrub attempt succeeds and persists the scrubbed cache
+    rmSync(blockingTmpDir, { recursive: true, force: true })
+    expect(() =>
+      removeProjectEntriesFromGlobalCache(targetProject, {
+        cacheFilePath: globalCachePath,
+        platform: 'win32'
+      })
+    ).not.toThrow()
+    const onDiskAfterRetry = JSON.parse(readFileSync(globalCachePath, 'utf8'))
+    expect(Object.keys(onDiskAfterRetry.codex)).toEqual(['C:\\Users\\Me\\.codex\\sessions\\r-other.jsonl'])
+    disposeCache(globalCachePath)
   })
 })

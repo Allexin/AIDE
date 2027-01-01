@@ -6,6 +6,11 @@ import { failedRun } from '../pipeline/headless/common'
 import type { HeadlessResult, HeadlessRun, HeadlessRunOptions, PermissionProfile } from '../pipeline/headless'
 import { pageText, validatePagination } from '../pipeline/mcp/spill'
 import { readProjectIsolationFlag } from '../config/projectIsolation'
+import {
+  isProjectIsolationSwitching,
+  PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE
+} from '../config/projectIsolationSwitchState'
+import { normalizePathForCompare } from '../platform'
 import { assertToolAllowedInProject, ToolIsolationError, type ToolIsolationCheck } from '../pty/cliTools/isolationGuard'
 import { getToolById } from '../pty/cliTools/registry'
 import type { HistoryBlock, HistoryEntry } from '../pty/cliTools/types'
@@ -421,6 +426,9 @@ export class SubagentService {
   }
 
   spawn(owner: SubagentOwner, options: { cli: string; task: string; model?: string; permissions?: PermissionProfile; timeoutMs: number }): SubagentSnapshot {
+    if (isProjectIsolationSwitching(owner.projectPath)) {
+      throw new Error(PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE)
+    }
     const allowed = this.checkCliAllowed(owner.projectPath, options.cli)
     if (!allowed.allowed) {
       throw new ToolIsolationError(allowed.reason)
@@ -481,6 +489,9 @@ export class SubagentService {
   }
 
   resume(owner: SubagentOwner, id: string, task: string): SubagentSnapshot {
+    if (isProjectIsolationSwitching(owner.projectPath)) {
+      throw new Error(PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE)
+    }
     const agent = this.get(owner, id)
     if (active(agent)) throw new Error('The subagent is still active. Use subagent_wait or subagent_message.')
     if (!agent.sessionId) throw new Error('The subagent has no session to continue.')
@@ -591,6 +602,18 @@ export class SubagentService {
     if ((this.waitingTabs.get(owner.tabId) ?? 0) <= 0) {
       void this.tryNotifyTab(owner)
     }
+  }
+
+  /** Whether any headless subagent owned by `projectPath` is currently active. */
+  hasActiveSubagents(projectPath: string, platform: NodeJS.Platform = process.platform): boolean {
+    if (!projectPath) return false
+    const target = normalizePathForCompare(projectPath, platform)
+    for (const agent of this.agents.values()) {
+      if (active(agent) && normalizePathForCompare(agent.owner.projectPath, platform) === target) {
+        return true
+      }
+    }
+    return false
   }
 
   /** Return UI-visible state for a specific tab, or all tabs in a project. */

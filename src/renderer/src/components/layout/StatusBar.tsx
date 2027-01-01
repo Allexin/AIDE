@@ -71,8 +71,12 @@ export default function StatusBar(): React.ReactElement {
         if (active) setIsIsolated(Boolean(state?.isolated))
       })
       .catch(() => {})
+    const unsubscribe = window.editorApi.onProjectIsolationChanged((state) => {
+      if (active) setIsIsolated(Boolean(state?.isolated))
+    })
     return () => {
       active = false
+      unsubscribe()
     }
   }, [])
 
@@ -183,6 +187,17 @@ export default function StatusBar(): React.ReactElement {
       <div style={{ display: 'flex', gap: 12, flex: 1, overflow: 'hidden', alignItems: 'center' }}>
         {isIsolated && (
           <span
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              void window.editorApi.openProjectEnvironmentSettings()
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                void window.editorApi.openProjectEnvironmentSettings()
+              }
+            }}
             style={{
               ...sensorStyle,
               background: 'rgba(255, 255, 255, 0.18)',
@@ -191,9 +206,10 @@ export default function StatusBar(): React.ReactElement {
               padding: '0 6px',
               fontWeight: 600,
               lineHeight: '16px',
-              letterSpacing: '0.02em'
+              letterSpacing: '0.02em',
+              cursor: 'pointer'
             }}
-            title="Isolated environment: CLI transcripts, logins, shell history, and AIDE session state stay inside this project's .aide/ directory."
+            title="Isolated environment: CLI transcripts, logins, shell history, and AIDE session state stay inside this project's .aide/ directory. Click to manage environment mode in Settings."
           >
             Isolated
           </span>

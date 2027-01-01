@@ -4,14 +4,34 @@ import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
 import { appIconPath } from '../platform'
 
+export interface SettingsNavigationTarget {
+  tab?: 'general' | 'features' | 'cli' | 'remote'
+  section?: 'project-environment'
+}
+
 const settingsWindows = new Map<BrowserWindow | null, BrowserWindow>()
 
-export function createSettingsWindow(parentWin?: BrowserWindow): BrowserWindow {
+export function createSettingsWindow(
+  parentWin?: BrowserWindow,
+  navigate?: SettingsNavigationTarget
+): BrowserWindow {
   const key = parentWin && !parentWin.isDestroyed() ? parentWin : null
   const existing = settingsWindows.get(key)
   if (existing && !existing.isDestroyed()) {
     if (existing.isMinimized?.()) existing.restore?.()
     existing.focus()
+    if (navigate && (navigate.tab || navigate.section)) {
+      const sendNav = (): void => {
+        if (!existing.isDestroyed()) {
+          existing.webContents.send('settings:navigate', navigate)
+        }
+      }
+      if (existing.webContents.isLoading?.()) {
+        existing.webContents.once('did-finish-load', sendNav)
+      } else {
+        sendNav()
+      }
+    }
     return existing
   }
 
@@ -49,11 +69,16 @@ export function createSettingsWindow(parentWin?: BrowserWindow): BrowserWindow {
     return { action: 'deny' }
   })
 
+  const query: Record<string, string> = { window: 'settings' }
+  if (navigate?.tab) query.tab = navigate.tab
+  if (navigate?.section) query.section = navigate.section
+
   if (is.dev && rendererDevUrl) {
-    win.loadURL(rendererDevUrl + '/?window=settings')
+    const params = new URLSearchParams(query)
+    win.loadURL(`${rendererDevUrl}/?${params.toString()}`)
   } else {
     win.loadFile(join(__dirname, '../renderer/index.html'), {
-      query: { window: 'settings' }
+      query
     })
   }
 

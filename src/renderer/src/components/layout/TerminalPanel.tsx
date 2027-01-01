@@ -586,7 +586,7 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
   const { terminalCollapsed, collapsedWidthPx, toggleTerminalCollapse, focusTerminal, focusedPanel, swapPanelsOnFocus } =
     usePanelStore()
 
-  const { tabs, activeTabId, initialized, remoteLockedTabs, initWithTab, initWithTabs, addTab, setActiveTab, closeTab, updateSlug, updateSessionId, markExited, setAttention, setRemoteLocked } =
+  const { tabs, activeTabId, initialized, remoteLockedTabs, initWithTab, initWithTabs, resetTabs, addTab, setActiveTab, closeTab, updateSlug, updateSessionId, markExited, setAttention, setRemoteLocked } =
     useSessionStore()
 
   const projectPath = useFileTreeStore((s) => s.projectPath)
@@ -788,6 +788,11 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
       closeTab(tabId)
     })
 
+    // Atomic tab reset (e.g. Standard <-> Isolated mode switch, including when fresh spawn fails)
+    const removeResetTabs = window.editorApi.onTerminalResetTabs((nextTabs) => {
+      resetTabs(nextTabs)
+    })
+
     const removeRemoteLock = window.editorApi.onRemoteTabLockChanged((tabId, locked) => {
       setRemoteLocked(tabId, locked)
       // While taken, the PTY had the remote client's size: give the tab the desktop's size back.
@@ -802,9 +807,10 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
       removeNewTab()
       removeDeadSession()
       removeTabClosed()
+      removeResetTabs()
       removeRemoteLock()
     }
-  }, [updateSessionId, markExited, setActiveTab, addTab, updateSlug, closeTab, setRemoteLocked])
+  }, [updateSessionId, markExited, setActiveTab, addTab, updateSlug, closeTab, resetTabs, setRemoteLocked])
 
   // Resize active terminal when the panel container resizes — but only when the
   // terminal panel has focus. When the editor takes focus the container shrinks,

@@ -226,11 +226,13 @@ export class ShadowStore {
   constructor(
     private readonly root: string,
     private readonly maxFiles = MAX_SHADOW_FILES,
-    private readonly tmpDirOverride?: string
+    private readonly tmpDirOverride?: string | (() => string | undefined)
   ) {}
 
   private context(target: ShadowTarget, scope: ShadowScope, deadline: number): ScopeGit {
-    const tmpDir = this.tmpDirOverride ?? resolveProjectTmpDir(target.projectPath)
+    const resolvedOverride =
+      typeof this.tmpDirOverride === 'function' ? this.tmpDirOverride() : this.tmpDirOverride
+    const tmpDir = resolvedOverride ?? resolveProjectTmpDir(target.projectPath)
     return { gitDir: join(this.root, target.runId, `${scope.id}.git`), scope, deadline, tmpDir }
   }
 

@@ -416,4 +416,244 @@ describe('Isolated plain-shell / wrapper shell history & PtyManager CLI blocking
       getDefaultSpy.mockRestore()
     }
   })
+
+  it('disposeAllAndWaitExit stops toolWatchers, awaits all PTY exits in parallel, clears tabs, and setIsolationContext updates live context', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-dispose-wait-'))
+    tempDirs.push(project)
+    const stdCtx = resolveProjectIsolationContext(project, { isolated: false })
+    const isoCtx = resolveProjectIsolationContext(project, { isolated: true })
+
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() }
+    } as unknown as import('electron').BrowserWindow
+
+    const watcherUnsub = vi.fn()
+    const tool: CliTool = {
+      id: 'wait-test-cli',
+      name: 'Wait Test CLI',
+      supportsIsolation: true,
+      isInstalled: async () => true,
+      newSessionCommand: () => 'wait-test-cli',
+      resumeCommand: (sid) => `wait-test-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => watcherUnsub,
+      hasAccountSystem: () => false
+    }
+
+    const origGetToolById = cliRegistry.getToolById
+    const getByIdSpy = vi.spyOn(cliRegistry, 'getToolById').mockImplementation((id: string) =>
+      id === 'wait-test-cli' ? tool : origGetToolById(id)
+    )
+
+    const exitTriggers: Array<() => void> = []
+    spawnMock.mockImplementation(() => {
+      const listeners: Array<(e: { exitCode: number; signal?: number }) => void> = []
+      const pty = createMockPty().pty
+      pty.onExit = vi.fn((cb: (e: { exitCode: number; signal?: number }) => void) => {
+        listeners.push(cb)
+      })
+      pty.kill = vi.fn(() => {
+        exitTriggers.push(() => {
+          for (const cb of listeners) cb({ exitCode: 0 })
+        })
+      })
+      return pty
+    })
+
+    const mgr = new PtyManager(fakeWin, project, {}, true, stdCtx)
+    try {
+      await mgr.createNewSessionTab('wait-test-cli', ['wait-test-cli'])
+      await mgr.createNewSessionTab('wait-test-cli', ['wait-test-cli'])
+      expect(mgr.getTabs()).toHaveLength(2)
+      expect(mgr.isIsolated()).toBe(false)
+
+      let resolved = false
+      const disposePromise = mgr.disposeAllAndWaitExit(2000).then((ok) => {
+        resolved = true
+        return ok
+      })
+
+      await Promise.resolve()
+      expect(watcherUnsub).toHaveBeenCalledTimes(1)
+      expect(exitTriggers).toHaveLength(2)
+      expect(resolved).toBe(false)
+
+      // Only resolves once BOTH PTYs exit
+      exitTriggers[0]()
+      await Promise.resolve()
+      expect(resolved).toBe(false)
+
+      exitTriggers[1]()
+      const allExited = await disposePromise
+      expect(allExited).toBe(true)
+      expect(mgr.getTabs()).toHaveLength(0)
+
+      // Updating live isolation context flips isIsolated & getIsolationContext
+      mgr.setIsolationContext(isoCtx)
+      expect(mgr.isIsolated()).toBe(true)
+      expect(mgr.getIsolationContext()).toBe(isoCtx)
+    } finally {
+      mgr.disposeAll()
+      getByIdSpy.mockRestore()
+    }
+  })
+
+  it('rejects concurrent and in-flight async tab spawns during disposeAllAndWaitExit without leaking unmanaged PTYs', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-switch-race-'))
+    tempDirs.push(project)
+    const stdCtx = resolveProjectIsolationContext(project, { isolated: false })
+
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() }
+    } as unknown as import('electron').BrowserWindow
+
+    let releasePrepare!: () => void
+    let prepareBlocked = false
+    const raceTool: CliTool = {
+      id: 'race-cli',
+      name: 'Race CLI',
+      supportsIsolation: true,
+      isInstalled: async () => true,
+      prepareProject: async () => {
+        if (!prepareBlocked) return
+        await new Promise<void>((resolve) => {
+          releasePrepare = resolve
+        })
+      },
+      newSessionCommand: () => 'race-cli',
+      resumeCommand: (sid) => `race-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => () => {},
+      hasAccountSystem: () => false
+    }
+
+    const origGetToolById = cliRegistry.getToolById
+    const getByIdSpy = vi.spyOn(cliRegistry, 'getToolById').mockImplementation((id: string) =>
+      id === 'race-cli' ? raceTool : origGetToolById(id)
+    )
+
+    const exitTriggers: Array<() => void> = []
+    spawnMock.mockClear()
+    spawnMock.mockImplementation(() => {
+      const listeners: Array<(e: { exitCode: number; signal?: number }) => void> = []
+      const pty = createMockPty().pty
+      pty.onExit = vi.fn((cb: (e: { exitCode: number; signal?: number }) => void) => {
+        listeners.push(cb)
+      })
+      pty.kill = vi.fn(() => {
+        exitTriggers.push(() => {
+          for (const cb of listeners) cb({ exitCode: 0 })
+        })
+      })
+      return pty
+    })
+
+    const mgr = new PtyManager(fakeWin, project, {}, true, stdCtx)
+    try {
+      // Spawn one normal tab first
+      await mgr.createNewSessionTab('race-cli', ['race-cli'])
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+
+      // Start an async tab launch that pauses inside prepareProject() BEFORE the switch begins
+      prepareBlocked = true
+      const pendingLaunch = mgr.createNewSessionTab('race-cli', ['race-cli'])
+      await Promise.resolve()
+
+      // Now lock & begin disposal for a mode switch
+      mgr.setSwitchingLocked(true)
+      const disposePromise = mgr.disposeAllAndWaitExit(2000)
+      await Promise.resolve()
+
+      // Concurrent tab creation while awaiting PTY exit is rejected immediately
+      await expect(mgr.createNewSessionTab('race-cli', ['race-cli'])).rejects.toThrow(
+        /environment mode is switching/i
+      )
+
+      // Even when the earlier in-flight prepareProject resolves during the switch, it aborts before spawning
+      releasePrepare()
+      await expect(pendingLaunch).rejects.toThrow(/environment mode is switching/i)
+
+      // Complete original tab exit
+      exitTriggers[0]()
+      expect(await disposePromise).toBe(true)
+
+      // No unmanaged extra PTY was ever spawned
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+      expect(mgr.getTabs()).toHaveLength(0)
+
+      // Only explicit bypassSwitchLock (used by the switch orchestrator) can spawn the replacement tab
+      prepareBlocked = false
+      const fresh = await mgr.createInitialTabs([], 'race-cli', ['race-cli'], { bypassSwitchLock: true })
+      expect(fresh.tabs).toHaveLength(1)
+      expect(spawnMock).toHaveBeenCalledTimes(2)
+    } finally {
+      mgr.setSwitchingLocked(false)
+      mgr.disposeAll()
+      getByIdSpy.mockRestore()
+    }
+  })
+
+  it('retains unresolved PTY exits after a disposeAllAndWaitExit timeout so an immediate retry still fails until the process exits', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-pending-exit-'))
+    tempDirs.push(project)
+    const isoCtx = resolveProjectIsolationContext(project, { isolated: true })
+
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: { send: vi.fn() }
+    } as unknown as import('electron').BrowserWindow
+
+    const hungTool: CliTool = {
+      id: 'hung-cli',
+      name: 'Hung CLI',
+      supportsIsolation: true,
+      isInstalled: async () => true,
+      newSessionCommand: () => 'hung-cli',
+      resumeCommand: (sid) => `hung-cli --resume ${sid}`,
+      scanSessions: async () => [],
+      watchForNewSessions: () => () => {},
+      hasAccountSystem: () => false
+    }
+
+    const origGetToolById = cliRegistry.getToolById
+    const getByIdSpy = vi.spyOn(cliRegistry, 'getToolById').mockImplementation((id: string) =>
+      id === 'hung-cli' ? hungTool : origGetToolById(id)
+    )
+
+    let triggerHungExit!: () => void
+    spawnMock.mockImplementation(() => {
+      const listeners: Array<(e: { exitCode: number; signal?: number }) => void> = []
+      const pty = createMockPty().pty
+      pty.onExit = vi.fn((cb: (e: { exitCode: number; signal?: number }) => void) => {
+        listeners.push(cb)
+      })
+      pty.kill = vi.fn(() => {
+        triggerHungExit = () => {
+          for (const cb of listeners) cb({ exitCode: 0 })
+        }
+      })
+      return pty
+    })
+
+    const mgr = new PtyManager(fakeWin, project, {}, true, isoCtx)
+    try {
+      await mgr.createNewSessionTab('hung-cli', ['hung-cli'])
+
+      // First attempt times out while process is still alive
+      expect(await mgr.disposeAllAndWaitExit(30)).toBe(false)
+      expect(mgr.getTabs()).toHaveLength(0)
+
+      // Immediate retry MUST still report false because the killed process has not exited yet
+      expect(await mgr.disposeAllAndWaitExit(30)).toBe(false)
+
+      // Once the lingering process finally exits, a subsequent retry succeeds immediately
+      triggerHungExit()
+      expect(await mgr.disposeAllAndWaitExit(50)).toBe(true)
+    } finally {
+      mgr.disposeAll()
+      getByIdSpy.mockRestore()
+    }
+  })
 })

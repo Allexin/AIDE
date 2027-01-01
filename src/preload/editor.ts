@@ -116,6 +116,8 @@ export interface EditorAPI {
 
   getProjectPath: () => Promise<string | null>
   getProjectIsolation: () => Promise<{ isolated: boolean }>
+  onProjectIsolationChanged: (cb: (payload: { isolated: boolean }) => void) => () => void
+  openProjectEnvironmentSettings: () => Promise<void>
   getProjectSettings: () => Promise<ProjectSettings>
   getPreviewBaseUrl: () => Promise<string | null>
   saveFileTreeWidth: (width: number) => Promise<void>
@@ -171,6 +173,7 @@ export interface EditorAPI {
   onTerminalSwitchTab: (cb: (tabId: string) => void) => () => void
   onTerminalNewTab: (cb: (tab: SessionTabInfo) => void) => () => void
   onTerminalTabClosed: (cb: (tabId: string) => void) => () => void
+  onTerminalResetTabs: (cb: (tabs: SessionTabInfo[]) => void) => () => void
   onTerminalTabEvent: (cb: (tabId: string, event: string) => void) => () => void
 
   // Toolbar
@@ -355,6 +358,12 @@ const editorApi: EditorAPI = {
 
   getProjectPath: () => ipcRenderer.invoke('editor:get-project-path'),
   getProjectIsolation: () => ipcRenderer.invoke('editor:get-project-isolation'),
+  onProjectIsolationChanged: (cb: (payload: { isolated: boolean }) => void) => {
+    const handler = (_: unknown, payload: { isolated: boolean }): void => cb(payload)
+    ipcRenderer.on('editor:project-isolation-changed', handler)
+    return () => ipcRenderer.removeListener('editor:project-isolation-changed', handler)
+  },
+  openProjectEnvironmentSettings: () => ipcRenderer.invoke('settings:open-project-environment'),
   getProjectSettings: () => ipcRenderer.invoke('editor:get-project-settings'),
   getPreviewBaseUrl: () => ipcRenderer.invoke('editor:get-preview-base-url'),
   saveFileTreeWidth: (width: number) => ipcRenderer.invoke('editor:save-file-tree-width', width),
@@ -502,6 +511,12 @@ const editorApi: EditorAPI = {
     const handler = (_: unknown, payload: { tabId: string }): void => cb(payload.tabId)
     ipcRenderer.on('terminal:tab-closed', handler)
     return () => ipcRenderer.removeListener('terminal:tab-closed', handler)
+  },
+
+  onTerminalResetTabs: (cb: (tabs: SessionTabInfo[]) => void) => {
+    const handler = (_: unknown, tabs: SessionTabInfo[]): void => cb(tabs)
+    ipcRenderer.on('terminal:reset-tabs', handler)
+    return () => ipcRenderer.removeListener('terminal:reset-tabs', handler)
   },
 
   onTerminalTabEvent: (cb: (tabId: string, event: string) => void) => {

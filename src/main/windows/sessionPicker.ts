@@ -43,3 +43,14 @@ export function createSessionPickerWindow(editorWin: BrowserWindow): BrowserWind
 
   return win
 }
+
+/** Close any open Session Picker windows belonging to `editorWin`. */
+export function closeProjectSessionPickerWindows(editorWin: BrowserWindow): void {
+  for (const [pickerWin, ownerEditor] of [...pickerEditorMap.entries()]) {
+    if (ownerEditor !== editorWin) continue
+    pickerEditorMap.delete(pickerWin)
+    if (!pickerWin.isDestroyed()) {
+      pickerWin.close()
+    }
+  }
+}

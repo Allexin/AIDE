@@ -51,6 +51,8 @@ export interface ManagerEnvironment {
   curatorConfig?(projectPath: string): boolean | CuratorConfig | undefined
   /** Optional lookup for the plan's Orchestrator CLI used as Curator default. */
   planOrchestratorCli?(projectPath: string, planId?: string): string | undefined
+  /** Why a run cannot start or resume now (e.g. project isolation mode switch in flight); null when allowed. */
+  startRefusal?(projectPath: string): string | null
 }
 
 export type OutputStepType = 'check' | 'agent' | 'commit' | 'gate' | null
@@ -299,6 +301,8 @@ export class PipelineManager extends EventEmitter {
 
   /** Start a run. Returns the run id and non-fatal warnings, or throws with a readable message. */
   async start(projectPath: string, machineId: string, params: Record<string, unknown>, options: StartOptions = {}): Promise<{ runId: string; warnings: string[] }> {
+    const initialRefusal = this.env.startRefusal?.(projectPath)
+    if (initialRefusal) throw new Error(initialRefusal)
     const current = this.active.get(projectPath)
     if (current && !current.isFinal()) throw new Error(`Run ${current.runId} is still ${current.state.status}. Wait for it to finish, or abandon it first.${current.state.planAuto ? ' It is a step of a plan: plan_pause holds the plan after this step.' : ''}`)
     if (options.planTask) this.planHooks?.checkLink(projectPath, options.planTask)
@@ -342,6 +346,8 @@ export class PipelineManager extends EventEmitter {
     }
 
     // Checked again: the async calls above yield, and the autopilot may have started a step meanwhile.
+    const postYieldRefusal = this.env.startRefusal?.(projectPath)
+    if (postYieldRefusal) throw new Error(postYieldRefusal)
     const raced = this.active.get(projectPath)
     if (raced && !raced.isFinal()) throw new Error(`Run ${raced.runId} is still ${raced.state.status}. Wait for it to finish, or abandon it first.`)
     if (!options.auto) this.planHooks?.onOutsideStart(projectPath)
@@ -476,6 +482,8 @@ export class PipelineManager extends EventEmitter {
   }
 
   resume(projectPath: string, runId?: string): void {
+    const refusal = this.env.startRefusal?.(projectPath)
+    if (refusal) throw new Error(refusal)
     const run = this.require(projectPath, runId)
     if (run.state.status === 'waiting') throw new Error('The run is waiting for an escalation answer; use pipeline_answer.')
     if (run.isFinal()) throw new Error('The run has already ended.')

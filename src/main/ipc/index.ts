@@ -11,7 +11,7 @@ import { spawn } from 'child_process'
 import { getMediaKind, isBinaryMediaKind, type GalleryMode } from '../../shared/mediaTypes'
 import { getAssociatedApps, openFileWithApp } from '../shell/associatedApps'
 import { openTerminalTarget } from '../shell/openTerminalTarget'
-import { removeRecentProject, getAppState, loadProjectOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
+import { addRecentProject, clearOpenSessions, removeRecentProject, getAppState, loadProjectOpenSessions, getActivatedTools, setActivatedTools, getDefaultToolId, setDefaultToolId } from '../config/appState'
 import { getAppConfig, getTerminalFontConfig, getToolConfig, sanitizeSkillsConfig, updateAppConfig, updateToolConfig } from '../config/appConfig'
 import type { EditorSaveMode, PrivacyConfig, ReasoningConfig, SessionsConfig, SkillsConfig, TerminalConfig, UpdatesConfig } from '../config/appConfig'
 import type { SettingsField } from '../../shared/settingsTypes'
@@ -40,10 +40,18 @@ import {
   type ToolbarButton,
   type ToolbarItem
 } from '../config/toolbarConfig'
-import { getWindowIsolationContext, openProjectAndTrack } from '../windows/editor'
+import { getWindowIsolationContext, openProjectAndTrack, setWindowIsolationContext } from '../windows/editor'
 import { buildSettingsAskAiTools, executeAskAiRemote } from './askAiRemote'
 import { readProjectIsolationFlag, resolveProjectIsolationContext, type ProjectIsolationContext } from '../config/projectIsolation'
-import { featureBusy, memoryService, peerStore, pipelineView, planService, subagents } from '../pipeline'
+import { featureBusy, memoryService, peerStore, pipelineManager, pipelineServer, pipelineView, planService, subagents } from '../pipeline'
+import { logEvent, registerIsolatedDiagnosticPath, unregisterIsolatedDiagnosticPath } from '../diagnostics'
+import { evictCacheWithoutFlush, removeProjectEntriesFromGlobalCache } from '../pty/cliTools/sessionMetaCache'
+import {
+  confirmProjectIsolationSwitch,
+  getProjectIsolationSwitchBlocker,
+  switchProjectIsolationMode,
+  type SwitchProjectIsolationResult
+} from '../windows/projectIsolationSwitch'
 import { parseMemoryApplyOps } from '../pipeline/mcp/memoryTools'
 import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
 import { featureRefusal, featureSaveRefusal, projectFeatures, readFeatureLayers, requireFeature, writeGlobalFeatures, writePersonalFeatures } from '../config/features'
@@ -58,6 +66,7 @@ import { ptyRegistry, pickerEditorMap, offerRestartAfterAccountChange } from '..
 import { assertToolAllowedInProject, getRegisteredTools, getToolById, getDefaultTool, orderToolsWithDefault } from '../pty/cliTools/registry'
 import {
   accountScopeFromIsolation,
+  closeProjectAccountStorage,
   listAccounts,
   listAccountInfos,
   setAccountInPool,
@@ -70,12 +79,17 @@ import {
 } from '../config/accountStorage'
 import { initCliLogger, notifyLogObservers } from '../pty/cliTools/cliLogger'
 import {
+  closeProjectAccountManagerWindow,
   getAccountManagerIsolation,
   getAccountManagerWindow,
   isAccountManagerWindow
 } from '../windows/accountManager'
-import { createSessionPickerWindow } from '../windows/sessionPicker'
-import { createHistoryViewerWindow, historyViewerDataMap } from '../windows/historyViewer'
+import { closeProjectSessionPickerWindows, createSessionPickerWindow } from '../windows/sessionPicker'
+import {
+  closeProjectHistoryViewerWindows,
+  historyViewerDataMap,
+  openHistoryViewerIfScopeUnchanged
+} from '../windows/historyViewer'
 import {
   buildStartupPickerToolsAndSavedCandidates,
   createStartupPickerWindow,
@@ -924,15 +938,15 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const tool = getToolById(toolId)
     if (!tool?.getSessionHistory) return
 
-    const isolationCtx = getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
-    const entries = await tool.getSessionHistory(projectPath, sessionId, isolationCtx)
-    createHistoryViewerWindow({
+    await openHistoryViewerIfScopeUnchanged({
       projectPath,
       sessionId,
       toolId,
       title: sessionTitle || 'Session History',
-      entries,
-      isolation: isolationCtx
+      editorWin,
+      getWindowIsolation: getWindowIsolationContext,
+      resolveIsolation: resolveProjectIsolationContext,
+      loadEntries: (proj, sid, iso) => tool.getSessionHistory!(proj, sid, iso)
     })
   })
 
@@ -1021,15 +1035,15 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const tool = getToolById(toolId)
     if (!tool?.getSessionHistory) return
 
-    const isolationCtx = getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
-    const entries = await tool.getSessionHistory(projectPath, sessionId, isolationCtx)
-    createHistoryViewerWindow({
+    await openHistoryViewerIfScopeUnchanged({
       projectPath,
       sessionId,
       toolId,
       title: sessionTitle || 'Session History',
-      entries,
-      isolation: isolationCtx
+      editorWin,
+      getWindowIsolation: getWindowIsolationContext,
+      resolveIsolation: resolveProjectIsolationContext,
+      loadEntries: (proj, sid, iso) => tool.getSessionHistory!(proj, sid, iso)
     })
   })
 
@@ -1737,6 +1751,113 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       global: parseFeatureLayer(getAppConfig().features),
       project: projectPath && layers ? { path: projectPath, config: parseFeatureLayer(layers.project), personal: parseFeatureLayer(layers.personal) } : null
     }
+  })
+
+  // ── Settings: project isolation status, mode switching & navigation ─────────
+  ipcMain.handle(
+    'settings:get-project-isolation',
+    (event): { projectPath: string; isolated: boolean } | null => {
+      const projectPath = settingsProject(event.sender)
+      if (!projectPath) return null
+      const editorWin = openProjects.get(projectPath)
+      const ctx = editorWin ? getWindowIsolationContext(editorWin) : null
+      return {
+        projectPath,
+        isolated: ctx ? ctx.isolated : readProjectIsolationFlag(projectPath)
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'settings:switch-project-isolation',
+    async (
+      event,
+      targetIsolated: boolean,
+      options?: { skipConfirmation?: boolean }
+    ): Promise<SwitchProjectIsolationResult> => {
+      const projectPath = settingsProject(event.sender)
+      const editorWin = projectPath ? openProjects.get(projectPath) : undefined
+      if (!projectPath || !editorWin || editorWin.isDestroyed()) {
+        return {
+          ok: false,
+          error: 'No open project window is associated with this Settings window.'
+        }
+      }
+      const ptyMgr = ptyRegistry.get(editorWin)
+      if (!ptyMgr) {
+        return { ok: false, error: 'Project terminal manager is unavailable.' }
+      }
+
+      const currentIso =
+        getWindowIsolationContext(editorWin) ?? resolveProjectIsolationContext(projectPath)
+      const nextIsolated = Boolean(targetIsolated)
+      if (currentIso.isolated === nextIsolated) {
+        return { ok: true, isolated: currentIso.isolated }
+      }
+
+      const blockerDeps = {
+        getActivePipelineStatus: (p: string) => pipelineManager.activeRun(p)?.state.status ?? null,
+        getPlanAutopilotStatus: (p: string) => planService.snapshot(p).autopilot?.status ?? null,
+        getPlanAutopilotWorking: (p: string) => planService.autopilotWorking(p),
+        hasActiveSubagents: (p: string) => subagents.hasActiveSubagents(p)
+      }
+
+      const blocker = getProjectIsolationSwitchBlocker(projectPath, blockerDeps)
+      if (blocker) {
+        return { ok: false, error: blocker }
+      }
+
+      if (options?.skipConfirmation !== true) {
+        const settingsWin = BrowserWindow.fromWebContents(event.sender)
+        const confirmed = await confirmProjectIsolationSwitch(
+          settingsWin ?? editorWin,
+          nextIsolated
+        )
+        if (!confirmed) {
+          return { ok: false, cancelled: true }
+        }
+      }
+
+      return switchProjectIsolationMode(projectPath, nextIsolated, {
+        blocker: blockerDeps,
+        editorWin,
+        isEditorStillActive: () =>
+          !editorWin.isDestroyed() && openProjects.get(projectPath) === editorWin,
+        ptyMgr,
+        thinkingWatcher: thinkingRegistry.get(editorWin) ?? null,
+        getWindowIsolation: getWindowIsolationContext,
+        setWindowIsolation: setWindowIsolationContext,
+        closeProjectAccountManagerWindow,
+        closeProjectAccountStorage,
+        closeProjectHistoryViewerWindows,
+        closeProjectSessionPickerWindows,
+        evictSessionMetaCacheWithoutFlush: evictCacheWithoutFlush,
+        removeProjectEntriesFromGlobalCache,
+        removeRecentProject,
+        clearOpenSessions,
+        addRecentProject,
+        getMaxRecentProjects: () => getAppConfig().sessions.maxRecentProjects,
+        getActivatedTools,
+        registerIsolatedDiagnosticPath,
+        unregisterIsolatedDiagnosticPath,
+        registerPipelineProject: (p, opts) => pipelineServer.registerProject(p, opts),
+        rebuildMenu,
+        refreshRemoteProjects: () => remoteServer?.refreshProjects?.(),
+        broadcastAccountsChanged: (iso) => broadcastAccountsChanged(iso),
+        broadcastSkillsChanged: () => {
+          if (!editorWin.isDestroyed()) editorWin.webContents.send('skills:changed')
+        },
+        logEvent
+      })
+    }
+  )
+
+  ipcMain.handle('settings:open-project-environment', (event): void => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    createSettingsWindow(senderWin ?? undefined, {
+      tab: 'general',
+      section: 'project-environment'
+    })
   })
   ipcMain.handle(
     'settings:save-features',

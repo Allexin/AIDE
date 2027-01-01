@@ -94,6 +94,15 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'remote', label: 'Remote Access' }
 ]
 
+function isTabId(value: string | null): value is TabId {
+  return value === 'general' || value === 'features' || value === 'cli' || value === 'remote'
+}
+
+interface ProjectIsolationInfo {
+  projectPath: string
+  isolated: boolean
+}
+
 const FEATURE_NOTE: Record<FeatureName, string> = {
   pipelines: 'The Pipeline tab and the pipeline_* tools of agents.',
   plans: 'The plan views, the plan sensor in the status bar and the plan_* tools. Plans run through pipelines: with pipelines off, the plan autopilot cannot run.',
@@ -747,7 +756,25 @@ function ToolSettingsSection({ entry, terminalFontSize, onChange }: {
 }
 
 export default function SettingsApp(): React.ReactElement {
-  const [activeTab, setActiveTab] = useState<TabId>('general')
+  const initialSearch = new URLSearchParams(window.location.search)
+  const initialTabParam = initialSearch.get('tab')
+  const initialSectionParam = initialSearch.get('section')
+  const [activeTab, setActiveTab] = useState<TabId>(() => {
+    if (isTabId(initialTabParam)) return initialTabParam
+    if (initialSectionParam === 'project-environment') return 'general'
+    return 'general'
+  })
+  const [pendingSection, setPendingSection] = useState<'project-environment' | null>(() =>
+    initialSectionParam === 'project-environment' ? 'project-environment' : null
+  )
+  const [navigateSeq, setNavigateSeq] = useState(0)
+  const [projectIsolation, setProjectIsolation] = useState<ProjectIsolationInfo | null>(null)
+  const [projectIsolationLoaded, setProjectIsolationLoaded] = useState(false)
+  const [switchingIsolation, setSwitchingIsolation] = useState(false)
+  const [isolationError, setIsolationError] = useState<string | null>(null)
+  const [isolationNotice, setIsolationNotice] = useState<string | null>(null)
+  const projectEnvRef = useRef<HTMLFieldSetElement | null>(null)
+  const switchEnvBtnRef = useRef<HTMLButtonElement | null>(null)
   const [editorSettings, setEditorSettings] = useState<EditorSettingsConfig>({
     swapPanelsOnFocus: true,
     saveMode: 'ask',
@@ -780,6 +807,36 @@ export default function SettingsApp(): React.ReactElement {
   if (!saveControllerRef.current) {
     saveControllerRef.current = createSettingsSaveController()
   }
+
+  const refreshAccounts = useCallback(async (): Promise<void> => {
+    const tools = await window.settingsApi.getAccountTools()
+    setAccountTools(tools)
+    const ids = await loadSettingsAccountIdentifiers(tools, (toolId) =>
+      window.settingsApi.getLoginIdentifier(toolId)
+    )
+    setAccountIdentifiers(ids)
+  }, [])
+
+  const refreshProjectIsolation = useCallback(async (): Promise<void> => {
+    try {
+      const info = await window.settingsApi.getProjectIsolation()
+      setProjectIsolation(info)
+    } catch {
+      setProjectIsolation(null)
+    } finally {
+      setProjectIsolationLoaded(true)
+    }
+  }, [])
+
+  const refreshActivatedTools = useCallback(async (): Promise<void> => {
+    const tools = await window.settingsApi.getActivatedTools()
+    setActivatedTools(tools)
+    const firstEnabled = tools.find((t) => !t.disabledInProject)
+    setSelectedToolId((prev) => {
+      if (prev && tools.some((t) => t.id === prev && !t.disabledInProject)) return prev
+      return firstEnabled?.id ?? ''
+    })
+  }, [])
 
   useEffect(() => {
     const controller = saveControllerRef.current!
@@ -831,11 +888,7 @@ export default function SettingsApp(): React.ReactElement {
       setRemote(cfg)
       setInitialRemoteEnabled(cfg.enabled)
     })
-    window.settingsApi.getActivatedTools().then((tools) => {
-      setActivatedTools(tools)
-      const firstEnabled = tools.find((t) => !t.disabledInProject)
-      setSelectedToolId(firstEnabled?.id ?? '')
-    })
+    void refreshActivatedTools()
     window.settingsApi.getToolSettings().then((entries) => {
       controller.setBaselineSection(
         'toolSettings',
@@ -846,26 +899,88 @@ export default function SettingsApp(): React.ReactElement {
       )
       setToolSettings(entries)
     })
-    const refreshAccounts = async (): Promise<void> => {
-      const tools = await window.settingsApi.getAccountTools()
-      setAccountTools(tools)
-      const ids = await loadSettingsAccountIdentifiers(tools, (toolId) =>
-        window.settingsApi.getLoginIdentifier(toolId)
-      )
-      setAccountIdentifiers(ids)
-    }
     void refreshAccounts()
+    void refreshProjectIsolation()
+    const unsubscribeNavigate = window.settingsApi.onNavigate((target) => {
+      if (target.tab && isTabId(target.tab)) {
+        setActiveTab(target.tab)
+      } else if (target.section === 'project-environment') {
+        setActiveTab('general')
+      }
+      if (target.section === 'project-environment') {
+        setPendingSection('project-environment')
+        setNavigateSeq((n) => n + 1)
+      }
+    })
     const onFocus = (): void => {
       void refreshAccounts()
+      void refreshProjectIsolation()
     }
     window.addEventListener('focus', onFocus)
-    return () => window.removeEventListener('focus', onFocus)
-  }, [])
+    return () => {
+      unsubscribeNavigate()
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [refreshAccounts, refreshActivatedTools, refreshProjectIsolation])
+
+  useEffect(() => {
+    if (activeTab !== 'general' || pendingSection !== 'project-environment') return
+    const sectionEl = projectEnvRef.current
+    if (!sectionEl) return
+    sectionEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    const focusTarget = switchEnvBtnRef.current ?? sectionEl
+    focusTarget.focus()
+    setPendingSection(null)
+  }, [activeTab, pendingSection, navigateSeq, projectIsolationLoaded])
+
+  const handleSwitchProjectIsolation = async (): Promise<void> => {
+    if (!projectIsolation || switchingIsolation) return
+    const targetIsolated = !projectIsolation.isolated
+    setSwitchingIsolation(true)
+    setIsolationError(null)
+    setIsolationNotice(null)
+    try {
+      const res = await window.settingsApi.switchProjectIsolation(targetIsolated)
+      if (res.cancelled) return
+      if (!res.ok) {
+        setIsolationError(res.error ?? 'Failed to change project environment mode.')
+        // Refresh from the actual committed project state so partial failures
+        // (e.g. mode switched on disk/live but fresh-tab spawn failed) never leave
+        // Settings displaying the previous mode or stale account info.
+        await Promise.all([
+          refreshProjectIsolation(),
+          refreshAccounts(),
+          refreshActivatedTools()
+        ])
+        return
+      }
+      const nextIsolated = Boolean(res.isolated)
+      setProjectIsolation((prev) => (prev ? { ...prev, isolated: nextIsolated } : prev))
+      setIsolationNotice(
+        nextIsolated
+          ? 'Switched to Isolated mode. A fresh terminal session has been started.'
+          : 'Switched to Standard mode. A fresh terminal session has been started.'
+      )
+      await Promise.all([refreshAccounts(), refreshActivatedTools()])
+    } catch (err) {
+      setIsolationError(
+        err instanceof Error ? err.message : String(err)
+      )
+      await Promise.all([
+        refreshProjectIsolation(),
+        refreshAccounts(),
+        refreshActivatedTools()
+      ])
+    } finally {
+      setSwitchingIsolation(false)
+    }
+  }
 
   const handleSave = async (): Promise<void> => {
     const controller = saveControllerRef.current!
     if (controller.isSaving) return
     setSaving(true)
+    setSaveError(null)
     try {
       const nextEditor: EditorSettingsConfig = {
         ...editorSettings,
@@ -915,10 +1030,15 @@ export default function SettingsApp(): React.ReactElement {
       })
       if (!result) return
 
-      setSaveError(result.refusal)
-      if (result.refusal) return
+      if (result.refusal) {
+        setSaveError(`Feature switches not saved: ${result.refusal}`)
+        return
+      }
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setSaveError(`Failed to save settings: ${message}`)
     } finally {
       setSaving(false)
     }
@@ -970,9 +1090,89 @@ export default function SettingsApp(): React.ReactElement {
         {/* General tab */}
         {activeTab === 'general' && (
           <>
+            <fieldset
+              ref={projectEnvRef}
+              id="project-environment"
+              tabIndex={-1}
+              style={{ ...fieldsetStyle, outline: 'none' }}
+            >
+              <legend style={legendStyle}>Project Environment (This project)</legend>
+              {!projectIsolationLoaded && (
+                <p style={{ margin: 0, fontSize: 12, color: '#777' }}>Loading…</p>
+              )}
+              {projectIsolationLoaded && !projectIsolation && (
+                <p style={{ margin: 0, fontSize: 12, color: '#777', lineHeight: 1.5 }}>
+                  Open Settings from a project window to view or change that project&apos;s environment mode.
+                </p>
+              )}
+              {projectIsolationLoaded && projectIsolation && (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontWeight: 600, color: '#e0e0e0' }}>Current mode:</span>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            padding: '1px 7px',
+                            borderRadius: 3,
+                            background: projectIsolation.isolated ? 'rgba(0, 122, 204, 0.25)' : '#2b2b2b',
+                            border: projectIsolation.isolated ? '1px solid #0e639c' : '1px solid #555',
+                            color: projectIsolation.isolated ? '#75beff' : '#ccc'
+                          }}
+                        >
+                          {projectIsolation.isolated ? 'Isolated' : 'Standard'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: '#888', marginTop: 3, wordBreak: 'break-all' }}>
+                        {projectIsolation.projectPath}
+                      </div>
+                    </div>
+                    <button
+                      ref={switchEnvBtnRef}
+                      type="button"
+                      disabled={switchingIsolation}
+                      onClick={() => { void handleSwitchProjectIsolation() }}
+                      style={{
+                        ...(projectIsolation.isolated ? dangerBtnStyle : smallBtnStyle),
+                        flexShrink: 0,
+                        padding: '5px 12px',
+                        opacity: switchingIsolation ? 0.6 : 1,
+                        cursor: switchingIsolation ? 'default' : 'pointer'
+                      }}
+                    >
+                      {switchingIsolation
+                        ? 'Switching…'
+                        : projectIsolation.isolated
+                          ? 'Switch to Standard Mode…'
+                          : 'Switch to Isolated Mode…'}
+                    </button>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 11, color: '#777', lineHeight: 1.5 }}>
+                    {projectIsolation.isolated
+                      ? "Isolated mode keeps CLI transcripts, logins, shell history, toolbar profiles, and AIDE session state inside this project's .aide/ folder without writing to global AIDE state."
+                      : 'Standard mode shares your system CLI profiles, logins, and global AIDE state (Recent Projects and session history).'}
+                  </p>
+                  {isolationError && (
+                    <p style={{ margin: '8px 0 0', fontSize: 12, color: '#f48771', lineHeight: 1.4 }}>
+                      {isolationError}
+                    </p>
+                  )}
+                  {isolationNotice && (
+                    <p style={{ margin: '8px 0 0', fontSize: 12, color: '#4ec9b0', lineHeight: 1.4 }}>
+                      {isolationNotice}
+                    </p>
+                  )}
+                </>
+              )}
+            </fieldset>
+
             {accountTools.length > 0 && (
               <fieldset style={fieldsetStyle}>
-                <legend style={legendStyle}>Accounts</legend>
+                <legend style={legendStyle}>
+                  {projectIsolation?.isolated ? 'Accounts (This project — Isolated)' : 'Accounts'}
+                </legend>
                 {accountTools.map((tool) => (
                   <div key={tool.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                     <span style={{ fontWeight: 600, color: '#d4d4d4' }}>{tool.name}</span>
@@ -1449,7 +1649,7 @@ export default function SettingsApp(): React.ReactElement {
           {saving ? 'Saving...' : 'Save'}
         </button>
         {saved && <span style={{ color: '#4ec9b0', fontSize: 12 }}>Saved</span>}
-        {saveError && <span style={{ color: '#f48771', fontSize: 12 }}>Feature switches not saved: {saveError}</span>}
+        {saveError && <span style={{ color: '#f48771', fontSize: 12 }}>{saveError}</span>}
       </div>
     </div>
   )

@@ -24,6 +24,10 @@ import {
   resolveProjectIsolationContext,
   type ProjectIsolationContext
 } from '../config/projectIsolation'
+import {
+  isProjectIsolationSwitching,
+  PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE
+} from '../config/projectIsolationSwitchState'
 import { logEvent, countPtyData } from '../diagnostics'
 import { getProjectUserPath } from '../config/projectUserData'
 import {
@@ -51,6 +55,8 @@ export interface StartupTerminalOptions {
 interface PtyTab extends SessionTabInfo {
   pty: nodePty.IPty
   tool: CliTool
+  exited?: boolean
+  exitPromise: Promise<void>
 }
 
 interface HealthCheck {
@@ -128,8 +134,11 @@ export class PtyManager {
   private readonly projectPath: string
   private startupOptions: StartupTerminalOptions
   private readonly globalProjectStateEnabled: boolean
-  private readonly isolationCtx: ProjectIsolationContext
+  private isolationCtx: ProjectIsolationContext
   private activatedTools: string[] = []
+  private switchingLocked = false
+  private disposing = false
+  private spawnGeneration = 0
 
   private titleBufs = new Map<string, string>()
   private healthChecks = new Map<string, HealthCheck>()
@@ -141,6 +150,9 @@ export class PtyManager {
   private submitQueues = new Map<string, Promise<void>>()
   /** Last transcript_path a hook bound for a tab — used to rebind only on change. */
   private hookBoundPath = new Map<string, string>()
+  /** Closed/killed PTYs whose `onExit` has not yet fired, retained so retries never
+   *  treat a still-running CLI process as exited after a timeout. */
+  private pendingExits = new Map<string, Promise<void>>()
 
   onSessionAssigned?: (
     tabId: string,
@@ -183,6 +195,35 @@ export class PtyManager {
     return this.isolationCtx
   }
 
+  setIsolationContext(ctx: ProjectIsolationContext): void {
+    this.isolationCtx = ctx
+  }
+
+  /** Lock or unlock external tab creation during a project isolation mode switch.
+   *  Locking advances `spawnGeneration` so any in-flight async launch aborts before spawning. */
+  setSwitchingLocked(locked: boolean): void {
+    this.switchingLocked = locked
+    if (locked) {
+      this.spawnGeneration += 1
+    }
+  }
+
+  private assertCanSpawn(bypassSwitchLock = false): void {
+    if (this.disposing) {
+      throw new Error(PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE)
+    }
+    if (!bypassSwitchLock && (this.switchingLocked || isProjectIsolationSwitching(this.projectPath))) {
+      throw new Error(PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE)
+    }
+  }
+
+  private assertLaunchStillValid(generation: number, bypassSwitchLock = false): void {
+    this.assertCanSpawn(bypassSwitchLock)
+    if (this.spawnGeneration !== generation) {
+      throw new Error(PROJECT_ISOLATION_SWITCH_IN_PROGRESS_MESSAGE)
+    }
+  }
+
   private debugLog(msg: string): void {
     try {
       const dbg = getProjectUserPath(this.projectPath, 'session-debug.log')
@@ -194,8 +235,13 @@ export class PtyManager {
     selectedSessions: SavedSessionEntry[] = [],
     newToolId: string | undefined,
     activatedTools: string[] = [],
+    options?: { bypassSwitchLock?: boolean }
   ): Promise<{ tabs: SessionTabInfo[]; activeSessionId: string | null }> {
+    const bypass = Boolean(options?.bypassSwitchLock)
+    this.assertCanSpawn(bypass)
+    const gen = this.spawnGeneration
     await waitForPosixShellPathHydration()
+    this.assertLaunchStillValid(gen, bypass)
     this.activatedTools = activatedTools
     const restorable = selectedSessions.filter((entry) => !!entry.sessionId)
     if (restorable.length > 0) {
@@ -218,13 +264,15 @@ export class PtyManager {
           if (!toolsPrepared.has(tool.id)) {
             toolsPrepared.add(tool.id)
             await tool.prepareProject?.(this.projectPath, this.isolationCtx)
+            this.assertLaunchStillValid(gen, bypass)
           }
         }
 
         for (const entry of valid) {
+          this.assertLaunchStillValid(gen, bypass)
           const tool = getToolById(entry.toolId)!
           try {
-            const info = this.spawnResumeTab(entry.sessionId!, true, tool)
+            const info = this.spawnResumeTab(entry.sessionId!, true, tool, bypass)
             this.debugLog(`  spawned ${info.tabId} for session ${entry.sessionId}`)
             tabInfos.push({ ...info, title: entry.title })
             restoreTabIds.push(info.tabId)
@@ -253,8 +301,9 @@ export class PtyManager {
 
     const defaultTool = this.resolveInitialTool(newToolId, activatedTools)
     await defaultTool.prepareProject?.(this.projectPath, this.isolationCtx)
+    this.assertLaunchStillValid(gen, bypass)
     try {
-      const info = this.spawnNewSessionTab(defaultTool)
+      const info = this.spawnNewSessionTab(defaultTool, bypass)
       return { tabs: [info], activeSessionId: null }
     } catch (err) {
       if (!this.isolationCtx.isolated) throw err
@@ -272,7 +321,8 @@ export class PtyManager {
       const fallback = getToolById('plain-shell')
       if (defaultTool.id !== 'plain-shell' && fallback) {
         await fallback.prepareProject?.(this.projectPath, this.isolationCtx)
-        const info = this.spawnNewSessionTab(fallback)
+        this.assertLaunchStillValid(gen, bypass)
+        const info = this.spawnNewSessionTab(fallback, bypass)
         return { tabs: [info], activeSessionId: null }
       }
       throw err
@@ -311,9 +361,11 @@ export class PtyManager {
   private handleRestoreDeadSessions(tabIds: string[], activatedTools: string[]): void {
     const pending = new Set(tabIds)
     const dead = new Set<string>()
+    const generation = this.spawnGeneration
 
     const check = (): void => {
       if (pending.size > 0) return
+      if (this.disposing || this.switchingLocked || this.spawnGeneration !== generation) return
 
       for (const tabId of dead) {
         this.closeTab(tabId)
@@ -387,23 +439,35 @@ export class PtyManager {
   }
 
   async createNewSessionTab(toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
+    this.assertCanSpawn()
+    const gen = this.spawnGeneration
     await waitForPosixShellPathHydration()
+    this.assertLaunchStillValid(gen)
     const tool = this.resolveExplicitOrDefaultTool(toolId, activatedTools)
     await tool.prepareProject?.(this.projectPath, this.isolationCtx)
+    this.assertLaunchStillValid(gen)
     return this.spawnNewSessionTab(tool)
   }
 
   async resumeSessionTab(sessionId: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
+    this.assertCanSpawn()
+    const gen = this.spawnGeneration
     await waitForPosixShellPathHydration()
+    this.assertLaunchStillValid(gen)
     const tool = this.resolveExplicitOrDefaultTool(toolId, activatedTools)
     await tool.prepareProject?.(this.projectPath, this.isolationCtx)
+    this.assertLaunchStillValid(gen)
     return this.spawnResumeTab(sessionId, false, tool)
   }
 
   async createNewSessionWithPrompt(prompt: string, toolId?: string, activatedTools: string[] = []): Promise<SessionTabInfo> {
+    this.assertCanSpawn()
+    const gen = this.spawnGeneration
     await waitForPosixShellPathHydration()
+    this.assertLaunchStillValid(gen)
     const tool = this.resolveExplicitOrDefaultTool(toolId, activatedTools)
     await tool.prepareProject?.(this.projectPath, this.isolationCtx)
+    this.assertLaunchStillValid(gen)
     const tabInfo = this.spawnNewSessionTab(tool)
 
     this.waitForReady(tabInfo.tabId).then((result) => {
@@ -525,6 +589,9 @@ export class PtyManager {
   closeTab(tabId: string): void {
     const tab = this.tabs.get(tabId)
     if (!tab) return
+    if (!tab.exited) {
+      this.pendingExits.set(tabId, tab.exitPromise)
+    }
     tab.tool.deregisterTab?.(tabId)
     this.unwireHooks(tabId)
     this.titleBufs.delete(tabId)
@@ -541,36 +608,64 @@ export class PtyManager {
     this.onTabClosed?.(tabId)
   }
 
+  private waitForExitWithTimeout(exitPromise: Promise<void>, timeoutMs: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        resolve(false)
+      }, timeoutMs)
+      void exitPromise.then(() => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(true)
+      })
+    })
+  }
+
   /** Close a tab and resolve once its process has exited — a CLI refuses to resume a session
-   *  that is still running. Resolves false if the process outlives the timeout. */
+   *  that is still running. Resolves false if the process outlives the timeout; the unresolved
+   *  exit remains tracked in `pendingExits` until `pty.onExit` actually fires. */
   private closeTabAndWaitExit(tabId: string, timeoutMs = EXIT_TIMEOUT_MS): Promise<boolean> {
     const tab = this.tabs.get(tabId)
-    if (!tab) return Promise.resolve(true)
-    const exited = new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), timeoutMs)
-      tab.pty.onExit(() => { clearTimeout(timer); resolve(true) })
-    })
+    if (!tab) {
+      const pending = this.pendingExits.get(tabId)
+      return pending ? this.waitForExitWithTimeout(pending, timeoutMs) : Promise.resolve(true)
+    }
+    if (tab.exited) {
+      this.closeTab(tabId)
+      return Promise.resolve(true)
+    }
+    const exitPromise = tab.exitPromise
     this.closeTab(tabId)
-    return exited
+    return this.waitForExitWithTimeout(exitPromise, timeoutMs)
   }
 
   /** Restart the tool's tabs the way a user would — close the tab, then open its session again —
    *  leaving other tools' tabs untouched. The renderer is told about the replacement before the
    *  old tab goes, because it never drops its last tab. */
   async restartToolTabs(toolId: string): Promise<Array<{ oldTabId: string; newTabId: string }>> {
+    this.assertCanSpawn()
+    const gen = this.spawnGeneration
     await waitForPosixShellPathHydration()
+    this.assertLaunchStillValid(gen)
     const old = [...this.tabs.values()].filter((t) => t.tool.id === toolId)
     if (old.length === 0) return []
 
     const tool = old[0].tool
     await tool.prepareProject?.(this.projectPath, this.isolationCtx)
+    this.assertLaunchStillValid(gen)
 
     const replaced: Array<{ oldTabId: string; newTabId: string }> = []
     for (const tab of old) {
+      this.assertLaunchStillValid(gen)
       const title = this.titleCache.get(tab.tabId)
       if (!(await this.closeTabAndWaitExit(tab.tabId))) {
         logEvent('pty-restart-exit-timeout', { tabId: tab.tabId, toolId }, 'warn')
       }
+      this.assertLaunchStillValid(gen)
       const info = tab.sessionId
         ? this.spawnResumeTab(tab.sessionId, false, tool)
         : this.spawnNewSessionTab(tool)
@@ -607,10 +702,57 @@ export class PtyManager {
     return [...this.tabs.values()].filter((t) => t.tool.id === toolId).length
   }
 
+  /** Stop all session watchers, close every open tab, and await each PTY exit
+   *  (including any still-lingering exits from an earlier timed-out disposal)
+   *  so OS handles (such as SQLite WAL locks on Windows) release before cleanup.
+   *  Rejects concurrent tab spawns while awaiting exits so no unmanaged PTY can
+   *  slip in. Resolves true only when every PTY has actually exited within `timeoutMs`. */
+  async disposeAllAndWaitExit(timeoutMs = EXIT_TIMEOUT_MS): Promise<boolean> {
+    this.disposing = true
+    this.spawnGeneration += 1
+    try {
+      for (const unsub of this.toolWatchers.values()) unsub()
+      this.toolWatchers.clear()
+      let allExited = true
+      const waited = new Set<Promise<void>>()
+      while (this.tabs.size > 0) {
+        const tabIds = [...this.tabs.keys()]
+        for (const tabId of tabIds) {
+          const tab = this.tabs.get(tabId)
+          if (tab) waited.add(tab.exitPromise)
+        }
+        const results = await Promise.all(
+          tabIds.map((tabId) => this.closeTabAndWaitExit(tabId, timeoutMs))
+        )
+        if (!results.every(Boolean)) allExited = false
+      }
+      const lingering = [...this.pendingExits.values()].filter((p) => !waited.has(p))
+      if (lingering.length > 0) {
+        const results = await Promise.all(
+          lingering.map((p) => this.waitForExitWithTimeout(p, timeoutMs))
+        )
+        if (!results.every(Boolean)) allExited = false
+      }
+      this.titleBufs.clear()
+      this.titleCache.clear()
+      this.prevTitleCache.clear()
+      this.healthChecks.clear()
+      this.outputListeners.clear()
+      this.submitQueues.clear()
+      this.hookBoundPath.clear()
+      return allExited && this.pendingExits.size === 0
+    } finally {
+      this.disposing = false
+    }
+  }
+
   disposeAll(): void {
     for (const unsub of this.toolWatchers.values()) unsub()
     this.toolWatchers.clear()
     for (const tab of this.tabs.values()) {
+      if (!tab.exited) {
+        this.pendingExits.set(tab.tabId, tab.exitPromise)
+      }
       tab.tool.deregisterTab?.(tab.tabId)
       this.unwireHooks(tab.tabId)
       this.titleBufs.delete(tab.tabId)
@@ -769,13 +911,15 @@ export class PtyManager {
     }
   }
 
-  private spawnNewSessionTab(tool: CliTool): SessionTabInfo {
+  private spawnNewSessionTab(tool: CliTool, bypassSwitchLock = false): SessionTabInfo {
+    this.assertCanSpawn(bypassSwitchLock)
     const tabId = nextTabId()
     const additions = this.prepareLaunch(tabId, tool)
     let pty: nodePty.IPty | undefined
     try {
-      pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.newSessionCommand(), additions), additions.env)
-      const tab: PtyTab = { tabId, sessionId: null, pty, tool, toolId: tool.id, toolName: tool.name }
+      const spawned = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.newSessionCommand(), additions), additions.env)
+      pty = spawned.pty
+      const tab: PtyTab = { tabId, sessionId: null, pty, tool, toolId: tool.id, toolName: tool.name, exitPromise: spawned.exitPromise }
       this.tabs.set(tabId, tab)
 
       this.ensureToolWatcher(tool)
@@ -788,13 +932,15 @@ export class PtyManager {
     }
   }
 
-  private spawnResumeTab(sessionId: string, silent = false, tool: CliTool): SessionTabInfo {
+  private spawnResumeTab(sessionId: string, silent = false, tool: CliTool, bypassSwitchLock = false): SessionTabInfo {
+    this.assertCanSpawn(bypassSwitchLock)
     const tabId = nextTabId()
     const additions = this.prepareLaunch(tabId, tool)
     let pty: nodePty.IPty | undefined
     try {
-      pty = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.resumeCommand(sessionId), additions), additions.env)
-      const tab: PtyTab = { tabId, sessionId, pty, tool, toolId: tool.id, toolName: tool.name }
+      const spawned = this.spawnPty(tabId, tool, this.launchCommand(tool, tool.resumeCommand(sessionId), additions), additions.env)
+      pty = spawned.pty
+      const tab: PtyTab = { tabId, sessionId, pty, tool, toolId: tool.id, toolName: tool.name, exitPromise: spawned.exitPromise }
       this.tabs.set(tabId, tab)
 
       this.ensureToolWatcher(tool)
@@ -844,7 +990,12 @@ export class PtyManager {
     return `${cmd}${isolationArgs}${additions.args ?? ''}`
   }
 
-  private spawnPty(tabId: string, tool?: CliTool, command?: string, launchEnv?: Record<string, string>): nodePty.IPty {
+  private spawnPty(
+    tabId: string,
+    tool?: CliTool,
+    command?: string,
+    launchEnv?: Record<string, string>
+  ): { pty: nodePty.IPty; exitPromise: Promise<void> } {
     if (this.isolationCtx.isolated) {
       ensureIsolationDirectories(this.isolationCtx)
     }
@@ -897,7 +1048,15 @@ export class PtyManager {
       cwd: redactProjectPathForDiagnostics(this.projectPath, this.isolationCtx.isolated),
       pid: pty.pid
     })
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveExit = resolve
+    })
     pty.onExit(({ exitCode, signal }) => {
+      const tab = this.tabs.get(tabId)
+      if (tab) tab.exited = true
+      this.pendingExits.delete(tabId)
+      resolveExit()
       // An exit code or signal here is the difference between "the CLI finished"
       // and "the CLI was killed", which the tab-exited event alone cannot tell.
       logEvent(
@@ -908,7 +1067,7 @@ export class PtyManager {
       this.send('terminal:tab-exited', { tabId })
     })
 
-    return pty
+    return { pty, exitPromise }
   }
 
   private startHealthCheck(tabId: string, silent = false): void {

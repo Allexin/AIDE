@@ -135,11 +135,17 @@ export class ThinkingWatcher {
     return { thinking: state.blocks[i], index: i, total }
   }
 
-  disposeAll(): void {
-    tabActivity.off('idle', this.onTabIdle)
-    for (const tabId of this.tabs.keys()) {
+  /** Stop watching every tab without detaching the `tabActivity` idle listener.
+   *  Used during live environment switches so subsequent tabs keep working. */
+  stopAll(): void {
+    for (const tabId of [...this.tabs.keys()]) {
       this.stopWatching(tabId)
     }
+  }
+
+  disposeAll(): void {
+    tabActivity.off('idle', this.onTabIdle)
+    this.stopAll()
   }
 
   // ── Private ───────────────────────────────────────────────────────────────
