@@ -1,4 +1,10 @@
 import { spawn, execFile, execFileSync, type ChildProcess } from 'child_process'
+import {
+  applyIsolationEnvOverrides,
+  buildBaseIsolationEnv,
+  ensureIsolationDirectories,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
 import { logEvent } from '../diagnostics'
 
 /**
@@ -176,6 +182,32 @@ export function runProcess(options: RunProcessOptions): ProcessHandle {
       await done
     }
   }
+}
+
+/**
+ * Build the child-process environment for a shell/check command from a
+ * project's `ProjectIsolationContext`:
+ * - Isolated projects (`isolation.isolated === true`): ensures isolation
+ *   directories exist and returns a copy of `baseEnv` with
+ *   `buildBaseIsolationEnv(isolation, platform)` applied case-insensitively via
+ *   `applyIsolationEnvOverrides`.
+ * - Standard projects (`!isolation.isolated`): returns `undefined` so
+ *   `runShellCommand` inherits `process.env` unchanged.
+ */
+export function buildIsolatedShellEnv(
+  isolation: ProjectIsolationContext,
+  options: {
+    baseEnv?: NodeJS.ProcessEnv
+    platform?: NodeJS.Platform
+    ensureDirs?: (ctx: ProjectIsolationContext) => void
+  } = {}
+): NodeJS.ProcessEnv | undefined {
+  if (!isolation.isolated) return undefined
+  const ensureDirs = options.ensureDirs ?? ensureIsolationDirectories
+  ensureDirs(isolation)
+  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) }
+  applyIsolationEnvOverrides(env, buildBaseIsolationEnv(isolation, options.platform))
+  return env
 }
 
 /** Run a shell command line (check nodes): `cmd.exe` on Windows, `sh` elsewhere. */

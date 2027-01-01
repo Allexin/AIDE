@@ -19,6 +19,7 @@ import { sharedPipelinesDir } from './engine/library'
 import { getProjectUserPath } from '../config/projectUserData'
 import {
   resolveProjectTmpDir,
+  type ensureIsolationDirectories,
   type ProjectIsolationContext
 } from '../config/projectIsolation'
 import {
@@ -31,7 +32,7 @@ import { AccountPool, poolHandles } from './accountPool'
 import { currentAccount, lastAccountSwitch } from '../accounts/accountSwitch'
 import { EventRelay } from './eventRelay'
 import { failedRun } from './headless/common'
-import { killAllProcessTreesSync, runShellCommand } from './processRunner'
+import { buildIsolatedShellEnv, killAllProcessTreesSync, runShellCommand } from './processRunner'
 import { commitIndex, commitsSince, headSha, stagedDiff, stagedRecordPaths, status, workingDiff } from './git'
 import { checkRepos, resolveGitSetup } from './gitConfig'
 import { ShadowStore } from './shadow'
@@ -95,11 +96,15 @@ export interface LivePipelineDepsOverrides {
   workingDiffFn?: typeof workingDiff
   poolHandlesFn?: typeof poolHandles
   shadowRoot?: (projectPath: string) => string
+  runShellCommandFn?: typeof runShellCommand
+  ensureIsolationDirsFn?: typeof ensureIsolationDirectories
+  platform?: NodeJS.Platform
+  baseEnv?: NodeJS.ProcessEnv
 }
 
 /**
  * Build per-project `EngineDeps` whose closures resolve the live `ProjectIsolationContext`
- * dynamically on every call (startAgent, accountPool, workingDiff, shadow). A paused or
+ * dynamically on every call (startAgent, runCheck, accountPool, workingDiff, shadow). A paused or
  * stopped run resumed after a live `Standard <-> Isolated` switch therefore always uses
  * the current project scope rather than a frozen open-time context.
  */
@@ -116,6 +121,7 @@ export function createLivePipelineDeps(
   const workingDiffFn = overrides.workingDiffFn ?? workingDiff
   const poolHandlesFn = overrides.poolHandlesFn ?? poolHandles
   const shadowRoot = overrides.shadowRoot ?? ((p: string) => getProjectUserPath(p, 'shadow'))
+  const runShellCommandFn = overrides.runShellCommandFn ?? runShellCommand
 
   const liveIsolation = (): ProjectIsolationContext => resolveIso(projectPath)
   const liveTmpDir = (): string | undefined => {
@@ -137,8 +143,22 @@ export function createLivePipelineDeps(
       const run = startHeadlessFn(tool, { ...options, isolation, resultTool: channel })
       return { result: run.result.finally(() => channel.close()), cancel: () => run.cancel() }
     },
-    runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }: Parameters<ReturnType<import('./manager').ManagerEnvironment['deps']>['runCheck']>[0]) =>
-      runShellCommand({ commandLine, cwd, timeoutMs, label, onStdoutLine: (line) => onOutput(line + '\n'), onStderr: onOutput }),
+    runCheck: ({ commandLine, cwd, timeoutMs, label, onOutput }: Parameters<ReturnType<import('./manager').ManagerEnvironment['deps']>['runCheck']>[0]) => {
+      const env = buildIsolatedShellEnv(liveIsolation(), {
+        baseEnv: overrides.baseEnv,
+        platform: overrides.platform,
+        ensureDirs: overrides.ensureIsolationDirsFn
+      })
+      return runShellCommandFn({
+        commandLine,
+        cwd,
+        ...(env ? { env } : {}),
+        timeoutMs,
+        label,
+        onStdoutLine: (line) => onOutput(line + '\n'),
+        onStderr: onOutput
+      })
+    },
     git: {
       workingDiff: (target: Parameters<typeof workingDiff>[0]) => {
         const projectTmpDir = liveTmpDir()
@@ -325,7 +345,11 @@ export async function startPipelineServer(): Promise<void> {
         enabledClis: () => activeHeadlessToolsForProject(projectPath).map((tool) => ({ id: tool.id, name: tool.name })),
         authoringGuide,
         smoke: (proj, machineId, pingAgents, options) =>
-          smokeTestMachine(pipelineManager, proj, machineId, pingAgents, { isEnabled: isCliEnabled, signal: options?.signal }),
+          smokeTestMachine(pipelineManager, proj, machineId, pingAgents, {
+            isEnabled: isCliEnabled,
+            signal: options?.signal,
+            resolveIsolation: resolveProjectIsolationFromRegistry
+          }),
         plans: planService,
         memory: memoryService,
         planGuide,

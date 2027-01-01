@@ -1,10 +1,16 @@
-import { afterAll, describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import {
+  resolveProjectIsolationContext,
+  writeProjectIsolationFlag,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
 import { PipelineManager, type ManagerEnvironment } from './manager'
 import { ENGINE_VERSION } from './engine/compat'
 import type { MachineDefinition } from './engine/types'
+import type { ProcessHandle, runShellCommand } from './processRunner'
 import { MAX_SMOKE_CHECK_BUFFER_BYTES, smokeTestMachine } from './smoke'
 
 const root = mkdtempSync(join(tmpdir(), 'aide-smoke-test-'))
@@ -165,5 +171,218 @@ describe('smokeTestMachine', () => {
       { id: 'slow', command: expect.any(String), status: 'aborted', reason: 'Aborted.' },
       { id: 'after', command: expect.any(String), status: 'aborted', reason: 'Aborted.' }
     ])
+  })
+})
+
+function stubOkHandle(): ProcessHandle {
+  return {
+    pid: 54321,
+    done: Promise.resolve({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+      spawnError: null,
+      stdoutTail: '',
+      stderrTail: ''
+    }),
+    cancel: async () => {}
+  }
+}
+
+describe('smokeTestMachine check isolation env', () => {
+  for (const platform of ['win32', 'linux'] as const) {
+    it(`passes isolated-home env and ensures directories for isolated projects, and leaves env undefined for Standard projects (${platform})`, async () => {
+      const machine: MachineDefinition = {
+        id: 'iso-smoke',
+        name: 'Iso smoke',
+        description: 'desc',
+        engineVersion: ENGINE_VERSION,
+        steps: [{ id: 'c1', type: 'check', command: 'echo ok' }]
+      }
+      const { dir, manager } = makeProject(`iso-smoke-${platform}`, machine)
+
+      const syntheticPath = platform === 'win32' ? 'E:\\Projects\\SmokeIso' : '/home/dev/smoke-iso'
+      const userDir =
+        platform === 'win32'
+          ? 'E:\\Projects\\SmokeIso\\.aide\\users\\HOST.User--abcdef12'
+          : '/home/dev/smoke-iso/.aide/users/user--abcdef12'
+      const isoCtx = resolveProjectIsolationContext(syntheticPath, { isolated: true, platform, userDir })
+      const stdCtx = resolveProjectIsolationContext(syntheticPath, { isolated: false, platform })
+
+      const baseEnv: NodeJS.ProcessEnv = {
+        PATH: platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/bin',
+        UserProfile: platform === 'win32' ? 'C:\\Users\\Host' : '/home/host',
+        home: platform === 'win32' ? 'C:\\Users\\Host' : '/home/host',
+        temp: platform === 'win32' ? 'C:\\HostTemp' : '/tmp',
+        KEEP_ME: 'yes'
+      }
+
+      // 1. Isolated
+      const isoCalls: Array<Parameters<typeof runShellCommand>[0]> = []
+      const isoEnsureDirs = vi.fn()
+      const isoRes = await smokeTestMachine(manager, dir, 'iso-smoke', false, {
+        resolveIsolation: () => isoCtx,
+        ensureIsolationDirsFn: isoEnsureDirs,
+        platform,
+        baseEnv,
+        runShellCommandFn: (opts) => {
+          isoCalls.push(opts)
+          return stubOkHandle()
+        }
+      })
+
+      expect(isoRes.ok).toBe(true)
+      expect(isoEnsureDirs).toHaveBeenCalledTimes(1)
+      expect(isoEnsureDirs).toHaveBeenCalledWith(isoCtx)
+      expect(isoCalls).toHaveLength(1)
+      const env = isoCalls[0].env
+      expect(env).toBeDefined()
+      expect(env!.USERPROFILE).toBe(isoCtx.homeDir)
+      expect(env!.HOME).toBe(isoCtx.homeDir)
+      expect(env!.APPDATA).toBe(isoCtx.appDataDir)
+      expect(env!.LOCALAPPDATA).toBe(isoCtx.localAppDataDir)
+      expect(env!.XDG_DATA_HOME).toBe(isoCtx.xdgDataHome)
+      expect(env!.XDG_CONFIG_HOME).toBe(isoCtx.xdgConfigHome)
+      expect(env!.XDG_CACHE_HOME).toBe(isoCtx.xdgCacheHome)
+      expect(env!.XDG_STATE_HOME).toBe(isoCtx.xdgStateHome)
+      expect(env!.TMP).toBe(isoCtx.tmpDir)
+      expect(env!.TEMP).toBe(isoCtx.tmpDir)
+      expect(env!.TMPDIR).toBe(isoCtx.tmpDir)
+      expect(env!.KEEP_ME).toBe('yes')
+      expect('UserProfile' in env!).toBe(false)
+      expect('home' in env!).toBe(false)
+      expect('temp' in env!).toBe(false)
+      if (platform === 'win32') {
+        expect(env!.HOMEDRIVE).toBe('E:')
+        expect(env!.HOMEPATH).toBe('\\Projects\\SmokeIso\\.aide\\users\\HOST.User--abcdef12\\isolated-home')
+      } else {
+        expect('HOMEDRIVE' in env!).toBe(false)
+        expect('HOMEPATH' in env!).toBe(false)
+      }
+      expect(baseEnv.UserProfile).toBe(platform === 'win32' ? 'C:\\Users\\Host' : '/home/host')
+
+      // 2. Standard
+      const stdCalls: Array<Parameters<typeof runShellCommand>[0]> = []
+      const stdEnsureDirs = vi.fn()
+      const stdRes = await smokeTestMachine(manager, dir, 'iso-smoke', false, {
+        resolveIsolation: () => stdCtx,
+        ensureIsolationDirsFn: stdEnsureDirs,
+        platform,
+        baseEnv,
+        runShellCommandFn: (opts) => {
+          stdCalls.push(opts)
+          return stubOkHandle()
+        }
+      })
+
+      expect(stdRes.ok).toBe(true)
+      expect(stdEnsureDirs).not.toHaveBeenCalled()
+      expect(stdCalls).toHaveLength(1)
+      expect(stdCalls[0].env).toBeUndefined()
+    })
+  }
+
+  it('resolves isolation dynamically for each check command', async () => {
+    const machine: MachineDefinition = {
+      id: 'two-checks',
+      name: 'Two checks',
+      description: 'desc',
+      engineVersion: ENGINE_VERSION,
+      steps: [
+        { id: 'c1', type: 'check', command: 'echo 1' },
+        { id: 'c2', type: 'check', command: 'echo 2' }
+      ]
+    }
+    const { dir, manager } = makeProject('dynamic-smoke', machine)
+    const isoCtx = resolveProjectIsolationContext(dir, { isolated: true })
+    const stdCtx = resolveProjectIsolationContext(dir, { isolated: false })
+
+    let currentIso: ProjectIsolationContext = stdCtx
+    const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = []
+    const ensureDirs = vi.fn()
+
+    const res = await smokeTestMachine(manager, dir, 'two-checks', false, {
+      resolveIsolation: () => currentIso,
+      ensureIsolationDirsFn: ensureDirs,
+      runShellCommandFn: (opts) => {
+        seenEnvs.push(opts.env)
+        // Flip isolation after the first check begins
+        currentIso = isoCtx
+        return stubOkHandle()
+      }
+    })
+
+    expect(res.ok).toBe(true)
+    expect(seenEnvs).toHaveLength(2)
+    expect(seenEnvs[0]).toBeUndefined()
+    expect(seenEnvs[1]?.HOME).toBe(isoCtx.homeDir)
+    expect(ensureDirs).toHaveBeenCalledTimes(1)
+    expect(ensureDirs).toHaveBeenCalledWith(isoCtx)
+  })
+
+  it('runs a real smoke check with isolated-home env and directories for isolated projects, vs host env for Standard projects', async () => {
+    const outFileIso = join(root, 'smoke-real-iso-env.json')
+    const outFileStd = join(root, 'smoke-real-std-env.json')
+    const dumpScript = (target: string): string =>
+      `const fs = require('fs');` +
+      `const keys = ['USERPROFILE','HOME','APPDATA','LOCALAPPDATA','XDG_DATA_HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_STATE_HOME','TMP','TEMP','TMPDIR'];` +
+      `const out = {}; for (const k of keys) out[k] = process.env[k] ?? null;` +
+      `fs.writeFileSync(${JSON.stringify(target)}, JSON.stringify(out));`
+
+    // Isolated project (marked in .aide/project.json)
+    const isoMachine: MachineDefinition = {
+      id: 'real-iso',
+      name: 'Real Iso',
+      description: 'desc',
+      engineVersion: ENGINE_VERSION,
+      steps: [{ id: 'probe', type: 'check', command: nodeCmd(dumpScript(outFileIso)) }]
+    }
+    const isoProj = makeProject('real-iso-proj', isoMachine)
+    writeProjectIsolationFlag(isoProj.dir, true)
+    const isoCtx = resolveProjectIsolationContext(isoProj.dir)
+    expect(isoCtx.isolated).toBe(true)
+    expect(existsSync(isoCtx.homeDir)).toBe(false)
+
+    const isoResult = await smokeTestMachine(isoProj.manager, isoProj.dir, 'real-iso', false)
+    expect(isoResult.ok).toBe(true)
+    expect(statSync(isoCtx.homeDir).isDirectory()).toBe(true)
+    expect(statSync(isoCtx.appDataDir).isDirectory()).toBe(true)
+    expect(statSync(isoCtx.localAppDataDir).isDirectory()).toBe(true)
+    expect(statSync(isoCtx.tmpDir).isDirectory()).toBe(true)
+
+    const observedIso = JSON.parse(readFileSync(outFileIso, 'utf8')) as Record<string, string | null>
+    expect(observedIso).toEqual({
+      USERPROFILE: isoCtx.homeDir,
+      HOME: isoCtx.homeDir,
+      APPDATA: isoCtx.appDataDir,
+      LOCALAPPDATA: isoCtx.localAppDataDir,
+      XDG_DATA_HOME: isoCtx.xdgDataHome,
+      XDG_CONFIG_HOME: isoCtx.xdgConfigHome,
+      XDG_CACHE_HOME: isoCtx.xdgCacheHome,
+      XDG_STATE_HOME: isoCtx.xdgStateHome,
+      TMP: isoCtx.tmpDir,
+      TEMP: isoCtx.tmpDir,
+      TMPDIR: isoCtx.tmpDir
+    })
+
+    // Standard project (no isolated flag)
+    const stdMachine: MachineDefinition = {
+      id: 'real-std',
+      name: 'Real Std',
+      description: 'desc',
+      engineVersion: ENGINE_VERSION,
+      steps: [{ id: 'probe', type: 'check', command: nodeCmd(dumpScript(outFileStd)) }]
+    }
+    const stdProj = makeProject('real-std-proj', stdMachine)
+    const hypotheticalIsoHome = resolveProjectIsolationContext(stdProj.dir, { isolated: true }).homeDir
+
+    const stdResult = await smokeTestMachine(stdProj.manager, stdProj.dir, 'real-std', false)
+    expect(stdResult.ok).toBe(true)
+    expect(existsSync(hypotheticalIsoHome)).toBe(false)
+
+    const observedStd = JSON.parse(readFileSync(outFileStd, 'utf8')) as Record<string, string | null>
+    expect(observedStd.HOME).toBe(process.env.HOME ?? null)
+    expect(observedStd.USERPROFILE).toBe(process.env.USERPROFILE ?? null)
   })
 })

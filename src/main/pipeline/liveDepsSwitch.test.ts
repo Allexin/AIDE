@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import {
 } from '../config/projectIsolation'
 import type { CliTool } from '../pty/cliTools/types'
 import type { HeadlessRun } from './headless/types'
+import type { ProcessHandle, runShellCommand } from './processRunner'
 
 vi.mock('electron', () => ({
   app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false, on: vi.fn() },
@@ -227,4 +228,191 @@ describe('createLivePipelineDeps dynamic isolation resolution on paused/stopped 
       manager.forget(projectPath)
     })
   }
+})
+
+function stubProcessHandle(): ProcessHandle {
+  return {
+    pid: 12345,
+    done: Promise.resolve({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+      spawnError: null,
+      stdoutTail: '',
+      stderrTail: ''
+    }),
+    cancel: async () => {}
+  }
+}
+
+describe('createLivePipelineDeps().runCheck isolation env', () => {
+  for (const platform of ['win32', 'linux'] as const) {
+    it(`passes isolated-home env and calls ensureIsolationDirectories for isolated projects, and leaves env undefined for Standard projects (${platform})`, async () => {
+      const projectPath = platform === 'win32' ? 'E:\\Projects\\IsoPipeline' : '/home/dev/iso-pipeline'
+      const userDir =
+        platform === 'win32'
+          ? 'E:\\Projects\\IsoPipeline\\.aide\\users\\HOST.User--12345678'
+          : '/home/dev/iso-pipeline/.aide/users/user--12345678'
+      const isoCtx = resolveProjectIsolationContext(projectPath, { isolated: true, platform, userDir })
+      const stdCtx = resolveProjectIsolationContext(projectPath, { isolated: false, platform })
+
+      const seenCalls: Array<Parameters<typeof runShellCommand>[0]> = []
+      const ensureDirs = vi.fn()
+      const baseEnv: NodeJS.ProcessEnv = {
+        PATH: platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/bin',
+        USERPROFILE: platform === 'win32' ? 'C:\\Users\\Host' : '/home/host',
+        home: platform === 'win32' ? 'C:\\Users\\Host' : '/home/host',
+        temp: platform === 'win32' ? 'C:\\HostTemp' : '/tmp',
+        EXTRA_VAR: 'preserved'
+      }
+
+      let currentIso: ProjectIsolationContext = isoCtx
+      const deps = createLivePipelineDeps(projectPath, {
+        resolveIsolation: () => currentIso,
+        ensureIsolationDirsFn: ensureDirs,
+        platform,
+        baseEnv,
+        runShellCommandFn: (opts) => {
+          seenCalls.push(opts)
+          return stubProcessHandle()
+        }
+      })
+
+      // 1. Isolated check run
+      await deps.runCheck({
+        commandLine: 'npm test',
+        cwd: projectPath,
+        timeoutMs: 10_000,
+        label: 'check:test',
+        onOutput: () => {}
+      }).done
+
+      expect(ensureDirs).toHaveBeenCalledTimes(1)
+      expect(ensureDirs).toHaveBeenCalledWith(isoCtx)
+      expect(seenCalls).toHaveLength(1)
+      const isoEnv = seenCalls[0].env
+      expect(isoEnv).toBeDefined()
+      expect(isoEnv!.USERPROFILE).toBe(isoCtx.homeDir)
+      expect(isoEnv!.HOME).toBe(isoCtx.homeDir)
+      expect(isoEnv!.APPDATA).toBe(isoCtx.appDataDir)
+      expect(isoEnv!.LOCALAPPDATA).toBe(isoCtx.localAppDataDir)
+      expect(isoEnv!.XDG_DATA_HOME).toBe(isoCtx.xdgDataHome)
+      expect(isoEnv!.XDG_CONFIG_HOME).toBe(isoCtx.xdgConfigHome)
+      expect(isoEnv!.XDG_CACHE_HOME).toBe(isoCtx.xdgCacheHome)
+      expect(isoEnv!.XDG_STATE_HOME).toBe(isoCtx.xdgStateHome)
+      expect(isoEnv!.TMP).toBe(isoCtx.tmpDir)
+      expect(isoEnv!.TEMP).toBe(isoCtx.tmpDir)
+      expect(isoEnv!.TMPDIR).toBe(isoCtx.tmpDir)
+      expect(isoEnv!.EXTRA_VAR).toBe('preserved')
+      expect('home' in isoEnv!).toBe(false)
+      expect('temp' in isoEnv!).toBe(false)
+      if (platform === 'win32') {
+        expect(isoEnv!.HOMEDRIVE).toBe('E:')
+        expect(isoEnv!.HOMEPATH).toBe('\\Projects\\IsoPipeline\\.aide\\users\\HOST.User--12345678\\isolated-home')
+      } else {
+        expect('HOMEDRIVE' in isoEnv!).toBe(false)
+        expect('HOMEPATH' in isoEnv!).toBe(false)
+      }
+      // baseEnv must not have been mutated in place
+      expect(baseEnv.home).toBe(platform === 'win32' ? 'C:\\Users\\Host' : '/home/host')
+      expect(baseEnv.temp).toBe(platform === 'win32' ? 'C:\\HostTemp' : '/tmp')
+
+      // 2. Live switch to Standard on the same EngineDeps instance
+      currentIso = stdCtx
+      await deps.runCheck({
+        commandLine: 'npm test',
+        cwd: projectPath,
+        timeoutMs: 10_000,
+        label: 'check:test-std',
+        onOutput: () => {}
+      }).done
+
+      expect(ensureDirs).toHaveBeenCalledTimes(1)
+      expect(seenCalls).toHaveLength(2)
+      expect(seenCalls[1].env).toBeUndefined()
+
+      // 3. Live switch back to Isolated
+      currentIso = isoCtx
+      await deps.runCheck({
+        commandLine: 'npm test',
+        cwd: projectPath,
+        timeoutMs: 10_000,
+        label: 'check:test-iso-again',
+        onOutput: () => {}
+      }).done
+
+      expect(ensureDirs).toHaveBeenCalledTimes(2)
+      expect(seenCalls).toHaveLength(3)
+      expect(seenCalls[2].env?.HOME).toBe(isoCtx.homeDir)
+    })
+  }
+
+  it('spawns a real check command with isolated-home env and pre-created directories when isolated, vs host env when Standard', async () => {
+    const probeScript =
+      'const keys = ["USERPROFILE","HOME","APPDATA","LOCALAPPDATA","XDG_DATA_HOME","XDG_CONFIG_HOME","XDG_CACHE_HOME","XDG_STATE_HOME","TMP","TEMP","TMPDIR"];' +
+      'const out = {}; for (const k of keys) out[k] = process.env[k] ?? null; process.stdout.write(JSON.stringify(out));'
+    const cmd = `"${process.execPath}" -e "${probeScript.replace(/"/g, '\\"')}"`
+
+    // Isolated project
+    const isoProject = makeTempDir('aide-runcheck-iso-')
+    const isoCtx = resolveProjectIsolationContext(isoProject, { isolated: true })
+    expect(existsSync(isoCtx.homeDir)).toBe(false)
+
+    let isoOut = ''
+    const isoDeps = createLivePipelineDeps(isoProject, {
+      resolveIsolation: () => isoCtx
+    })
+    const isoRes = await isoDeps.runCheck({
+      commandLine: cmd,
+      cwd: isoProject,
+      timeoutMs: 15_000,
+      label: 'check:real-iso',
+      onOutput: (chunk) => { isoOut += chunk }
+    }).done
+
+    expect(isoRes.exitCode).toBe(0)
+    expect(statSync(isoCtx.homeDir).isDirectory()).toBe(true)
+    expect(statSync(isoCtx.appDataDir).isDirectory()).toBe(true)
+    expect(statSync(isoCtx.localAppDataDir).isDirectory()).toBe(true)
+    expect(statSync(isoCtx.tmpDir).isDirectory()).toBe(true)
+
+    const observedIso = JSON.parse(isoOut.trim()) as Record<string, string | null>
+    expect(observedIso).toEqual({
+      USERPROFILE: isoCtx.homeDir,
+      HOME: isoCtx.homeDir,
+      APPDATA: isoCtx.appDataDir,
+      LOCALAPPDATA: isoCtx.localAppDataDir,
+      XDG_DATA_HOME: isoCtx.xdgDataHome,
+      XDG_CONFIG_HOME: isoCtx.xdgConfigHome,
+      XDG_CACHE_HOME: isoCtx.xdgCacheHome,
+      XDG_STATE_HOME: isoCtx.xdgStateHome,
+      TMP: isoCtx.tmpDir,
+      TEMP: isoCtx.tmpDir,
+      TMPDIR: isoCtx.tmpDir
+    })
+
+    // Standard project
+    const stdProject = makeTempDir('aide-runcheck-std-')
+    const stdCtx = resolveProjectIsolationContext(stdProject, { isolated: false })
+    const hypotheticalIsoHome = resolveProjectIsolationContext(stdProject, { isolated: true }).homeDir
+
+    let stdOut = ''
+    const stdDeps = createLivePipelineDeps(stdProject, {
+      resolveIsolation: () => stdCtx
+    })
+    const stdRes = await stdDeps.runCheck({
+      commandLine: cmd,
+      cwd: stdProject,
+      timeoutMs: 15_000,
+      label: 'check:real-std',
+      onOutput: (chunk) => { stdOut += chunk }
+    }).done
+
+    expect(stdRes.exitCode).toBe(0)
+    expect(existsSync(hypotheticalIsoHome)).toBe(false)
+    const observedStd = JSON.parse(stdOut.trim()) as Record<string, string | null>
+    expect(observedStd.HOME).toBe(process.env.HOME ?? null)
+    expect(observedStd.USERPROFILE).toBe(process.env.USERPROFILE ?? null)
+  })
 })

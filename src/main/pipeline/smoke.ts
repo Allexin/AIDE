@@ -1,9 +1,14 @@
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
-import { resolveProjectIsolationContext, resolveProjectTmpDir } from '../config/projectIsolation'
+import {
+  resolveProjectIsolationContext,
+  resolveProjectTmpDir,
+  type ensureIsolationDirectories,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
 import { assertToolAllowedInProject } from '../pty/cliTools/isolationGuard'
 import { getToolById } from '../pty/cliTools/registry'
-import { runShellCommand, type ProcessResult } from './processRunner'
+import { buildIsolatedShellEnv, runShellCommand, type ProcessResult } from './processRunner'
 import { commandRefs } from './engine/expressions'
 import { startHeadless } from './headless'
 import type { PipelineManager } from './manager'
@@ -56,6 +61,11 @@ export interface SmokeTestOptions {
   isEnabled?: (cli: string) => boolean
   signal?: AbortSignal
   checkTimeoutMs?: number
+  resolveIsolation?: (projectPath: string) => ProjectIsolationContext
+  runShellCommandFn?: typeof runShellCommand
+  ensureIsolationDirsFn?: typeof ensureIsolationDirectories
+  platform?: NodeJS.Platform
+  baseEnv?: NodeJS.ProcessEnv
 }
 
 function appendRollingTailUtf8(current: Buffer, chunk: string, maxBytes: number): Buffer {
@@ -121,9 +131,12 @@ export async function smokeTestMachine(
     if (step.type === 'commit' && step.review === 'agent') cliIds.add(step.reviewer?.cli ?? machine.defaults?.cli ?? '')
   }
 
-  const isolationCtx = resolveProjectIsolationContext(projectPath)
+  const resolveIso = options.resolveIsolation ?? resolveProjectIsolationContext
+  const runShell = options.runShellCommandFn ?? runShellCommand
+  const liveIsolation = (): ProjectIsolationContext => resolveIso(projectPath)
   const clis: SmokeCliResult[] = []
   for (const cli of [...cliIds].filter(Boolean)) {
+    const isolationCtx = liveIsolation()
     if (signal?.aborted) {
       clis.push({ cli, ok: false, status: 'aborted', error: 'Aborted.' })
       continue
@@ -216,10 +229,16 @@ export async function smokeTestMachine(
       continue
     }
 
+    const env = buildIsolatedShellEnv(liveIsolation(), {
+      baseEnv: options.baseEnv,
+      platform: options.platform,
+      ensureDirs: options.ensureIsolationDirsFn
+    })
     let outputBuf: Buffer = Buffer.alloc(0)
-    const handle = runShellCommand({
+    const handle = runShell({
       commandLine: step.command,
       cwd: projectPath,
+      ...(env ? { env } : {}),
       timeoutMs: checkTimeoutMs,
       label: `smoke:${id}`,
       onStdout: (chunk) => { outputBuf = appendRollingTailUtf8(outputBuf, chunk, MAX_SMOKE_CHECK_BUFFER_BYTES) },

@@ -10,9 +10,7 @@
  * Active model: read from ~/.config/opencode/opencode.json and shown in status bar.
  */
 
-import { basename } from 'path'
-import { existsSync, readFileSync } from 'fs'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { listProcesses, waitForPosixShellPathHydration } from '../../platform'
 import { resolveOwnerPidFromSnapshot } from '../../platform/processTree'
 import type { CliTool, CliSession, UsageInfo, SettingsField, HistoryEntry, LaunchAdditions, LaunchContext, LaunchMcpServer } from './types'
@@ -116,32 +114,6 @@ function cleanupTab(tabId: string): void {
   signalByTab.delete(tabId)
   hookDrivenTabs.delete(tabId)
   hookStateByTab.delete(tabId)
-}
-
-// ── Config helpers ────────────────────────────────────────────────────────────
-
-interface OpenCodeConfig {
-  model?: string
-  provider?: Record<string, unknown>
-  [key: string]: unknown
-}
-
-function configPath(): string {
-  const { homedir } = require('os') as typeof import('os')
-  const configDir = process.env.XDG_CONFIG_HOME
-    ? join(process.env.XDG_CONFIG_HOME, 'opencode')
-    : join(homedir(), '.config', 'opencode')
-  return join(configDir, 'opencode.json')
-}
-
-function readConfig(): OpenCodeConfig | null {
-  const p = configPath()
-  if (!existsSync(p)) return null
-  try {
-    return JSON.parse(readFileSync(p, 'utf-8')) as OpenCodeConfig
-  } catch {
-    return null
-  }
 }
 
 // ── Install check ─────────────────────────────────────────────────────────────

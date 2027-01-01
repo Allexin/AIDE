@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import { killAllProcessTreesSync, runProcess } from './processRunner'
+import { resolveProjectIsolationContext } from '../config/projectIsolation'
+import { buildIsolatedShellEnv, killAllProcessTreesSync, runProcess, runShellCommand } from './processRunner'
 
 const FAKE_CLI = join(__dirname, 'testing', 'fakeCli.cjs')
 
@@ -142,5 +143,109 @@ describe('parseLinuxProcState', () => {
     expect(parseLinuxProcState('1234 (node) Z 1 1234 1234 0 -1')).toBe('Z')
     expect(parseLinuxProcState('1234 (my (weird) proc) X 1 1234 1234')).toBe('X')
     expect(parseLinuxProcState('malformed')).toBeNull()
+  })
+})
+
+describe('buildIsolatedShellEnv & runShellCommand env forwarding', () => {
+  it('builds isolated-home env on win32 without mutating baseEnv and removes mixed-case duplicates', () => {
+    const ctx = resolveProjectIsolationContext('E:\\Projects\\IsoCheck', {
+      isolated: true,
+      platform: 'win32',
+      userDir: 'E:\\Projects\\IsoCheck\\.aide\\users\\u1'
+    })
+    const ensureDirs = vi.fn()
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: 'C:\\Windows\\System32',
+      UserProfile: 'C:\\Users\\Host',
+      home: 'C:\\Users\\Host',
+      temp: 'C:\\HostTemp',
+      CUSTOM_KEEP: 'ok'
+    }
+
+    const env = buildIsolatedShellEnv(ctx, { baseEnv, platform: 'win32', ensureDirs })
+    expect(ensureDirs).toHaveBeenCalledTimes(1)
+    expect(ensureDirs).toHaveBeenCalledWith(ctx)
+    expect(env).toBeDefined()
+    expect(env!.USERPROFILE).toBe(ctx.homeDir)
+    expect(env!.HOME).toBe(ctx.homeDir)
+    expect(env!.HOMEDRIVE).toBe('E:')
+    expect(env!.HOMEPATH).toBe('\\Projects\\IsoCheck\\.aide\\users\\u1\\isolated-home')
+    expect(env!.APPDATA).toBe(ctx.appDataDir)
+    expect(env!.LOCALAPPDATA).toBe(ctx.localAppDataDir)
+    expect(env!.XDG_DATA_HOME).toBe(ctx.xdgDataHome)
+    expect(env!.XDG_CONFIG_HOME).toBe(ctx.xdgConfigHome)
+    expect(env!.XDG_CACHE_HOME).toBe(ctx.xdgCacheHome)
+    expect(env!.XDG_STATE_HOME).toBe(ctx.xdgStateHome)
+    expect(env!.TMP).toBe(ctx.tmpDir)
+    expect(env!.TEMP).toBe(ctx.tmpDir)
+    expect(env!.TMPDIR).toBe(ctx.tmpDir)
+    expect(env!.CUSTOM_KEEP).toBe('ok')
+    expect('UserProfile' in env!).toBe(false)
+    expect('home' in env!).toBe(false)
+    expect('temp' in env!).toBe(false)
+    // Original baseEnv must remain untouched
+    expect(baseEnv.UserProfile).toBe('C:\\Users\\Host')
+    expect(baseEnv.home).toBe('C:\\Users\\Host')
+    expect(baseEnv.temp).toBe('C:\\HostTemp')
+  })
+
+  it('builds isolated-home env on posix without HOMEDRIVE/HOMEPATH', () => {
+    const ctx = resolveProjectIsolationContext('/home/dev/iso-check', {
+      isolated: true,
+      platform: 'linux',
+      userDir: '/home/dev/iso-check/.aide/users/dev--1234'
+    })
+    const ensureDirs = vi.fn()
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      HOME: '/home/dev',
+      tmpdir: '/tmp'
+    }
+
+    const env = buildIsolatedShellEnv(ctx, { baseEnv, platform: 'linux', ensureDirs })
+    expect(ensureDirs).toHaveBeenCalledTimes(1)
+    expect(ensureDirs).toHaveBeenCalledWith(ctx)
+    expect(env).toBeDefined()
+    expect(env!.USERPROFILE).toBe(ctx.homeDir)
+    expect(env!.HOME).toBe(ctx.homeDir)
+    expect(env!.APPDATA).toBe(ctx.appDataDir)
+    expect(env!.LOCALAPPDATA).toBe(ctx.localAppDataDir)
+    expect(env!.XDG_DATA_HOME).toBe(ctx.xdgDataHome)
+    expect(env!.XDG_CONFIG_HOME).toBe(ctx.xdgConfigHome)
+    expect(env!.XDG_CACHE_HOME).toBe(ctx.xdgCacheHome)
+    expect(env!.XDG_STATE_HOME).toBe(ctx.xdgStateHome)
+    expect(env!.TMP).toBe(ctx.tmpDir)
+    expect(env!.TEMP).toBe(ctx.tmpDir)
+    expect(env!.TMPDIR).toBe(ctx.tmpDir)
+    expect('HOMEDRIVE' in env!).toBe(false)
+    expect('HOMEPATH' in env!).toBe(false)
+    expect('tmpdir' in env!).toBe(false)
+    expect(baseEnv.HOME).toBe('/home/dev')
+  })
+
+  it('returns undefined and skips ensureDirs for Standard projects on win32 and posix', () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      const ctx = resolveProjectIsolationContext(platform === 'win32' ? 'E:\\Projects\\Std' : '/home/dev/std', {
+        isolated: false,
+        platform
+      })
+      const ensureDirs = vi.fn()
+      expect(buildIsolatedShellEnv(ctx, { baseEnv: { HOME: '/host' }, platform, ensureDirs })).toBeUndefined()
+      expect(ensureDirs).not.toHaveBeenCalled()
+    }
+  })
+
+  it('forwards custom env through runShellCommand to the spawned shell process', async () => {
+    let out = ''
+    const handle = runShellCommand({
+      commandLine: `"${process.execPath}" -e "process.stdout.write(process.env.AIDE_TEST_ISO_PROBE || '')"`,
+      cwd: __dirname,
+      env: { ...process.env, AIDE_TEST_ISO_PROBE: 'isolated-ok' },
+      label: 'test-env-forward',
+      onStdout: (chunk) => { out += chunk }
+    })
+    const result = await handle.done
+    expect(result.exitCode).toBe(0)
+    expect(out).toBe('isolated-ok')
   })
 })
