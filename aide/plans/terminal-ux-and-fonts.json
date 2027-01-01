@@ -1,0 +1,60 @@
+{
+  "id": "terminal-ux-and-fonts",
+  "title": "Terminal clipboard shortcuts & editor/terminal font size settings",
+  "goal": "Make AIDE's integrated terminal intuitive and safe (Ctrl+C copy & exit protection in AI CLIs, Ctrl+Break interrupt, Ctrl+V text + image paste fallback, Ctrl/Shift+Insert & Ctrl+Shift+C/V aliases, remote-lock safety) and move hardcoded terminal/editor font sizes into Settings with per-CLI percentage scaling and live updates.",
+  "spec": "docs/terminal-ux-and-fonts-spec.md",
+  "state": "done",
+  "revision": 3,
+  "orchestrator": {
+    "cli": "codex",
+    "effort": "low",
+    "prompt": "Check that the completed task met every acceptance criterion and followed docs/terminal-ux-and-fonts-spec.md, keeping preload API declarations/implementations and src/renderer/src/env.d.ts in sync, all UI strings in English, and no console.* calls. Wake the Strategist if a shared interface diverged from the spec, if a reviewer flagged a real bug or clipboard double-paste/layout regression, or if the run ended without a commit. You may answer a limit escalation with retry once when the last review findings are small and concrete; pass everything else on.",
+    "maxUnreviewed": 2,
+    "escalations": [
+      "limit"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "terminal-clipboard-shortcuts",
+      "title": "Terminal clipboard shortcuts, Ctrl+C protection, and Ctrl+Break interrupt",
+      "status": "done",
+      "phase": "Terminal UX & Fonts",
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §1 (Terminal Clipboard & Interrupt Shortcuts) of docs/terminal-ux-and-fonts-spec.md: create src/renderer/src/components/layout/terminalShortcuts.ts with pure shortcut classification and unit tests in terminalShortcuts.test.ts; expose clipboard text + image presence read via editor preload (keeping interface, implementation, and src/renderer/src/env.d.ts in sync); pass toolId into TerminalTab in src/renderer/src/components/layout/TerminalPanel.tsx; wire attachCustomKeyEventHandler for Ctrl+C, Ctrl+V (text or \\x16 image fallback in AI CLIs), Ctrl+Break (\\x03), Ctrl+Insert, Shift+Insert, Ctrl+Shift+C, Ctrl+Shift+V preventing double paste, respecting isLockedRef, and cleaning up ctrlHover state on copy; also guard right-click paste in handleContextMenu with isLockedRef. Commit docs/terminal-ux-and-fonts-spec.md alongside this change."
+      },
+      "spec": "docs/terminal-ux-and-fonts-spec.md#1-terminal-clipboard--interrupt-shortcuts",
+      "acceptance": [
+        "Pure shortcut classifier in terminalShortcuts.ts handles Ctrl+C (AI CLI copy-or-suppress, plain-shell copy-or-SIGINT), Ctrl+Break (send \\x03), Ctrl+V (paste-or-image), Ctrl+Insert, Shift+Insert, Ctrl+Shift+C, Ctrl+Shift+V using physical e.code for layout independence",
+        "Locked tabs (isLocked=true) still allow copying selection while blocking paste, Ctrl+Break, and right-click paste",
+        "Ctrl+V pastes plain text via terminal.paste when clipboard has text, and writes \\x16 in AI CLI tabs when clipboard text is empty and an image is present; no double paste occurs on Shift+Insert or Ctrl+V",
+        "Preload types (src/preload/editor.ts interface + impl) and src/renderer/src/env.d.ts stay in sync; docs/terminal-ux-and-fonts-spec.md is committed alongside this task",
+        "Unit tests in terminalShortcuts.test.ts pass; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "font-size-and-cli-scale",
+      "title": "Editor/terminal font size settings and per-CLI percentage scale with live updates",
+      "status": "done",
+      "phase": "Terminal UX & Fonts",
+      "after": [
+        "terminal-clipboard-shortcuts"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §2 (Editor & Terminal Font Size Settings + Per-CLI Percentage Scale) of docs/terminal-ux-and-fonts-spec.md: add src/shared/terminalFont.ts and src/shared/terminalFont.test.ts; extend SettingsField in src/shared/settingsTypes.ts with optional min/max/step; add terminal.fontSize (default 14) and sanitization to src/main/config/appConfig.ts (with tests in appConfig.test.ts); add common per-CLI terminalFontScale field in tool-settings:get-all / tool-settings:update and broadcast terminal:font-config-changed to all open editor windows on terminal and tool-settings updates; expose editor.fontSize in settings:get-editor / settings:save-editor and terminal.fontSize in settings:get-terminal / settings:save-terminal; keep src/preload/settings.ts, src/preload/editor.ts, and src/renderer/src/env.d.ts in sync; update SettingsApp.tsx (General -> Editor & Terminal font size inputs, CLI Settings min/max/step + live computed px hint) and TerminalPanel.tsx + renderer store/EditorApp.tsx so mounted xterm instances remove the hardcoded 14px and update fontSize + fit + terminalResize live. Mark docs/terminal-ux-and-fonts-spec.md status as Implemented."
+      },
+      "spec": "docs/terminal-ux-and-fonts-spec.md#2-editor--terminal-font-size-settings--per-cli-percentage-scale",
+      "acceptance": [
+        "src/shared/terminalFont.ts sanitizes editor/terminal font sizes (8..32, default 14) and per-CLI scale (50..200, default 100) and computes clamp(Math.round(base * scale / 100), 8, 40) with full unit tests in src/shared/terminalFont.test.ts",
+        "Settings -> General exposes Editor font size (px) and Terminal font size (px); Settings -> CLI Settings exposes Terminal font scale (%) with min/max/step and a live computed pixel-size hint for each activated CLI",
+        "Saving editor/terminal/CLI settings updates all open Monaco editors and mounted xterm terminals live (setting terminal.options.fontSize, fitting and resizing active terminals) without restarting tabs; plain-shell uses 100% of terminal.fontSize",
+        "All UI labels/hints are in English; preload APIs and env.d.ts are in sync; appConfig sanitization tests pass",
+        "npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    }
+  ],
+  "followups": []
+}

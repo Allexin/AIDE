@@ -1,0 +1,250 @@
+{
+  "id": "project-isolation-and-trust",
+  "title": "Project Trust Prompt & Full Isolated Environment",
+  "goal": "Add an explicit first-open Trust & Environment Mode dialog for new project folders and a full Isolated Environment mode that keeps all CLI transcripts, configs, logins/accounts, shell history, toolbar profiles, and AIDE runtime/session state self-contained inside the project folder with zero host leaks.",
+  "spec": "docs/project-isolation-and-trust-spec.md",
+  "state": "done",
+  "revision": 8,
+  "orchestrator": {
+    "cli": "codex",
+    "effort": "low",
+    "prompt": "Check that the completed task met all of its acceptance criteria and followed docs/project-isolation-and-trust-spec.md without regressing existing Standard projects. Wake the Strategist if a run changed a shared interface differently from the spec, if a reviewer flagged a host-leak or Windows/POSIX lock/path issue, or if the run ended without a commit. You may answer a limit escalation with retry once when the last review findings are small and concrete; pass everything else on.",
+    "maxUnreviewed": 3,
+    "escalations": [
+      "limit"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "isolation-core",
+      "title": "Isolation context model, .aide/project.json marker, and .git/info/exclude helper",
+      "status": "done",
+      "phase": "Slice 1: Core, Trust Prompt & Host Silence",
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §1 (Architecture & Storage Layout) of docs/project-isolation-and-trust-spec.md: create src/main/config/projectIsolation.ts with hasAideProjectMarker, readProjectIsolationFlag, writeProjectIsolationFlag, resolveProjectIsolationContext, ensureIsolationDirectories, buildBaseIsolationEnv, ensureAideGitExclude (supporting both .git directories and worktree .git files), and redactProjectPathForDiagnostics. Add comprehensive unit tests in src/main/config/projectIsolation.test.ts. Commit docs/project-isolation-and-trust-spec.md alongside this change."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#1-architecture--storage-layout",
+      "acceptance": [
+        "projectIsolation.ts reads/writes .aide/project.json isolated flag, resolves ProjectIsolationContext paths, pre-creates required subdirs including Windows AppData/Roaming and AppData/Local, builds defense-in-depth base env (USERPROFILE, HOME, HOMEDRIVE/HOMEPATH on win32, APPDATA, LOCALAPPDATA, XDG_*, TMP/TEMP/TMPDIR), adds .aide/ idempotently to .git/info/exclude (including worktree .git files), and redacts isolated project paths for diagnostics",
+        "Standard projects (isolated=false) return empty env overrides and leave existing paths untouched",
+        "Unit tests in src/main/config/projectIsolation.test.ts cover marker persistence, dir creation, env generation on win32/linux, git exclude idempotency & worktree resolution, and path redaction",
+        "docs/project-isolation-and-trust-spec.md is committed alongside this change; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "trust-open-flow",
+      "title": "First-open Trust & Environment Mode dialog and status-bar Isolated badge",
+      "status": "done",
+      "phase": "Slice 1: Core, Trust Prompt & Host Silence",
+      "after": [
+        "isolation-core"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §3.1 and REQ-1, REQ-2, REQ-3, REQ-13 of docs/project-isolation-and-trust-spec.md: wire the first-open Trust & Environment Mode dialog in openProjectAndTrack (src/main/windows/editor.ts) before ensureAideDirectory, addRecentProject, or logEvent so declining/cancelling leaves zero traces on disk or in global state; persist isolated flag and ensure .git/info/exclude and isolated directories on Trust & Isolated; expose project isolation status to renderer via IPC/preload (keeping src/preload/editor.ts and src/renderer/src/env.d.ts in sync) and render a clean English Isolated indicator badge in StatusBar.tsx. Add unit tests for first-open decision routing."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#3-first-open-trust--isolation-flow",
+      "acceptance": [
+        "Opening a folder without .aide/ displays a clear English Trust + Standard/Isolated prompt before creating .aide/, writing aide-state.json, or writing diagnostics",
+        "Cancelling or declining trust aborts opening the folder with zero files created on disk and zero entries written to aide-state.json or diagnostics",
+        "Choosing Trust & Isolated creates .aide/project.json ({ isolated: true }), ensures .git/info/exclude, creates isolated-home directories, and exposes isolation state to the editor window; choosing Trust & Standard opens normally; folders with existing .aide/ open directly without re-prompting",
+        "Status bar displays a clear English Isolated badge when the open project is isolated (and nothing extra for standard projects)",
+        "Preload APIs and env.d.ts are in sync; unit tests and npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "aide-host-silence-and-guards",
+      "title": "AIDE host-leak elimination, plain-shell & toolbar isolation, and CLI blocking guards",
+      "status": "done",
+      "phase": "Slice 1: Core, Trust Prompt & Host Silence",
+      "after": [
+        "trust-open-flow"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §3.2, §4, §5, and REQ-6..REQ-9 of docs/project-isolation-and-trust-spec.md: eliminate AIDE host leaks for isolated projects (skip recentProjects/global openSessions and use local open-sessions.json; per-project session-meta-cache.json; local aide-hooks/ and headless/ dirs; diagnostics path redaction; exclude isolated projects from global runtime/ discovery and cross-project agent_list(scope: 'all'); direct pipeline/git tmp files to isolated tmpDir); apply isolated-home env + shell history redirection for plain-shell and CLI wrapper shells (Windows PowerShell Set-PSReadLineOption -HistorySavePath, bash/zsh HISTFILE, fish_private_mode=1); isolate toolbar button child processes by default with optional useHostProfile: true opt-out in toolbarConfig/runner and document it in resources/docs/toolbar.md; add CliTool isolation contract fields and assertToolAllowedInProject enforced across PtyManager, StartupPicker, SessionPicker, TerminalPanel, Remote PtyBridge, startHeadless, and SubagentService. Add unit tests for every component."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#4-clitool-isolation-contract--blocking-guards",
+      "acceptance": [
+        "Isolated projects are never written to global aide-state.json (recentProjects / openSessions); tab restore state uses local .aide/users/<user>/open-sessions.json; session-meta-cache, aide-hooks, headless dir, and pipeline/git tmp files stay inside .aide/users/<user>/; diagnostics redact isolated project paths; isolated projects are excluded from global runtime/ discovery and cross-project agent_list(scope: 'all') while intra-project agent_list(scope: 'project') continues working",
+        "plain-shell and CLI host shells in isolated projects inherit isolated-home env and redirect shell command history inside .aide/users/<user>/ (PowerShell Set-PSReadLineOption -HistorySavePath, bash/zsh HISTFILE, fish_private_mode=1)",
+        "Toolbar buttons in isolated projects run with isolated-home env by default, and respect optional button flag useHostProfile: true to opt out; resources/docs/toolbar.md documents useHostProfile",
+        "CliTool declares isolation capability and assertToolAllowedInProject blocks any tool with supportsIsolation === false across StartupPicker, SessionPicker, TerminalPanel, PtyManager (with initial-tab fallback to first supported CLI or plain-shell), Remote PtyBridge, startHeadless, and SubagentService",
+        "Unit tests cover host-leak guards, toolbar isolation opt-out, plain-shell history wrapping, and universal CLI blocking guards; npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "cli-isolation-claude-codex-qwen",
+      "title": "Defense-in-depth isolation for Claude Code, Codex, and Qwen Code",
+      "status": "done",
+      "phase": "Slice 2: Per-CLI Adapters, Scanners & Headless",
+      "after": [
+        "aide-host-silence-and-guards"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 2 part 1 (Claude Code, Codex, Qwen Code) of docs/project-isolation-and-trust-spec.md (§2, REQ-5, REQ-10):\n1. Claude Code (src/main/pty/cliTools/claudeCode.ts, claudeCodeScanner.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) returning { CLAUDE_CONFIG_DIR: join(ctx.homeDir, '.claude') }; resolve .claude.json at join(claudeDir, '.claude.json') and .credentials.json at join(claudeDir, '.credentials.json') when isolated (also fix getUsageInfo which currently checks join(homeBase, '.claude.json') instead of join(claudeDir, '.claude.json')); thread isolation through prepareProject/ensureProjectTrusted, isLoggedIn, getLoginIdentifier, exportCredentials, importCredentials, clearCredentials, getSessionsDir, scanSessions, watchForNewSessions, getSessionPreview, getSessionHistory, subscribeToSessionHistory, getSessionFilePath.\n2. Codex (src/main/pty/cliTools/codex.ts, src/main/pipeline/headless/codexHeadless.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) returning { CODEX_HOME: join(ctx.homeDir, '.codex') }; implement getIsolationExtraArgs(ctx) adding --no-daemon (skip if isNoDaemon() already emits it to avoid duplicate clap flags) and PowerShell/POSIX-safe -c cli_auth_credentials_store='file' (matching codexMcpArgs/codexHeadless quoting without double quotes that shellLiteral rejects on win32); thread isolation through skillDirs.global (never reading host process.env.CODEX_HOME when isolated), codexConfigPath, prepareProject, prepareLaunch, getSessionPreview, getSessionHistory, subscribeToSessionHistory, getSessionFilePath, isLoggedIn, getLoginIdentifier (pass isolated env to codex login status), exportCredentials, importCredentials, clearCredentials (never call stopCodexDaemon on the host daemon when isolated); in codexHeadless.ts buildCodexArgs add -c cli_auth_credentials_store='file' when options.isolation?.isolated.\n3. Qwen Code (src/main/pty/cliTools/qwenCode.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) returning { QWEN_HOME: join(ctx.homeDir, '.qwen'), QWEN_RUNTIME_DIR: join(ctx.homeDir, '.qwen') }; thread isolation through getChatsDir, scanSessions, watchForNewSessions (handle not-yet-created chatsDir in fresh isolated-home), getSessionPreview, getSessionFilePath, getSessionHistory, subscribeToSessionHistory, isLoggedIn, getLoginIdentifier, exportCredentials, importCredentials, clearCredentials (using join(qwenDir, 'oauth_creds.json')).\nAdd unit tests verifying isolated paths, env overrides, extra args, and unchanged Standard behavior for all three CLIs."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#2-per-cli-defense-in-depth-matrix-empirically-verified",
+      "acceptance": [
+        "claude-code declares supportsIsolation=true, returns CLAUDE_CONFIG_DIR=<homeDir>/.claude in getIsolationEnvOverrides, routes prepareProject trust, .claude.json, .credentials.json, sessions/watchers/preview/history/filePath, credentials methods, and getUsageInfo (.claude/.claude.json) through ProjectIsolationContext when isolated",
+        "codex declares supportsIsolation=true, returns CODEX_HOME=<homeDir>/.codex in getIsolationEnvOverrides, returns PowerShell/POSIX-safe --no-daemon (deduplicated if codex.noDaemon is enabled) and -c cli_auth_credentials_store='file' in getIsolationExtraArgs, routes config.toml, auth.json, skillDirs.global, preview/history/subscribe/filePath, and credentials through ProjectIsolationContext without stopping the host daemon; codexHeadless adds -c cli_auth_credentials_store='file' when isolated",
+        "qwen-code declares supportsIsolation=true, returns QWEN_HOME=<homeDir>/.qwen and QWEN_RUNTIME_DIR=<homeDir>/.qwen in getIsolationEnvOverrides, and routes getChatsDir, sessions/watchers/preview/history/filePath, and oauth_creds.json credentials methods through ProjectIsolationContext when isolated",
+        "Standard projects (no isolation or isolated=false) remain unchanged; unit tests verify isolated paths, env overrides, and extra args for claude-code, codex, codexHeadless, and qwen-code; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "cli-isolation-opencode-cursor",
+      "title": "Defense-in-depth isolation for OpenCode 2 and Cursor Agent",
+      "status": "done",
+      "phase": "Slice 2: Per-CLI Adapters, Scanners & Headless",
+      "after": [
+        "aide-host-silence-and-guards",
+        "cli-isolation-claude-codex-qwen"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 2 part 2 (OpenCode 2 and Cursor Agent) of docs/project-isolation-and-trust-spec.md (§2, REQ-5, REQ-10), plus shared case-insensitive env-filtering helper from the previous review:\n0. Shared helper (src/main/config/projectIsolation.ts): extract a reusable case-insensitive env-unset helper (matching keys in process.env case-insensitively and returning Record<string, undefined>) and deduplicate the case-insensitive auth-env filtering added in claudeCode.ts, codex.ts, and qwenCode.ts so all adapters share one implementation.\n1. OpenCode 2 (src/main/pty/cliTools/openCode.ts, openCodeScanner.ts, openCodeAuth.ts, src/main/pipeline/headless/openCodeHeadless.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) using the shared case-insensitive helper to strip inherited OPENCODE_DATA_DIR, OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_CONFIG_DIR, OPENCODE_DB, and common provider API key env vars (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, XAI_API_KEY, ZHIPU_API_KEY, GROQ_API_KEY, MISTRAL_API_KEY, etc. — check openCodeAuth.ts configKeyProviders/env providers for exact list) so isolated launches start logged out without host config or env keys; in prepareLaunch when ctx.isolation?.isolated do not merge host process.env.OPENCODE_CONFIG_CONTENT; fix skillDirs.global to use join(isolation.xdgConfigHome, 'opencode', 'skills') when isolated; thread isolation through openCodeScanner.ts (getOpenCodeDataDir/getDbPath/openDb/withDb/watchDb and every exported scan/history/preview/cost/credentials/retry/models/watch function resolving strictly to join(isolation.xdgDataHome, 'opencode', 'opencode.db') when isolated, never host OPENCODE_DATA_DIR/XDG_DATA_HOME); thread isolation through openCodeAuth.ts (isolated env + case-insensitive unsets on execFile, scoping module-level orphanIntegrations cache by db path/scope) and openCode.ts credential/session methods; in openCodeHeadless.ts pass options.isolation to readOpenCodeRetry, readOpenCodeRunCost, and readOpenCodeRunModels.\n2. Cursor Agent (src/main/pty/cliTools/cursorAgent.ts, cursorAgentScanner.ts, cursorAgentStoreScanner.ts, src/main/pipeline/headless/cursorHeadless.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) using the shared case-insensitive helper to strip inherited CURSOR_AUTH_TOKEN, CURSOR_API_KEY, and CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER (preventing host token leakage or Windows Credential Manager bypass) and set CURSOR_CONFIG_DIR and CURSOR_DATA_DIR to join(ctx.homeDir, '.cursor'); thread isolation through getCursorRootDir/getCursorAuthPath/getCursorStateDbPath/getCursorCliConfigPath (win32: join(ctx.appDataDir, 'Cursor'), linux: join(ctx.xdgConfigHome, 'cursor') for auth.json per Cursor CLI's getAuthFilePath, cli-config.json in join(ctx.homeDir, '.cursor', 'cli-config.json')) and all credential/session methods; thread isolation through cursorAgentScanner.ts (transcripts under join(ctx.homeDir, '.cursor', 'projects')) and cursorAgentStoreScanner.ts (chats under join(ctx.homeDir, '.cursor', 'chats'), qualify sessionDbPathCache key with chats root so isolated and host sessions cannot collide); in cursorHeadless.ts resolveCursorExecutable fall back to host process.env.LOCALAPPDATA when locating the binary on Windows so redirected LOCALAPPDATA does not cause not_installed.\nAdd unit tests covering the shared case-insensitive helper, isolated paths, env overrides, headless execution, and unchanged Standard behavior for both CLIs."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#2-per-cli-defense-in-depth-matrix-empirically-verified",
+      "acceptance": [
+        "open-code declares supportsIsolation=true, unsets inherited OPENCODE_DATA_DIR/OPENCODE_CONFIG/OPENCODE_CONFIG_CONTENT in getIsolationEnvOverrides (relying on XDG_* + --standalone), never merges host OPENCODE_CONFIG_CONTENT in prepareLaunch when isolated, resolves opencode.db strictly at join(ctx.xdgDataHome, 'opencode', 'opencode.db'), scopes orphanIntegrations cache, passes isolated env in openCodeAuth, and passes options.isolation to openCodeHeadless DB reads (retry/cost/models)",
+        "cursor-agent declares supportsIsolation=true, returns CURSOR_CONFIG_DIR and CURSOR_DATA_DIR pointing to <homeDir>/.cursor in getIsolationEnvOverrides, routes transcripts, chats store.db (with scope-qualified cache key), cli-config.json, and auth files (ctx.appDataDir/Cursor on win32, ctx.xdgConfigHome/cursor on linux) through ProjectIsolationContext; cursorHeadless falls back to host process.env.LOCALAPPDATA when locating cursor-agent executable on Windows",
+        "skillDirs.global for open-code and cursor-agent use isolated roots without leaking host XDG_CONFIG_HOME/homedir",
+        "Unit tests cover isolated env, DB/session/credential paths, and headless behavior for open-code and cursor-agent; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "cli-isolation-devin-antigravity",
+      "title": "Defense-in-depth isolation for Devin and Antigravity",
+      "status": "done",
+      "phase": "Slice 2: Per-CLI Adapters, Scanners & Headless",
+      "after": [
+        "aide-host-silence-and-guards",
+        "cli-isolation-opencode-cursor"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 2 part 3 (Devin and Antigravity) of docs/project-isolation-and-trust-spec.md (§2, REQ-5, REQ-10):\n1. Devin (src/main/pty/cliTools/devin.ts, devinHooks.ts, devinScanner.ts, src/main/pipeline/headless/devinHeadless.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) using the shared case-insensitive env-unset helper from projectIsolation.ts to strip inherited DEVIN_* config/session/auth env vars (e.g. DEVIN_API_KEY, DEVIN_CONFIG_HOME, DEVIN_SESSIONS_DIR, DEVIN_WORKER_CACHE_DIR, DEVIN_REMOTE_STATE_DIR); replace module-level CREDENTIALS_TOML and TRUSTED_WORKSPACES_JSON with isolation-aware path helpers using getDevinDataDir(isolation) (win32: join(ctx.appDataDir, 'devin'), posix: join(ctx.xdgDataHome, 'devin')); thread isolation through prepareProject/ensureWorkspaceTrusted, devinScanner.ts (getDevinDataDir/CliDir/DbPath/TranscriptPath and every exported session/watch/history/preview function), devinHooks.ts (userConfigPath uses isolation, and writeTabHookConfig accepts hook: null when isolated and forces read_config_from: { claude: false, cursor: false } when isolated), prepareLaunch (always emit --config when isolated even if ctx.hook is null), skillDirs.global (use isolation.xdgConfigHome and isolation.homeDir), credential methods and fetchLoginIdentifier (pass buildBaseIsolationEnv(isolation) + isolation unsets to devin auth status and scope loginIdentifierCache by isolation/project so host and isolated projects never cross-contaminate).\n2. Antigravity (src/main/pty/cliTools/antigravity.ts, antigravityHooks.ts, antigravityUsage.ts, src/main/pipeline/headless/antigravityHeadless.ts): set supportsIsolation: true; implement getIsolationEnvOverrides(ctx) using the shared case-insensitive helper to strip inherited ANTIGRAVITY_*, AGY_*, GEMINI_*, AMSC_TOKEN, and GOOGLE_GEMINI_BASE_URL keys from process.env (mapping them to undefined) and then set AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' and AGY_CLI_DISABLE_AUTO_UPDATE: 'true'; implement getIsolationExtraArgs(ctx) returning ' --no-server'; thread isolation through scanSessions, watchForNewSessions, getSessionPreview, getSessionHistory, subscribeToSessionHistory, getSessionFilePath, onHookEvent (pass isolated homeDir to getAntigravityTranscriptPath), antigravityHooks.ts readUserSettings (read from isolated homeDir/.gemini/antigravity-cli/settings.json), antigravityUsage.ts getCachedAntigravityEmail(isolation) (read strictly from isolated disk cache, never global memorySnapshot), and getLoginIdentifier(isolation) (never fall back to global cachedEmail when isolated); in antigravityHeadless.ts add '--no-server' when options.isolation?.isolated and fall back to host process.env.LOCALAPPDATA when locating agy.exe on Windows.\nAdd unit tests verifying isolated paths, case-insensitive env stripping/overrides, extra args, config flags, and headless behavior for both CLIs."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#2-per-cli-defense-in-depth-matrix-empirically-verified",
+      "acceptance": [
+        "devin declares supportsIsolation=true, routes getDevinDataDir (win32: ctx.appDataDir/devin, posix: ctx.xdgDataHome/devin), credentials.toml, trusted_workspaces.json, sessions.db, transcripts, userConfigPath, skillDirs.global, and devin auth status env through ProjectIsolationContext with scoped loginIdentifierCache; interactive prepareLaunch always passes --config with read_config_from: { claude: false, cursor: false } when isolated even if ctx.hook is null",
+        "antigravity declares supportsIsolation=true, strips inherited ANTIGRAVITY_*/AGY_*/GEMINI_* vars and sets AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and AGY_CLI_DISABLE_AUTO_UPDATE=true in getIsolationEnvOverrides, returns ' --no-server' in getIsolationExtraArgs, adds '--no-server' in antigravityHeadless.ts when isolated, falls back to host process.env.LOCALAPPDATA when locating agy.exe on Windows, and routes scanner, hooks user settings, onHookEvent transcript path, and getLoginIdentifier/getCachedAntigravityEmail strictly through ProjectIsolationContext without reading global memorySnapshot or ~/.gemini/antigravity-cli",
+        "Unit tests cover isolated env, extra args, config flags, scanners, and headless behavior for devin and antigravity; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "isolation-callers-thinking-history-skills",
+      "title": "Thread isolation context through ThinkingWatcher, HistoryViewer, Skills, Remote history, and login IPC",
+      "status": "done",
+      "phase": "Slice 2: Per-CLI Adapters, Scanners & Headless",
+      "after": [
+        "aide-host-silence-and-guards",
+        "cli-isolation-devin-antigravity"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 2 part 4 (cross-cutting REQ-10 callers + Slice 1 followup f1) of docs/project-isolation-and-trust-spec.md:\n1. ThinkingWatcher (src/main/thinking/thinkingWatcher.ts, src/main/windows/editor.ts): accept optional isolation?: ProjectIsolationContext in startWatching and thread it to bootstrapFromHistory, tool.subscribeToSessionHistory, and tool.getSessionHistory; pass isolationCtx from editor.ts.\n2. HistoryViewer (src/main/windows/historyViewer.ts, src/main/ipc/index.ts): add isolation?: ProjectIsolationContext to HistoryViewerContext and pass it in subscribeToHistory to tool.subscribeToSessionHistory.\n3. Skills (src/main/skills/skillScanner.ts, src/main/skills/skillService.ts): accept optional isolation?: ProjectIsolationContext in collectSkillRoots/scanSkills, use isolation.homeDir when isolated and pass isolation into tool.skillDirs.global?.(homeDir, isolation); resolve and pass isolation in scanProjectSkills and include isolated state in coalesceKey.\n4. Remote history & status-bar login IPC (src/main/remote/index.ts, src/main/ipc/index.ts): pass this.getProjectIsolation(projectPath) in getHistoryPage (tool.getSessionHistory) and history-subscribe (tool.subscribeToSessionHistory); in ipc/index.ts pass the sender editor window's isolation context into accounts:is-logged-in and accounts:get-login-identifier when called from an editor window.\n5. Followup f1 cleanup: extract shared temporary-marker detection (project.json.*.tmp + race-safe flag resolution) into src/main/config/projectIsolation.ts and reuse it in both src/main/windows/projectTrust.ts and src/main/diagnostics/crashLog.ts while keeping all existing race-condition regression tests passing.\nAdd unit tests covering ThinkingWatcher, HistoryViewer, Skills, Remote history, and login IPC isolation threading."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#2-per-cli-defense-in-depth-matrix-empirically-verified",
+      "acceptance": [
+        "ThinkingWatcher.startWatching and bootstrapFromHistory accept and pass ProjectIsolationContext to tool.subscribeToSessionHistory and tool.getSessionHistory; editor.ts passes isolationCtx into ThinkingWatcher",
+        "HistoryViewerContext carries isolation?: ProjectIsolationContext and subscribeToHistory passes it to tool.subscribeToSessionHistory",
+        "skillScanner.ts and skillService.ts resolve global skill roots against isolation.homeDir and pass isolation to tool.skillDirs.global(homeDir, isolation), including isolated flag in skillService coalesceKey",
+        "remote/index.ts passes getProjectIsolation(projectPath) to tool.getSessionHistory and tool.subscribeToSessionHistory in getHistoryPage and history-subscribe; ipc/index.ts passes window isolation context to accounts:is-logged-in and accounts:get-login-identifier when called from an editor window",
+        "Temporary project.json.*.tmp marker detection is consolidated in projectIsolation.ts and shared by projectTrust.ts and crashLog.ts (resolving Slice 1 followup f1); unit tests and npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "scoped-account-storage-and-pool",
+      "title": "Project-scoped account storage, restart boundaries, and isolated AccountPool",
+      "status": "done",
+      "phase": "Slice 3: Scoped Accounts & Mode Switching",
+      "after": [
+        "isolation-callers-thinking-history-skills"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 3 part 1 (scoped account storage, switching helpers, restart boundaries, and AccountPool for REQ-11) of docs/project-isolation-and-trust-spec.md (§6.1, §6.2):\n1. src/main/config/accountStorage.ts: replace the single module-level database singleton with a Map of SQLite handles keyed by scope ('global' -> <userData>/aide-accounts.db, or isolated project normalized path -> ctx.accountsDbPath). Keep initAccountStorage() eager for 'global' (and run legacy JSON migration ONLY for 'global'); lazily open/create parent dir + schema + pool columns for isolated project DBs on first access. Add closeProjectAccountStorage(projectPath) and closeAllAccountStorages(). Add optional trailing scope parameter (defaulting to 'global') to all exported functions, plus a small accountScopeFromIsolation(isolation?) helper.\n2. src/main/accounts/accountSwitch.ts & src/main/accounts/accountInfo.ts: key switchedAt by (scopeKey, toolId); thread isolation?: ProjectIsolationContext through lastAccountSwitch, currentAccount, saveActiveCredentials, loadSavedAccount, accountLoadedByUser, and currentAccountDisplay so both tool credential calls and accountStorage calls use the right scope. Update callers in src/main/pipeline/plan/planService.ts & src/main/pipeline/index.ts (thread projectPath into accountSnapshot(cli, projectPath)) and src/main/remote/index.ts (pass isolation into currentAccountDisplay).\n3. src/main/pty/registry.ts: update offerRestartAfterAccountChange(toolId, parent?, isolationCtx?) so global switches only count/restart tabs in non-isolated projects (!mgr.isIsolated()), and isolated switches only count/restart tabs in that specific isolated project.\n4. src/main/pipeline/accountPool.ts & src/main/pipeline/index.ts: scope poolHandles(cli, isolationCtx?) and pass it from deps(projectPath); key AccountPool queue by (scopeKey, cli); resolve project isolation context in onLimit and pass it through all accountStorage/accountSwitch calls; scope 'accounts:changed' broadcasts and restartToolTabs calls strictly to the matching scope (global never touches isolated projects, isolated never touches other projects). Keep existing isolated usageCacheDir JSON behavior intact (do not break usageIsolation.test.ts).\nAdd thorough unit tests for multi-scope storage, closing project DBs, scoped account switches/restarts, and isolated vs global AccountPool rotation."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#6-project-scoped-accounts-account-manager--mode-switching",
+      "acceptance": [
+        "accountStorage.ts supports multi-scope SQLite handles ('global' vs isolated project accountsDbPath with lazy creation and closeProjectAccountStorage/closeAllAccountStorages), runs legacy JSON migration only for 'global' scope, and all 16 exported functions accept optional trailing scope defaulting to 'global'",
+        "accountSwitch.ts keys switchedAt by (scopeKey, toolId) and scopes currentAccount, lastAccountSwitch, saveActiveCredentials, loadSavedAccount, and accountLoadedByUser; accountInfo.ts scopes currentAccountDisplay; planService.ts threads projectPath into accountSnapshot(cli, projectPath) and remote/index.ts passes isolation into currentAccountDisplay",
+        "pty/registry.ts offerRestartAfterAccountChange restarts only matching-scope project tabs (global excludes isolated projects; isolated targets only that project)",
+        "pipeline/accountPool.ts queues by (scopeKey, cli), checks poolHandles against the project's scope, rotates only accounts from that project's aide-accounts.db, and only notifies/restarts tabs within that scope; isolated usage caches keep using usageCacheDir without touching global SQLite",
+        "Unit tests verify multi-scope accountStorage isolation, closeProjectAccountStorage, scoped switchedAt/loadSavedAccount, scoped offerRestartAfterAccountChange, and isolated vs global AccountPool boundaries; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "scoped-account-manager-and-menu",
+      "title": "Scoped Account Manager window, accounts IPC, and focus-aware CLI menu",
+      "status": "done",
+      "phase": "Slice 3: Scoped Accounts & Mode Switching",
+      "after": [
+        "isolation-callers-thinking-history-skills",
+        "scoped-account-storage-and-pool"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 3 part 2 (scoped Account Manager window, accounts:* IPC, and focus-aware CLI menu for REQ-11) of docs/project-isolation-and-trust-spec.md (§6.2):\n1. src/main/windows/accountManager.ts: replace the singleton BrowserWindow with a Map keyed by 'global' or normalized isolated projectPath plus reverse WeakMap/Map getAccountManagerIsolation(win). createAccountManagerWindow(parentWin?, isolationCtx?) opens/focuses 'global' (title 'Manage Accounts') for standard/global or project-keyed window (title 'Account Manager — <basename> [Isolated]') for isolated projects. Export closeProjectAccountManagerWindow(projectPath).\n2. src/main/ipc/index.ts: add accountIsolationOf(sender) checking getAccountManagerIsolation(win) first, then senderIsolation(sender) (including parent editor window so child Settings/AccountManager windows resolve properly). Thread that scope through EVERY accounts:* handler (get-current-info, is-logged-in, get-login-identifier, refresh-state, get-hint, list, save-current, get-active, set-in-pool, move, delete, update, load, autoSaveCurrentCredentials). Scope broadcastAccountsChanged(iso) so isolated updates notify only that project window (and its scoped Account Manager if needed) and global updates notify only non-isolated windows. Pass iso into offerRestartAfterAccountChange.\n3. src/main/menu/index.ts & src/main/menu/menuTarget.ts: resolve the focused editor window via resolveMenuOriginatingProject(openProjectsRef, null, BrowserWindow.getFocusedWindow()) for CLI -> Manage Accounts... and CLI -> Load Account (both Load and Logout). Thread scope through listAccounts in menu building, runMenuLoadAccount, Logout (clearCredentials + setActiveAccount + broadcastAccountsChanged + offerRestartAfterAccountChange), and CLI -> Settings... focused parent.\n4. src/main/windows/editor.ts: on editorWin focus, trigger rebuildMenu() whenever the focused window's account scope key changes; on editorWin closed (using live isolation state), call closeProjectAccountManagerWindow(projectPath) and closeProjectAccountStorage(projectPath). Also call closeAllAccountStorages() on app quit if appropriate.\nAdd unit tests verifying scoped Account Manager resolution, scoped IPC & broadcasts, and focus-aware menu Load/Logout behavior."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#6-project-scoped-accounts-account-manager--mode-switching",
+      "acceptance": [
+        "windows/accountManager.ts maintains keyed BrowserWindows ('global' titled 'Manage Accounts' vs per-isolated-project titled 'Account Manager — <name> [Isolated]') with getAccountManagerIsolation(win) and closeProjectAccountManagerWindow(projectPath)",
+        "All accounts:* IPC handlers in src/main/ipc/index.ts resolve scope via accountIsolationOf(sender) (checking getAccountManagerIsolation first, then senderIsolation/parent window), forward isolation to refreshAccountState/accountHint/storage/credentials, scope accounts:changed broadcasts, and pass isolation to offerRestartAfterAccountChange; Settings opened from an isolated project shows isolated logins",
+        "src/main/menu/index.ts and menuTarget.ts resolve the focused editor window's account scope for CLI -> Manage Accounts... and CLI -> Load Account (both Load and Logout), and editor.ts rebuilds the menu when window focus changes between different account scopes and closes project Account Manager + project aide-accounts.db when an isolated editor window closes",
+        "Unit tests cover keyed Account Manager scope resolution, scoped accounts:* IPC & broadcasts, and focus-aware menu Load/Logout isolation; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "isolation-mode-switching",
+      "title": "Standard <-> Isolated mode switching, active-work guard, Settings UI, and clickable StatusBar badge",
+      "status": "done",
+      "phase": "Slice 3: Scoped Accounts & Mode Switching",
+      "after": [
+        "isolation-callers-thinking-history-skills",
+        "scoped-account-manager-and-menu"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 3 part 3 (Standard <-> Isolated mode switching and clickable StatusBar badge for REQ-12) of docs/project-isolation-and-trust-spec.md (§6.3), building directly on the per-parent Settings windows and createSettingsSaveController architecture from commit 9e06056f:\n1. Supporting lifecycle primitives:\n   - src/main/pty/ptyManager.ts: add setIsolationContext(ctx) and async disposeAllAndWaitExit(timeoutMs?) that stops all toolWatchers, awaits closeTabAndWaitExit for every open tab in parallel, and clears tab state so Windows releases SQLite WAL locks before cleanup.\n   - src/main/thinking/thinkingWatcher.ts: add stopAll() that stops all tab watchers and clears this.tabs WITHOUT detaching tabActivity.off('idle', this.onTabIdle).\n   - src/main/agents/subagents.ts: add hasActiveSubagents(projectPath) checking active subagents owned by projectPath (using path normalization).\n   - src/main/config/appState.ts: ensure removeRecentProject and clearOpenSessions match projectPath via normalizePathForCompare on Windows so casing/slash differences never leave stray entries.\n   - src/main/pty/cliTools/sessionMetaCache.ts: add removeProjectEntriesFromGlobalCache(projectPath) (removing matching codex cwd & claude-code project entries and flushing immediately) and evictCacheWithoutFlush(cacheFilePath) (canceling pending debounce timer and evicting store without writing back to disk).\n   - src/main/windows/editor.ts: ensure closures in ptyMgr.onSessionAssigned and editorWin.on('closed') read live getWindowIsolationContext(editorWin) instead of initial open-time consts; expose helper to update windowIsolationMap in-place.\n2. Cohesive mode-switch orchestrator (new src/main/windows/projectIsolationSwitch.ts):\n   - getProjectIsolationSwitchBlocker(projectPath): refuses switch when active pipeline run ('running'|'pausing'|'waiting'), active plan autopilot ('running'|'deciding' or autopilotWorking !== null), or hasActiveSubagents(projectPath) is true, returning 'Cannot change project isolation mode while a pipeline run, plan autopilot, or subagent is active.'.\n   - switchProjectIsolationMode(projectPath, targetIsolated, deps): performs the exact sequences in spec §6.3 for both Isolated -> Standard (await PTY exit, stop ThinkingWatcher via stopAll, close scoped Account Manager & project aide-accounts.db, evict isolated sessionMetaCache without flush, remove isolated-home / aide-accounts.db* / aide-hooks / headless / usage-cache / open-sessions.json / session-meta-cache.json* / shell-history.txt while preserving runs/plans/memory/settings.json/toolbar.json/project files/.git/aide/plans, write isolated: false, unregister diagnostic redaction, addRecentProject if global state enabled, pipelineServer.registerProject({ isolated: false })) and Standard -> Isolated (await PTY exit, stop ThinkingWatcher via stopAll, removeRecentProject & clearOpenSessions & removeProjectEntriesFromGlobalCache, write isolated: true, ensureAideGitExclude, ensureIsolationDirectories, registerIsolatedDiagnosticPath, pipelineServer.registerProject({ isolated: true })), then updates windowIsolationMap & ptyMgr.setIsolationContext, spawns a fresh initial tab and resets renderer tabs cleanly (send new tab before closing old tabs or dedicated terminal:reset-tabs), broadcasts editor:project-isolation-changed / accounts:changed / skills:changed, calls rebuildMenu() and refreshes remote projects.\n3. Settings, StatusBar & IPC wiring (preserving per-parent Settings windows from 9e06056f):\n   - src/main/windows/settings.ts: KEEP per-parent Settings windows (do NOT revert to a singleton); add optional navigation target ({ tab: 'general', section: 'project-environment' }) passed via URL query param when opening a parent's Settings window or sent via 'settings:navigate' IPC when that parent's Settings window is already open.\n   - src/main/ipc/index.ts, src/preload/settings.ts, src/preload/editor.ts, src/renderer/src/env.d.ts: add settings:get-project-isolation, settings:switch-project-isolation (showing explicit English confirmation dialog or accepting confirmed switch, returning { ok, isolated?, cancelled?, error? }), settings:open-project-environment, and editor:project-isolation-changed push event. Keep preload interfaces, object implementations, and env.d.ts strictly in sync.\n   - src/renderer/src/windows/SettingsApp.tsx: preserve createSettingsSaveController semantics (and also display a clear English saveError message if a save IPC request rejects, resolving the prior non-blocking review finding); add 'Project Environment (This project)' section on General tab showing current mode, concise explanation, switch button with the exact REQ-12 English warning confirmation, blocker error display, and live refresh of mode & Accounts section after switching; handle settings:navigate to switch to General and scroll/focus the Project Environment section.\n   - src/renderer/src/components/layout/StatusBar.tsx: subscribe to onProjectIsolationChanged and make the Isolated badge clickable (cursor: pointer, English tooltip) to open that project's Settings window directly at General -> Project Environment.\nAdd comprehensive unit tests in projectIsolationSwitch.test.ts and appState/sessionMetaCache tests."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md#6-project-scoped-accounts-account-manager--mode-switching",
+      "acceptance": [
+        "Switching Standard <-> Isolated is refused with a clear English error while any pipeline run (running/pausing/waiting), plan autopilot (running/deciding/working), or headless subagent is active in the project",
+        "Isolated -> Standard displays the explicit English warning about permanent deletion of locally stored CLI transcripts, sessions, cached state, and local logins/accounts (keeping project code, git repo, and aide/plans/), awaits all PTY exits via disposeAllAndWaitExit, stops ThinkingWatcher via stopAll (preserving idle listener), closes project Account Manager & aide-accounts.db, evicts isolated session-meta-cache without flushing, removes local CLI/isolation artifacts, clears isolated flag in .aide/project.json, refreshes live editor/diagnostics/runtime/recentProjects/menu/remote state, hides Isolated badge, and starts a fresh session",
+        "Standard -> Isolated displays the explicit English warning that existing transcripts will disappear from access in this project and logins will reset while existing transcripts remain in global CLI directories, awaits all PTY exits, scrubs the project from global aide-state.json (case-insensitively on Windows), global session-meta-cache.json, and global runtime/, writes isolated: true, ensures .git/info/exclude and isolated-home directories, refreshes live state, shows Isolated badge, and starts a fresh session",
+        "Settings -> General -> This project shows current environment mode and switch button; clicking the Isolated badge in StatusBar.tsx opens/focuses that project's own per-parent Settings window directly at the project-environment section (preserving per-parent Settings windows and createSettingsSaveController semantics from 9e06056f, and showing an error message if a save IPC request rejects); preload interfaces (editor.ts, settings.ts) and src/renderer/src/env.d.ts are in sync",
+        "Unit tests verify the active-work blocker guard, both Isolated -> Standard and Standard -> Isolated transitions (including file cleanup/scrubbing, non-stale editor closures, and sessionMetaCache timer eviction), and case-insensitive appState removal; npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "spec-audit",
+      "title": "Isolate pipeline check & smoke commands and finalize spec status",
+      "status": "done",
+      "phase": "Slice 4: Final Spec Audit",
+      "after": [
+        "isolation-mode-switching"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Close the single P1 gap and P2 cleanups found by the final independent spec audit of docs/project-isolation-and-trust-spec.md:\n1. [P1 — REQ-4] Isolate pipeline check commands:\n   - In src/main/pipeline/index.ts (createLivePipelineDeps().runCheck) and src/main/pipeline/smoke.ts (smokeTestMachine check execution): when the project's live isolation context has isolation.isolated === true, call ensureIsolationDirectories(isolation) and pass isolated env (applyIsolationEnvOverrides(process.env, buildBaseIsolationEnv(isolation))) into runShellCommand (ensuring runShellCommand accepts/uses the env option cleanly). When Standard (isolated === false), preserve existing behavior (env undefined/unchanged).\n   - Add unit tests verifying that isolated pipeline runCheck and smokeTestMachine pass USERPROFILE/HOME/APPDATA/LOCALAPPDATA/XDG_*/TMP/TEMP/TMPDIR pointing to isolated-home, while Standard projects do not override env.\n2. [P2 cleanup] Remove the unused dead helpers configPath() / readConfig() in src/main/pty/cliTools/openCode.ts:129-143 if confirmed unreferenced.\n3. [P2 docs] Update line 3 of docs/project-isolation-and-trust-spec.md to 'Status: Implemented'.\nVerify npm run typecheck and npm test pass completely."
+      },
+      "spec": "docs/project-isolation-and-trust-spec.md",
+      "acceptance": [
+        "createLivePipelineDeps().runCheck (src/main/pipeline/index.ts) and smokeTestMachine check commands (src/main/pipeline/smoke.ts) call ensureIsolationDirectories(isolation) and pass isolated-home env (buildBaseIsolationEnv via applyIsolationEnvOverrides over process.env) to runShellCommand when isolation.isolated is true, while Standard projects leave env undefined/unchanged",
+        "Unused dead homedir() helpers (configPath/readConfig in src/main/pty/cliTools/openCode.ts:129-143) are removed if unused",
+        "docs/project-isolation-and-trust-spec.md status header is updated to 'Status: Implemented'",
+        "Unit tests verify isolated vs Standard runShellCommand env in both pipeline runCheck and smokeTestMachine (Win32 & POSIX); npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    }
+  ],
+  "followups": []
+}
