@@ -1,6 +1,6 @@
 # Project Trust Prompt & Full Isolated Environment Specification
 
-Status: In progress (Slice 1 implemented: §1 `isolation-core`, §3.1 `trust-open-flow`, §3.2/§4/§5 `aide-host-silence-and-guards`; Slice 2 implemented: §2 `claude-code`, `codex`, `qwen-code`, `open-code`, `cursor-agent`, `devin`, `antigravity` defense-in-depth, REQ-10 callers `ThinkingWatcher`/`HistoryViewer`/`Skills`/`Remote`/login IPC; Slice 3 part 1 implemented: §6.1/§6.2 `scoped-account-storage-and-pool`; rolling-horizon spec)
+Status: In progress (Slice 1 implemented: §1 `isolation-core`, §3.1 `trust-open-flow`, §3.2/§4/§5 `aide-host-silence-and-guards`; Slice 2 implemented: §2 `claude-code`, `codex`, `qwen-code`, `open-code`, `cursor-agent`, `devin`, `antigravity` defense-in-depth, REQ-10 callers `ThinkingWatcher`/`HistoryViewer`/`Skills`/`Remote`/login IPC; Slice 3 part 1 implemented: §6.1/§6.2 `scoped-account-storage-and-pool`; Slice 3 part 2 implemented: §6.2 `scoped-account-manager-and-menu`; rolling-horizon spec)
 
 ## Goal
 

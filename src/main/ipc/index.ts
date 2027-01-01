@@ -1,6 +1,10 @@
 import { ipcMain, dialog, shell, BrowserWindow } from 'electron'
 import { AIDE_MCP_KEY, aideMcpEnabled, aideMcpField } from '../aideMcp/launch'
 import { currentAccountDisplay } from '../accounts/accountInfo'
+import {
+  broadcastScopedAccountsChanged,
+  sendScopedAccountLog
+} from '../accounts/accountScopeBroadcast'
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, writeFileSync, statSync, promises as fsAsync } from 'fs'
 import { join } from 'path'
 import { spawn } from 'child_process'
@@ -43,7 +47,7 @@ import { featureBusy, memoryService, peerStore, pipelineView, planService, subag
 import { parseMemoryApplyOps } from '../pipeline/mcp/memoryTools'
 import { createRemotePeersIpcHandlers } from '../remote/peerIpc'
 import { featureRefusal, featureSaveRefusal, projectFeatures, readFeatureLayers, requireFeature, writeGlobalFeatures, writePersonalFeatures } from '../config/features'
-import { ALL_FEATURES_ON, parseFeatureLayer, type FeatureLayer, type FeatureName } from '../../shared/features'
+import { ALL_FEATURES_ON, applyFeatureLayerPatch, parseFeatureLayer, type FeatureLayerPatch, type FeatureName } from '../../shared/features'
 import type { AnswerAction, RunControl } from '../pipeline/viewService'
 import { orchestrators } from '../pipeline/orchestrators'
 import { hydratePosixShellPath, isWindows, osDisplayName, waitForPosixShellPathHydration } from '../platform'
@@ -53,6 +57,7 @@ import { startNativeDrag } from '../filetree/nativeDrag'
 import { ptyRegistry, pickerEditorMap, offerRestartAfterAccountChange } from '../pty/registry'
 import { assertToolAllowedInProject, getRegisteredTools, getToolById, getDefaultTool, orderToolsWithDefault } from '../pty/cliTools/registry'
 import {
+  accountScopeFromIsolation,
   listAccounts,
   listAccountInfos,
   setAccountInPool,
@@ -63,7 +68,12 @@ import {
   getActiveAccount,
   setActiveAccount
 } from '../config/accountStorage'
-import { cliLog, initCliLogger } from '../pty/cliTools/cliLogger'
+import { initCliLogger, notifyLogObservers } from '../pty/cliTools/cliLogger'
+import {
+  getAccountManagerIsolation,
+  getAccountManagerWindow,
+  isAccountManagerWindow
+} from '../windows/accountManager'
 import { createSessionPickerWindow } from '../windows/sessionPicker'
 import { createHistoryViewerWindow, historyViewerDataMap } from '../windows/historyViewer'
 import {
@@ -141,13 +151,30 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const senderWin = BrowserWindow.fromWebContents(sender)
     return senderWin ? [...openProjects].find(([, win]) => win === senderWin)?.[0] : undefined
   }
-  const isolationOf = (sender: Electron.WebContents): ProjectIsolationContext | undefined => {
-    const senderWin = BrowserWindow.fromWebContents(sender)
-    if (!senderWin) return undefined
-    const windowCtx = getWindowIsolationContext(senderWin)
-    if (windowCtx) return windowCtx
+  const senderIsolation = (sender: Electron.WebContents): ProjectIsolationContext | null => {
+    const win = BrowserWindow.fromWebContents(sender)
+    if (!win) return null
+    const direct = getWindowIsolationContext(win)
+    if (direct) return direct
+    const linkedEditor = pickerEditorMap.get(win)
+    if (linkedEditor) return getWindowIsolationContext(linkedEditor)
+    const parent = win.getParentWindow?.()
+    if (parent) {
+      const parentCtx = getWindowIsolationContext(parent)
+      if (parentCtx) return parentCtx
+      const parentProject = [...openProjects].find(([, w]) => w === parent)?.[0]
+      if (parentProject) return resolveProjectIsolationContext(parentProject)
+    }
     const projectPath = projectOf(sender)
-    return projectPath ? resolveProjectIsolationContext(projectPath) : undefined
+    return projectPath ? resolveProjectIsolationContext(projectPath) : null
+  }
+  const accountIsolationOf = (sender: Electron.WebContents): ProjectIsolationContext | undefined => {
+    const win = BrowserWindow.fromWebContents(sender)
+    if (!win) return undefined
+    const amIso = getAccountManagerIsolation(win)
+    if (amIso) return amIso
+    if (isAccountManagerWindow(win)) return undefined
+    return senderIsolation(sender) ?? undefined
   }
   const skillService = createSkillService({
     getActivatedTools,
@@ -722,18 +749,6 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   })
 
   // ── CLI tools: list registered tools ──────────────────────────────────────────
-  const senderIsolation = (sender: Electron.WebContents): ProjectIsolationContext | null => {
-    const win = BrowserWindow.fromWebContents(sender)
-    if (!win) return null
-    const direct = getWindowIsolationContext(win)
-    if (direct) return direct
-    const linkedEditor = pickerEditorMap.get(win)
-    if (linkedEditor) return getWindowIsolationContext(linkedEditor)
-    const parent = win.getParentWindow()
-    if (parent) return getWindowIsolationContext(parent)
-    return null
-  }
-
   ipcMain.handle('cli-tools:list', (event) => {
     const isolated = Boolean(senderIsolation(event.sender)?.isolated)
     return orderToolsWithDefault(getRegisteredTools(), getDefaultToolId()).map((t) => {
@@ -836,33 +851,54 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     return results
   })
 
-  // ── Tool settings: update ─────────────────────────────────────────────────────
-  ipcMain.handle('tool-settings:update', async (_e, toolId: string, values: Record<string, unknown>) => {
-    const tool = getToolById(toolId)
-    const prevConfig = getToolConfig(toolId)
-    const {
-      [EVENT_MESSAGES_KEY]: eventMessages,
-      [AIDE_MCP_KEY]: aideMcp,
-      [CLI_FONT_SCALE_KEY]: terminalFontScale,
-      ...own
-    } = values
-    if (tool?.updateSettings) await tool.updateSettings(own)
-    // Tools replace their config with what they are given, so the common settings are written after them.
-    if (eventMessages !== undefined) updateToolConfig(toolId, { ...getToolConfig(toolId), [EVENT_MESSAGES_KEY]: eventMessages === true })
-    if (aideMcp !== undefined && tool?.aideMcp?.supported) updateToolConfig(toolId, { ...getToolConfig(toolId), [AIDE_MCP_KEY]: aideMcp === true })
-    if (terminalFontScale !== undefined) {
-      updateToolConfig(toolId, {
-        ...getToolConfig(toolId),
-        [CLI_FONT_SCALE_KEY]: sanitizeFontScale(terminalFontScale)
-      })
-      broadcastTerminalFontConfig()
-    } else if (prevConfig[CLI_FONT_SCALE_KEY] !== undefined) {
-      updateToolConfig(toolId, {
-        ...getToolConfig(toolId),
-        [CLI_FONT_SCALE_KEY]: sanitizeFontScale(prevConfig[CLI_FONT_SCALE_KEY])
-      })
-    }
-  })
+  // ── Tool settings: update (serialized per toolId so concurrent partial patches merge atomically) ──
+  const toolSettingsQueues = new Map<string, Promise<void>>()
+  const enqueueToolSettingsUpdate = (toolId: string, fn: () => Promise<void>): Promise<void> => {
+    const prev = toolSettingsQueues.get(toolId) ?? Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    toolSettingsQueues.set(toolId, next)
+    return next
+  }
+
+  ipcMain.handle('tool-settings:update', (_e, toolId: string, values: Record<string, unknown>) =>
+    enqueueToolSettingsUpdate(toolId, async () => {
+      const tool = getToolById(toolId)
+      const prevConfig = { ...getToolConfig(toolId) }
+      const {
+        [EVENT_MESSAGES_KEY]: eventMessages,
+        [AIDE_MCP_KEY]: aideMcp,
+        [CLI_FONT_SCALE_KEY]: terminalFontScale,
+        ...own
+      } = values
+      if (Object.keys(own).length > 0 && tool?.updateSettings) {
+        const currentOwn = tool.getSettings ? await tool.getSettings() : {}
+        await tool.updateSettings({ ...currentOwn, ...own })
+      }
+      // Tools replace their config with what they are given, so the common settings are written after them.
+      const effectiveEventMessages =
+        eventMessages !== undefined ? eventMessages === true : prevConfig[EVENT_MESSAGES_KEY]
+      if (effectiveEventMessages !== undefined) {
+        updateToolConfig(toolId, { ...getToolConfig(toolId), [EVENT_MESSAGES_KEY]: effectiveEventMessages })
+      }
+      const effectiveAideMcp =
+        aideMcp !== undefined ? aideMcp === true : prevConfig[AIDE_MCP_KEY]
+      if (effectiveAideMcp !== undefined && tool?.aideMcp?.supported) {
+        updateToolConfig(toolId, { ...getToolConfig(toolId), [AIDE_MCP_KEY]: effectiveAideMcp })
+      }
+      if (terminalFontScale !== undefined) {
+        updateToolConfig(toolId, {
+          ...getToolConfig(toolId),
+          [CLI_FONT_SCALE_KEY]: sanitizeFontScale(terminalFontScale)
+        })
+        broadcastTerminalFontConfig()
+      } else if (prevConfig[CLI_FONT_SCALE_KEY] !== undefined) {
+        updateToolConfig(toolId, {
+          ...getToolConfig(toolId),
+          [CLI_FONT_SCALE_KEY]: sanitizeFontScale(prevConfig[CLI_FONT_SCALE_KEY])
+        })
+      }
+    })
+  )
 
   // ── Project settings: get default tool ───────────────────────────────────────
   ipcMain.handle('project-settings:get-default-tool', () => getDefaultToolId())
@@ -1374,7 +1410,9 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   })
 
   // ── Accounts: get current account display info ──────────────────────────────
-  ipcMain.handle('accounts:get-current-info', (_event, toolId: string) => currentAccountDisplay(toolId))
+  ipcMain.handle('accounts:get-current-info', (event, toolId: string) =>
+    currentAccountDisplay(toolId, accountIsolationOf(event.sender))
+  )
 
   // ── Usage info: get usage/limits for a CLI tool ────────────────────────────
   ipcMain.handle('usage:get-info', async (event, toolId: string) => {
@@ -1403,38 +1441,54 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
           id: t.id,
           name: t.name,
           hasAccountSystem: supported,
+          hasLoginIdentifier: Boolean(t.getLoginIdentifier),
           unsupportedReason: supported ? null : (t.accountUnsupportedReason ?? 'Account management is not supported for this CLI.')
         }
       })
   })
 
+  function logAccountsScoped(iso: ProjectIsolationContext | undefined, message: string): void {
+    sendScopedAccountLog(
+      openProjects,
+      iso,
+      'Accounts',
+      message,
+      getWindowIsolationContext,
+      notifyLogObservers
+    )
+  }
+
   // ── Accounts: check if logged in ───────────────────────────────────────────
   ipcMain.handle('accounts:is-logged-in', async (event, toolId: string) => {
     const tool = getToolById(toolId)
     if (!tool?.isLoggedIn) return false
-    return tool.isLoggedIn(isolationOf(event.sender))
+    return tool.isLoggedIn(accountIsolationOf(event.sender))
   })
 
   // ── Accounts: bring the tool's cached account state up to date (Account Manager shows it) ──
-  ipcMain.handle('accounts:refresh-state', async (_event, toolId: string) => {
+  ipcMain.handle('accounts:refresh-state', async (event, toolId: string) => {
+    const iso = accountIsolationOf(event.sender)
     try {
-      await getToolById(toolId)?.refreshAccountState?.()
+      await getToolById(toolId)?.refreshAccountState?.(iso)
     } catch (err) {
-      cliLog('Accounts', `${toolId}: refreshing the account state failed: ${err instanceof Error ? err.message : String(err)}`)
+      logAccountsScoped(
+        iso,
+        `${toolId}: refreshing the account state failed: ${err instanceof Error ? err.message : String(err)}`
+      )
     }
   })
 
   // ── Accounts: what to tell about the current login (why there may be nothing to save) ──
-  ipcMain.handle('accounts:get-hint', async (_event, toolId: string) => {
+  ipcMain.handle('accounts:get-hint', async (event, toolId: string) => {
     const tool = getToolById(toolId)
-    return tool?.accountHint ? tool.accountHint() : null
+    return tool?.accountHint ? tool.accountHint(accountIsolationOf(event.sender)) : null
   })
 
   // ── Accounts: get current login identifier ──────────────────────────────────
   ipcMain.handle('accounts:get-login-identifier', async (event, toolId: string) => {
     const tool = getToolById(toolId)
     if (!tool?.getLoginIdentifier) return null
-    return tool.getLoginIdentifier(isolationOf(event.sender))
+    return tool.getLoginIdentifier(accountIsolationOf(event.sender))
   })
 
   interface AccountSwitchConflict {
@@ -1450,9 +1504,11 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
    */
   async function autoSaveCurrentCredentials(
     toolId: string,
-    forceOverwrite: boolean
+    forceOverwrite: boolean,
+    iso?: ProjectIsolationContext
   ): Promise<AccountSwitchConflict | null> {
-    const activeId = getActiveAccount(toolId)
+    const scope = accountScopeFromIsolation(iso)
+    const activeId = getActiveAccount(toolId, scope)
     if (!activeId) return null
 
     const tool = getToolById(toolId)
@@ -1461,12 +1517,12 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     // Capture the revision before reading credentials. If another process
     // rotates this account's token afterwards, our stale snapshot cannot
     // overwrite it.
-    const saved = listAccounts(toolId).find((a) => a.id === activeId)
+    const saved = listAccounts(toolId, scope).find((a) => a.id === activeId)
     if (!saved) return null
 
     const [creds, currentIdentifier] = await Promise.all([
-      tool.exportCredentials(),
-      tool.getLoginIdentifier()
+      tool.exportCredentials(iso),
+      tool.getLoginIdentifier(iso)
     ])
     if (!creds || !currentIdentifier) return null
 
@@ -1478,75 +1534,91 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       }
     }
 
-    updateStoredAccount(toolId, activeId, currentIdentifier, creds, saved.revision)
+    updateStoredAccount(toolId, activeId, currentIdentifier, creds, saved.revision, scope)
     return null
   }
 
-  /** Notify all editor windows that accounts changed so sensors refresh. */
-  function broadcastAccountsChanged(): void {
+  /** Notify editor windows (and scoped Account Manager) in `iso` scope that accounts changed. */
+  function broadcastAccountsChanged(iso?: ProjectIsolationContext | null): void {
+    broadcastScopedAccountsChanged(openProjects, iso, getWindowIsolationContext, getAccountManagerWindow)
+  }
+
+  /** Notify every open editor window (used for global display settings such as email masking). */
+  function broadcastAccountsChangedAll(): void {
     for (const win of openProjects.values()) {
       if (!win.isDestroyed()) win.webContents.send('accounts:changed')
     }
   }
 
   // ── Accounts: list saved accounts (no credentials exposed) ──────────────────
-  ipcMain.handle('accounts:list', (_event, toolId: string) => {
-    return listAccountInfos(toolId)
+  ipcMain.handle('accounts:list', (event, toolId: string) => {
+    const scope = accountScopeFromIsolation(accountIsolationOf(event.sender))
+    return listAccountInfos(toolId, undefined, scope)
   })
 
   // ── Accounts: save current credentials ─────────────────────────────────────
-  ipcMain.handle('accounts:save-current', async (_event, toolId: string, name: string) => {
+  ipcMain.handle('accounts:save-current', async (event, toolId: string, name: string) => {
+    const iso = accountIsolationOf(event.sender)
+    const scope = accountScopeFromIsolation(iso)
     const tool = getToolById(toolId)
     if (!tool?.exportCredentials || !tool?.getLoginIdentifier) return null
     const [creds, identifier] = await Promise.all([
-      tool.exportCredentials(),
-      tool.getLoginIdentifier()
+      tool.exportCredentials(iso),
+      tool.getLoginIdentifier(iso)
     ])
     if (!creds || !identifier) return null
-    const result = saveAccount(toolId, name, identifier, creds)
-    setActiveAccount(toolId, result.id)
+    const result = saveAccount(toolId, name, identifier, creds, scope)
+    setActiveAccount(toolId, result.id, scope)
     rebuildMenu()
-    broadcastAccountsChanged()
+    broadcastAccountsChanged(iso)
     return result
   })
 
   // ── Accounts: pipeline account pool (checked accounts, their order) ─────────
-  ipcMain.handle('accounts:get-active', async (_event, toolId: string) => {
+  ipcMain.handle('accounts:get-active', async (event, toolId: string) => {
+    const iso = accountIsolationOf(event.sender)
+    const scope = accountScopeFromIsolation(iso)
     // Logged out (in AIDE or in the CLI itself): no saved account is active, whatever was loaded last.
     const tool = getToolById(toolId)
-    if (tool?.isLoggedIn && !(await tool.isLoggedIn())) return null
-    return getActiveAccount(toolId)
+    if (tool?.isLoggedIn && !(await tool.isLoggedIn(iso))) return null
+    return getActiveAccount(toolId, scope)
   })
-  ipcMain.handle('accounts:set-in-pool', (_event, toolId: string, accountId: string, inPool: boolean) => {
-    setAccountInPool(toolId, accountId, inPool)
+  ipcMain.handle('accounts:set-in-pool', (event, toolId: string, accountId: string, inPool: boolean) => {
+    const scope = accountScopeFromIsolation(accountIsolationOf(event.sender))
+    setAccountInPool(toolId, accountId, inPool, scope)
   })
-  ipcMain.handle('accounts:move', (_event, toolId: string, accountId: string, delta: -1 | 1) => {
-    moveAccount(toolId, accountId, delta === -1 ? -1 : 1)
+  ipcMain.handle('accounts:move', (event, toolId: string, accountId: string, delta: -1 | 1) => {
+    const scope = accountScopeFromIsolation(accountIsolationOf(event.sender))
+    moveAccount(toolId, accountId, delta === -1 ? -1 : 1, scope)
     rebuildMenu()
   })
 
   // ── Accounts: delete saved account ─────────────────────────────────────────
-  ipcMain.handle('accounts:delete', (_event, toolId: string, accountId: string) => {
-    deleteStoredAccount(toolId, accountId)
+  ipcMain.handle('accounts:delete', (event, toolId: string, accountId: string) => {
+    const iso = accountIsolationOf(event.sender)
+    const scope = accountScopeFromIsolation(iso)
+    deleteStoredAccount(toolId, accountId, scope)
     rebuildMenu()
-    broadcastAccountsChanged()
+    broadcastAccountsChanged(iso)
   })
 
   // ── Accounts: update saved account with current credentials ────────────────
-  ipcMain.handle('accounts:update', async (_event, toolId: string, accountId: string) => {
+  ipcMain.handle('accounts:update', async (event, toolId: string, accountId: string) => {
+    const iso = accountIsolationOf(event.sender)
+    const scope = accountScopeFromIsolation(iso)
     const tool = getToolById(toolId)
     if (!tool?.exportCredentials || !tool?.getLoginIdentifier) return null
     // See autoSaveCurrentCredentials: revision must precede the external read.
-    const stored = listAccounts(toolId).find((account) => account.id === accountId)
+    const stored = listAccounts(toolId, scope).find((account) => account.id === accountId)
     if (!stored) return null
     const [creds, identifier] = await Promise.all([
-      tool.exportCredentials(),
-      tool.getLoginIdentifier()
+      tool.exportCredentials(iso),
+      tool.getLoginIdentifier(iso)
     ])
     if (!creds || !identifier) return null
-    const result = updateStoredAccount(toolId, accountId, identifier, creds, stored.revision)
-    if (result) setActiveAccount(toolId, accountId)
-    broadcastAccountsChanged()
+    const result = updateStoredAccount(toolId, accountId, identifier, creds, stored.revision, scope)
+    if (result) setActiveAccount(toolId, accountId, scope)
+    broadcastAccountsChanged(iso)
     return result
   })
 
@@ -1558,26 +1630,27 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     accountId: string,
     autoSaveMode: 'check' | 'force' | 'skip' = 'check'
   ) => {
+    const iso = accountIsolationOf(event.sender)
+    const scope = accountScopeFromIsolation(iso)
     const tool = getToolById(toolId)
     if (!tool?.importCredentials) return false
-    const stored = listAccounts(toolId).find((a) => a.id === accountId)
+    const stored = listAccounts(toolId, scope).find((a) => a.id === accountId)
     if (!stored) return false
 
     if (autoSaveMode !== 'skip') {
-      const conflict = await autoSaveCurrentCredentials(toolId, autoSaveMode === 'force')
+      const conflict = await autoSaveCurrentCredentials(toolId, autoSaveMode === 'force', iso)
       if (conflict) return { conflict }
     }
 
-    const isolationCtx = senderIsolation(event.sender) ?? undefined
     try {
-      await tool.importCredentials(stored.credentials, isolationCtx)
+      await tool.importCredentials(stored.credentials, iso)
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) }
     }
-    setActiveAccount(toolId, accountId)
-    accountLoadedByUser(toolId, accountId)
-    broadcastAccountsChanged()
-    await offerRestartAfterAccountChange(toolId, BrowserWindow.fromWebContents(event.sender))
+    setActiveAccount(toolId, accountId, scope)
+    accountLoadedByUser(toolId, accountId, iso)
+    broadcastAccountsChanged(iso)
+    await offerRestartAfterAccountChange(toolId, BrowserWindow.fromWebContents(event.sender), iso)
     return true
   })
 
@@ -1593,13 +1666,13 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
 
   ipcMain.handle(
     'settings:save-editor',
-    (_event, next: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize?: number }) => {
+    (_event, next: Partial<{ swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize: number }>) => {
       const cfg = getAppConfig()
       const updated = {
         ...cfg.editor,
-        swapPanelsOnFocus: Boolean(next.swapPanelsOnFocus),
-        saveMode: next.saveMode,
-        fontSize: sanitizeFontSize(next.fontSize, cfg.editor.fontSize)
+        ...(next?.swapPanelsOnFocus !== undefined ? { swapPanelsOnFocus: Boolean(next.swapPanelsOnFocus) } : {}),
+        ...(next?.saveMode !== undefined ? { saveMode: next.saveMode } : {}),
+        ...(next?.fontSize !== undefined ? { fontSize: sanitizeFontSize(next.fontSize, cfg.editor.fontSize) } : {})
       }
       updateAppConfig({ editor: updated })
       const savedEditor = getAppConfig().editor
@@ -1615,10 +1688,11 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     return { fontSize: sanitizeFontSize(term.fontSize, DEFAULT_TERMINAL_FONT_SIZE) }
   })
 
-  ipcMain.handle('settings:save-terminal', (_event, next: TerminalConfig) => {
+  ipcMain.handle('settings:save-terminal', (_event, next: Partial<TerminalConfig>) => {
     const cfg = getAppConfig()
     const updated: TerminalConfig = {
-      fontSize: sanitizeFontSize(next?.fontSize, cfg.terminal.fontSize)
+      ...cfg.terminal,
+      ...(next?.fontSize !== undefined ? { fontSize: sanitizeFontSize(next.fontSize, cfg.terminal.fontSize) } : {})
     }
     updateAppConfig({ terminal: updated })
     broadcastTerminalFontConfig()
@@ -1627,19 +1701,21 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Settings: get/save reasoning config ──────────────────────────────────────
   ipcMain.handle('settings:get-reasoning', () => getAppConfig().reasoning)
 
-  ipcMain.handle('settings:save-reasoning', (_event, reasoning: ReasoningConfig) => {
-    updateAppConfig({ reasoning })
+  ipcMain.handle('settings:save-reasoning', (_event, reasoning: Partial<ReasoningConfig>) => {
+    updateAppConfig({ reasoning: { ...getAppConfig().reasoning, ...reasoning } })
   })
 
   // ── Settings: get/save privacy config ────────────────────────────────────────
   ipcMain.handle('settings:get-privacy', () => getAppConfig().privacy)
 
-  ipcMain.handle('settings:save-privacy', (_event, privacy: PrivacyConfig) => {
-    const changed = privacy.maskEmails !== getAppConfig().privacy.maskEmails
-    updateAppConfig({ privacy })
+  ipcMain.handle('settings:save-privacy', (_event, privacy: Partial<PrivacyConfig>) => {
+    const current = getAppConfig().privacy
+    const updated: PrivacyConfig = { ...current, ...privacy }
+    const changed = updated.maskEmails !== current.maskEmails
+    updateAppConfig({ privacy: updated })
     if (!changed) return
     // The status bar, the pipeline tab and the Load Account menu show account data.
-    broadcastAccountsChanged()
+    broadcastAccountsChangedAll()
     rebuildMenu()
   })
 
@@ -1651,7 +1727,7 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     return projectPath ? projectFeatures(projectPath) : ALL_FEATURES_ON
   })
   const settingsProject = (sender: Electron.WebContents): string | null => {
-    const parent = BrowserWindow.fromWebContents(sender)?.getParentWindow()
+    const parent = BrowserWindow.fromWebContents(sender)?.getParentWindow?.()
     return parent ? [...openProjects].find(([, win]) => win === parent)?.[0] ?? null : null
   }
   ipcMain.handle('settings:get-features', (event) => {
@@ -1662,21 +1738,35 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       project: projectPath && layers ? { path: projectPath, config: parseFeatureLayer(layers.project), personal: parseFeatureLayer(layers.personal) } : null
     }
   })
-  ipcMain.handle('settings:save-features', (event, global: FeatureLayer, personal: FeatureLayer | null) => {
-    const projectPath = settingsProject(event.sender)
-    const nextGlobal = parseFeatureLayer(global)
-    const nextPersonal = projectPath && personal ? { projectPath, layer: parseFeatureLayer(personal) } : null
-    // Nothing is written when a switch would go off where it is busy (a run, the plan autopilot).
-    const refusal = featureSaveRefusal([...openProjects.keys()], nextGlobal, nextPersonal, readFeatureLayers, featureBusy)
-    if (refusal) return refusal
-    writeGlobalFeatures(nextGlobal)
-    if (nextPersonal) writePersonalFeatures(nextPersonal.projectPath, nextPersonal.layer)
-    for (const [path, win] of openProjects) {
-      webViewService.closeIfDisabled(path)
-      if (!win.isDestroyed()) win.webContents.send('features:changed', path)
+  ipcMain.handle(
+    'settings:save-features',
+    (event, global: FeatureLayerPatch, personal: FeatureLayerPatch | null, options?: { patch?: boolean }) => {
+      const projectPath = settingsProject(event.sender)
+      const isPatch = options?.patch === true
+      const nextGlobal = isPatch
+        ? applyFeatureLayerPatch(parseFeatureLayer(getAppConfig().features), global)
+        : parseFeatureLayer(global)
+      const nextPersonal =
+        projectPath && personal
+          ? {
+              projectPath,
+              layer: isPatch
+                ? applyFeatureLayerPatch(parseFeatureLayer(readFeatureLayers(projectPath).personal), personal)
+                : parseFeatureLayer(personal)
+            }
+          : null
+      // Nothing is written when a switch would go off where it is busy (a run, the plan autopilot).
+      const refusal = featureSaveRefusal([...openProjects.keys()], nextGlobal, nextPersonal, readFeatureLayers, featureBusy)
+      if (refusal) return refusal
+      writeGlobalFeatures(nextGlobal)
+      if (nextPersonal) writePersonalFeatures(nextPersonal.projectPath, nextPersonal.layer)
+      for (const [path, win] of openProjects) {
+        webViewService.closeIfDisabled(path)
+        if (!win.isDestroyed()) win.webContents.send('features:changed', path)
+      }
+      return null
     }
-    return null
-  })
+  )
 
   // ── Settings: agents' work instruction (AIDE's text and the user's override) ─
   ipcMain.handle('settings:get-work-instruction', () => ({
@@ -1691,8 +1781,8 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   // ── Settings: get/save sessions config ───────────────────────────────────────
   ipcMain.handle('settings:get-sessions', () => getAppConfig().sessions)
 
-  ipcMain.handle('settings:save-sessions', (_event, sessions: SessionsConfig) => {
-    updateAppConfig({ sessions })
+  ipcMain.handle('settings:save-sessions', (_event, sessions: Partial<SessionsConfig>) => {
+    updateAppConfig({ sessions: { ...getAppConfig().sessions, ...sessions } })
   })
 
   ipcMain.on('settings:resize', (event, height: number) => {
@@ -1734,8 +1824,8 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
   ipcMain.handle('updater:install-cancel', () => { cancelInstall() })
   ipcMain.handle('updater:install-apply', () => applyInstall())
   ipcMain.handle('settings:get-updates', () => getAppConfig().updates)
-  ipcMain.handle('settings:save-updates', (_, config: UpdatesConfig) => {
-    updateAppConfig({ updates: config })
+  ipcMain.handle('settings:save-updates', (_, config: Partial<UpdatesConfig>) => {
+    updateAppConfig({ updates: { ...getAppConfig().updates, ...config } })
   })
 
   // ── Skills: async scan, review & settings ─────────────────────────────────────
@@ -1768,16 +1858,16 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
 
   ipcMain.handle('settings:get-skills', () => getAppConfig().skills)
 
-  ipcMain.handle('settings:save-skills', (_event, skills: SkillsConfig) => {
-    updateAppConfig({ skills: sanitizeSkillsConfig(skills) })
+  ipcMain.handle('settings:save-skills', (_event, skills: Partial<SkillsConfig>) => {
+    updateAppConfig({ skills: sanitizeSkillsConfig({ ...getAppConfig().skills, ...skills }) })
     broadcastSkillsChanged()
   })
 
   // ── Settings: remote config ───────────────────────────────────────────────────
   ipcMain.handle('settings:get-remote', () => getAppConfig().remote)
 
-  ipcMain.handle('settings:save-remote', (_, remote: import('../config/appConfig').RemoteConfig) => {
-    updateAppConfig({ remote })
+  ipcMain.handle('settings:save-remote', (_, remote: Partial<import('../config/appConfig').RemoteConfig>) => {
+    updateAppConfig({ remote: { ...getAppConfig().remote, ...remote } })
   })
 
   // ── Remote peers (cross-PC agents) ───────────────────────────────────────────

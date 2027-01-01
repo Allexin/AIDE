@@ -14,11 +14,23 @@ describe('removeLegacyProjectDocs', () => {
     mkdirSync(docs, { recursive: true })
     for (const name of ['toolbar.md', 'orchestration-mcp.md', 'notes.md']) writeFileSync(join(docs, name), 'x')
 
-    removeLegacyProjectDocs(dir)
+    removeLegacyProjectDocs(dir, Date.now() + 60_000)
 
     expect(existsSync(join(docs, 'toolbar.md'))).toBe(false)
     expect(existsSync(join(docs, 'orchestration-mcp.md'))).toBe(false)
     expect(existsSync(join(docs, 'notes.md'))).toBe(true)
+  })
+
+  it('preserves same-named files created at or after the cutoff', () => {
+    dir = mkdtempSync(join(tmpdir(), 'aide-legacy-docs-'))
+    const docs = join(dir, '.aide', 'docs')
+    mkdirSync(docs, { recursive: true })
+    for (const name of ['toolbar.md', 'orchestration-mcp.md']) writeFileSync(join(docs, name), 'x')
+
+    removeLegacyProjectDocs(dir, Date.now() - 60_000)
+
+    expect(existsSync(join(docs, 'toolbar.md'))).toBe(true)
+    expect(existsSync(join(docs, 'orchestration-mcp.md'))).toBe(true)
   })
 
   it('does nothing when the project has no copies', () => {

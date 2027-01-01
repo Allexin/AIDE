@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   resolveMenuOriginatingProject,
   runMenuLoadAccount,
+  runMenuLogoutAccount,
   type MenuWindowLike
 } from './menuTarget'
 import {
@@ -156,5 +157,111 @@ describe('menu Load Account originating window & isolation context', () => {
     expect(stagedFilePath.startsWith(tmpdir())).toBe(true)
     expect(stagedFilePath.startsWith(isoCtx.tmpDir)).toBe(false)
     expect(existsSync(dirname(stagedFilePath))).toBe(false)
+  })
+
+  it('passes captured isolationCtx to autoSaveCurrent and short-circuits when hasAccount is false', async () => {
+    const stdProj = makeTempDir('aide-menu-load-std-')
+    const isoProj = makeTempDir('aide-menu-load-iso-')
+    writeProjectIsolationFlag(isoProj, true)
+
+    const stdWin = makeWin()
+    const isoWin = makeWin()
+    const openProjects = new Map<string, MenuWindowLike>([
+      [stdProj, stdWin],
+      [isoProj, isoWin]
+    ])
+
+    let autoSaveIso: boolean | undefined
+    let importIso: boolean | undefined
+    const res = await runMenuLoadAccount({
+      openProjects,
+      clickWindow: isoWin,
+      focusedWindow: stdWin,
+      hasAccount: (iso) => Boolean(iso?.isolated),
+      autoSaveCurrent: async (iso) => {
+        autoSaveIso = iso?.isolated
+        return true
+      },
+      importCredentials: async (iso) => {
+        importIso = iso?.isolated
+      }
+    })
+    expect(res.loaded).toBe(true)
+    expect(autoSaveIso).toBe(true)
+    expect(importIso).toBe(true)
+
+    let autoSaveCalled = false
+    const missing = await runMenuLoadAccount({
+      openProjects,
+      clickWindow: stdWin,
+      focusedWindow: isoWin,
+      hasAccount: () => false,
+      autoSaveCurrent: async () => {
+        autoSaveCalled = true
+        return true
+      },
+      importCredentials: async () => {}
+    })
+    expect(missing.loaded).toBe(false)
+    expect(autoSaveCalled).toBe(false)
+
+    // If importCredentials returns false (e.g. account deleted during async autoSave), loaded must be false
+    const disappeared = await runMenuLoadAccount({
+      openProjects,
+      clickWindow: isoWin,
+      focusedWindow: isoWin,
+      hasAccount: () => true,
+      autoSaveCurrent: async () => true,
+      importCredentials: async () => false
+    })
+    expect(disappeared.loaded).toBe(false)
+  })
+
+  it('runMenuLogoutAccount captures originating isolated window and scope before clearCredentials even if focus shifts', async () => {
+    const stdProj = makeTempDir('aide-menu-logout-std-')
+    const isoProj = makeTempDir('aide-menu-logout-iso-')
+    writeProjectIsolationFlag(isoProj, true)
+
+    const stdWin = makeWin()
+    const isoWin = makeWin()
+    const openProjects = new Map<string, MenuWindowLike>([
+      [stdProj, stdWin],
+      [isoProj, isoWin]
+    ])
+
+    const seen: Array<{ step: string; isolated: boolean | undefined; projectPath?: string }> = []
+    let currentFocus: MenuWindowLike = isoWin
+    const res = await runMenuLogoutAccount({
+      openProjects,
+      clickWindow: null,
+      focusedWindow: currentFocus,
+      clearCredentials: async (iso) => {
+        currentFocus = stdWin
+        seen.push({ step: 'clear', isolated: iso?.isolated, projectPath: iso?.projectPath })
+      },
+      setActiveAccount: (iso) => {
+        seen.push({ step: 'setActive', isolated: iso?.isolated, projectPath: iso?.projectPath })
+      },
+      broadcastAccountsChanged: (iso) => {
+        seen.push({ step: 'broadcast', isolated: iso?.isolated, projectPath: iso?.projectPath })
+      },
+      rebuildMenu: () => {
+        seen.push({ step: 'rebuild', isolated: undefined })
+      },
+      offerRestart: async (targetWin, iso) => {
+        expect(targetWin).toBe(isoWin)
+        seen.push({ step: 'restart', isolated: iso?.isolated, projectPath: iso?.projectPath })
+      }
+    })
+
+    expect(res.targetWin).toBe(isoWin)
+    expect(res.isolationCtx?.isolated).toBe(true)
+    expect(seen).toEqual([
+      { step: 'clear', isolated: true, projectPath: isoProj },
+      { step: 'setActive', isolated: true, projectPath: isoProj },
+      { step: 'broadcast', isolated: true, projectPath: isoProj },
+      { step: 'rebuild', isolated: undefined },
+      { step: 'restart', isolated: true, projectPath: isoProj }
+    ])
   })
 })

@@ -18,6 +18,9 @@ export const FEATURE_NAMES: readonly FeatureName[] = ['pipelines', 'plans', 'age
 /** What one layer sets: a key per switch it sets. */
 export type FeatureLayer = Partial<Record<FeatureName, boolean>>
 
+/** Partial update to one feature layer (`null` removes the key from the layer). */
+export type FeatureLayerPatch = Partial<Record<FeatureName, boolean | null>>
+
 /** The effective value of every switch. */
 export type FeatureSet = Record<FeatureName, boolean>
 
@@ -57,6 +60,19 @@ export function parseFeatureLayer(raw: unknown): FeatureLayer {
     if (typeof value === 'boolean') layer[name] = value
   }
   return layer
+}
+
+/** Apply a partial feature-layer patch onto `base` (`null` deletes the key). */
+export function applyFeatureLayerPatch(base: FeatureLayer, patch: FeatureLayerPatch | null | undefined): FeatureLayer {
+  const next: FeatureLayer = { ...parseFeatureLayer(base) }
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return next
+  for (const name of FEATURE_NAMES) {
+    if (!Object.prototype.hasOwnProperty.call(patch, name)) continue
+    const value = patch[name]
+    if (value === null || value === undefined) delete next[name]
+    else if (typeof value === 'boolean') next[name] = value
+  }
+  return next
 }
 
 const ORDER: Array<Exclude<FeatureSource, 'default'>> = ['global', 'project', 'personal']

@@ -4,24 +4,28 @@ import { is } from '@electron-toolkit/utils'
 import { rendererDevUrl } from '../devEnv'
 import { appIconPath } from '../platform'
 
-let settingsWin: BrowserWindow | null = null
+const settingsWindows = new Map<BrowserWindow | null, BrowserWindow>()
 
 export function createSettingsWindow(parentWin?: BrowserWindow): BrowserWindow {
-  if (settingsWin && !settingsWin.isDestroyed()) {
-    settingsWin.focus()
-    return settingsWin
+  const key = parentWin && !parentWin.isDestroyed() ? parentWin : null
+  const existing = settingsWindows.get(key)
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized?.()) existing.restore?.()
+    existing.focus()
+    return existing
   }
 
+  const title = 'AIDE Settings'
   const win = new BrowserWindow({
     width: 620,
     height: 560,
     minWidth: 480,
     minHeight: 400,
     resizable: true,
-    title: 'AIDE Settings',
+    title,
     icon: appIconPath(join(__dirname, '../..')),
     backgroundColor: '#1e1e1e',
-    parent: parentWin,
+    parent: key ?? undefined,
     modal: false,
     webPreferences: {
       preload: join(__dirname, '../preload/settings.js'),
@@ -32,6 +36,13 @@ export function createSettingsWindow(parentWin?: BrowserWindow): BrowserWindow {
   })
 
   win.setMenuBarVisibility(false)
+
+  win.on('page-title-updated', (event) => {
+    event.preventDefault()
+  })
+  win.webContents.on('did-finish-load', () => {
+    if (!win.isDestroyed()) win.setTitle(title)
+  })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url)
@@ -46,9 +57,11 @@ export function createSettingsWindow(parentWin?: BrowserWindow): BrowserWindow {
     })
   }
 
-  settingsWin = win
+  settingsWindows.set(key, win)
   win.on('closed', () => {
-    settingsWin = null
+    if (settingsWindows.get(key) === win) {
+      settingsWindows.delete(key)
+    }
   })
 
   return win

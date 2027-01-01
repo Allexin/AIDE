@@ -5,24 +5,49 @@ import { existsSync } from 'fs'
 import { getAppState, getDefaultToolId } from '../config/appState'
 import { getAppConfig } from '../config/appConfig'
 import { createPickerWindow } from '../windows/picker'
-import { createAccountManagerWindow } from '../windows/accountManager'
+import {
+  createAccountManagerWindow,
+  getAccountManagerIsolation,
+  getAccountManagerWindow,
+  isAccountManagerWindow
+} from '../windows/accountManager'
 import { createSettingsWindow } from '../windows/settings'
 import { openRemoteConnectWindow } from '../windows/remoteConnect'
 import { openCliToolsWindow } from '../windows/cliTools'
 import { getRunningCount, killAllProcesses } from '../toolbar/processManager'
 import { registerCommand } from './commandRegistry'
 import { getRegisteredTools, getToolById, orderToolsWithDefault } from '../pty/cliTools/registry'
-import { listAccounts, updateAccount as updateStoredAccount, getActiveAccount, setActiveAccount } from '../config/accountStorage'
+import {
+  accountScopeFromIsolation,
+  accountScopeKey,
+  listAccounts,
+  updateAccount as updateStoredAccount,
+  getActiveAccount,
+  setActiveAccount
+} from '../config/accountStorage'
 import { offerRestartAfterAccountChange } from '../pty/registry'
 import { getCommandLineArgumentsHelp } from '../startupArgs'
 import { accountLoadedByUser } from '../accounts/accountSwitch'
 import { accountText } from '../accounts/accountDisplay'
+import { broadcastScopedAccountsChanged } from '../accounts/accountScopeBroadcast'
 import { viewerService } from '../viewer/viewerService'
 import { webViewService } from '../webView/webViewService'
 import { featureEnabled } from '../config/features'
 import { normalizePathForCompare } from '../platform'
-import type { OpenProjectOptions, OpenProjectResult } from '../windows/editor'
-import { runMenuLoadAccount } from './menuTarget'
+import {
+  resolveProjectIsolationContext,
+  type ProjectIsolationContext
+} from '../config/projectIsolation'
+import {
+  getWindowIsolationContext,
+  type OpenProjectOptions,
+  type OpenProjectResult
+} from '../windows/editor'
+import {
+  resolveMenuOriginatingProject,
+  runMenuLoadAccount,
+  runMenuLogoutAccount
+} from './menuTarget'
 import { resolveProjectTrust, type ConfirmedProjectMode } from '../windows/projectTrust'
 
 // Injected by setupMenu — avoids circular dep with windows/editor.ts
@@ -55,6 +80,30 @@ export function isSwitchingProject(): boolean { return switchingProject }
 
 // Stored refs to Edit submenu items for direct .enabled updates (no full rebuild)
 const editMenuItems: MenuItem[] = []
+
+// Account scope key reflected by the currently installed application menu
+let lastMenuAccountScopeKey = 'global'
+
+function resolveMenuIsolation(
+  projectPath: string,
+  win?: BrowserWindow
+): ProjectIsolationContext {
+  return (win ? getWindowIsolationContext(win) : null) ?? resolveProjectIsolationContext(projectPath)
+}
+
+function resolveMenuAccountIsolation(
+  clickWindow?: BrowserWindow | null,
+  focusedWindow?: BrowserWindow | null
+): ProjectIsolationContext | undefined {
+  for (const candidate of [clickWindow, focusedWindow]) {
+    if (!candidate) continue
+    const amIso = getAccountManagerIsolation(candidate)
+    if (amIso) return amIso
+    if (isAccountManagerWindow(candidate)) return undefined
+  }
+  const originating = resolveMenuOriginatingProject(openProjectsRef, clickWindow, focusedWindow)
+  return originating ? resolveMenuIsolation(originating.projectPath, originating.win) : undefined
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -270,8 +319,12 @@ async function handleOpenRecent(projectPath: string): Promise<void> {
  * Auto-save current credentials into the tracked active account before switching.
  * Returns false if the user cancelled due to an identifier mismatch.
  */
-async function autoSaveCurrentCredentials(toolId: string): Promise<boolean> {
-  const activeId = getActiveAccount(toolId)
+async function autoSaveCurrentCredentials(
+  toolId: string,
+  isolationCtx?: ProjectIsolationContext
+): Promise<boolean> {
+  const scope = accountScopeFromIsolation(isolationCtx)
+  const activeId = getActiveAccount(toolId, scope)
   if (!activeId) return true
 
   const t = getToolById(toolId)
@@ -280,12 +333,12 @@ async function autoSaveCurrentCredentials(toolId: string): Promise<boolean> {
   // Capture the revision before reading credentials. If another process
   // rotates this account's token afterwards, our stale snapshot cannot
   // overwrite it.
-  const saved = listAccounts(toolId).find((a) => a.id === activeId)
+  const saved = listAccounts(toolId, scope).find((a) => a.id === activeId)
   if (!saved) return true
 
   const [creds, currentIdentifier] = await Promise.all([
-    t.exportCredentials(),
-    t.getLoginIdentifier()
+    t.exportCredentials(isolationCtx),
+    t.getLoginIdentifier(isolationCtx)
   ])
   if (!creds || !currentIdentifier) return true
 
@@ -302,15 +355,12 @@ async function autoSaveCurrentCredentials(toolId: string): Promise<boolean> {
     if (response === 1) return true  // Skip — proceed without saving
   }
 
-  updateStoredAccount(toolId, activeId, currentIdentifier, creds, saved.revision)
+  updateStoredAccount(toolId, activeId, currentIdentifier, creds, saved.revision, scope)
   return true
 }
 
-function broadcastAccountsChanged(): void {
-  if (!openProjectsRef) return
-  for (const win of openProjectsRef.values()) {
-    if (!win.isDestroyed()) win.webContents.send('accounts:changed')
-  }
+function broadcastAccountsChanged(isolationCtx?: ProjectIsolationContext | null): void {
+  broadcastScopedAccountsChanged(openProjectsRef, isolationCtx, getWindowIsolationContext, getAccountManagerWindow)
 }
 
 function showCommandLineArgumentsHelp(): void {
@@ -329,9 +379,9 @@ function showCommandLineArgumentsHelp(): void {
   }
 }
 
-// ── Full rebuild — call only when menu content changes (Open Recent list) ──────
+// ── Full rebuild — call only when menu content changes (Open Recent / account scope) ──
 
-export function rebuildMenu(): void {
+export function rebuildMenu(focusedOverride?: BrowserWindow | null): void {
   editMenuItems.length = 0
 
   const state = getAppState()
@@ -349,30 +399,42 @@ export function rebuildMenu(): void {
   const win = getEditorWindow()
   const editEnabled = win ? (editorFileOpenMap.get(win) ?? false) : false
 
-  // Build "Load Account" submenu per tool
+  const focusedWindow = focusedOverride ?? BrowserWindow.getFocusedWindow()
+  const menuIsolation = resolveMenuAccountIsolation(null, focusedWindow)
+  const menuScope = accountScopeFromIsolation(menuIsolation)
+  lastMenuAccountScopeKey = accountScopeKey(menuScope)
+
+  // Build "Load Account" submenu per tool for the focused editor's account scope
   const loadAccountSubmenu: Electron.MenuItemConstructorOptions[] = []
   for (const tool of orderToolsWithDefault(getRegisteredTools(), getDefaultToolId())) {
     const cliTool = getToolById(tool.id)
     if (cliTool && !cliTool.hasAccountSystem()) continue
 
-    const accs = listAccounts(tool.id)
+    const accs = listAccounts(tool.id, menuScope)
     const toolSubmenu: Electron.MenuItemConstructorOptions[] = []
 
     // Logout item — clears credentials locally without revoking tokens
     if (cliTool?.clearCredentials) {
       toolSubmenu.push({
         label: 'Logout',
-        click: async (): Promise<void> => {
+        click: async (_menuItem, browserWindow): Promise<void> => {
           try {
-            await cliTool.clearCredentials!()
+            await runMenuLogoutAccount({
+              openProjects: openProjectsRef,
+              clickWindow: browserWindow as BrowserWindow | undefined,
+              focusedWindow: BrowserWindow.getFocusedWindow(),
+              resolveIsolation: resolveMenuIsolation,
+              clearCredentials: (isolationCtx) => cliTool.clearCredentials!(isolationCtx),
+              setActiveAccount: (isolationCtx) =>
+                setActiveAccount(tool.id, null, accountScopeFromIsolation(isolationCtx)),
+              broadcastAccountsChanged: (isolationCtx) => broadcastAccountsChanged(isolationCtx),
+              rebuildMenu: () => rebuildMenu(),
+              offerRestart: (targetWin, isolationCtx) =>
+                offerRestartAfterAccountChange(tool.id, targetWin ?? getEditorWindow(), isolationCtx)
+            })
           } catch (err) {
             dialog.showErrorBox(`${tool.name}: logout failed`, err instanceof Error ? err.message : String(err))
-            return
           }
-          setActiveAccount(tool.id, null)
-          broadcastAccountsChanged()
-          rebuildMenu()
-          await offerRestartAfterAccountChange(tool.id, getEditorWindow())
         }
       })
       toolSubmenu.push({ type: 'separator' })
@@ -387,26 +449,33 @@ export function rebuildMenu(): void {
           click: async (_menuItem, browserWindow): Promise<void> => {
             const t = getToolById(tool.id)
             if (!t?.importCredentials) return
-            const stored = listAccounts(tool.id).find((a) => a.id === acc.id)
-            if (!stored) return
-            let result: { loaded: boolean; targetWin: BrowserWindow | null }
+            let result: { loaded: boolean; targetWin: BrowserWindow | null; isolationCtx?: ProjectIsolationContext }
             try {
               result = await runMenuLoadAccount({
                 openProjects: openProjectsRef,
                 clickWindow: browserWindow as BrowserWindow | undefined,
                 focusedWindow: BrowserWindow.getFocusedWindow(),
-                autoSaveCurrent: () => autoSaveCurrentCredentials(tool.id),
-                importCredentials: (isolationCtx) => t.importCredentials!(stored.credentials, isolationCtx)
+                resolveIsolation: resolveMenuIsolation,
+                hasAccount: (isolationCtx) =>
+                  listAccounts(tool.id, accountScopeFromIsolation(isolationCtx)).some((a) => a.id === acc.id),
+                autoSaveCurrent: (isolationCtx) => autoSaveCurrentCredentials(tool.id, isolationCtx),
+                importCredentials: async (isolationCtx) => {
+                  const stored = listAccounts(tool.id, accountScopeFromIsolation(isolationCtx)).find((a) => a.id === acc.id)
+                  if (!stored) return false
+                  await t.importCredentials!(stored.credentials, isolationCtx)
+                  return true
+                }
               })
             } catch (err) {
               dialog.showErrorBox(accountText(`${tool.name}: loading "${acc.name}" failed`), accountText(err instanceof Error ? err.message : String(err)))
               return
             }
             if (!result.loaded) return
-            setActiveAccount(tool.id, acc.id)
-            accountLoadedByUser(tool.id, acc.id)
-            broadcastAccountsChanged()
-            await offerRestartAfterAccountChange(tool.id, result.targetWin ?? getEditorWindow())
+            const scope = accountScopeFromIsolation(result.isolationCtx)
+            setActiveAccount(tool.id, acc.id, scope)
+            accountLoadedByUser(tool.id, acc.id, result.isolationCtx)
+            broadcastAccountsChanged(result.isolationCtx)
+            await offerRestartAfterAccountChange(tool.id, result.targetWin ?? getEditorWindow(), result.isolationCtx)
           }
         })
       }
@@ -514,9 +583,17 @@ export function rebuildMenu(): void {
         { type: 'separator' },
         {
           label: 'Manage Accounts...',
-          click: (): void => {
-            const parent = getEditorWindow() ?? undefined
-            createAccountManagerWindow(parent)
+          click: (_menuItem, browserWindow): void => {
+            const originating = resolveMenuOriginatingProject(
+              openProjectsRef,
+              browserWindow as BrowserWindow | undefined,
+              BrowserWindow.getFocusedWindow()
+            )
+            const isolationCtx = originating
+              ? resolveMenuIsolation(originating.projectPath, originating.win)
+              : undefined
+            const parent = originating?.win ?? getEditorWindow() ?? undefined
+            createAccountManagerWindow(parent, isolationCtx)
           }
         },
         { type: 'separator' },
@@ -524,8 +601,13 @@ export function rebuildMenu(): void {
         { type: 'separator' },
         {
           label: 'Settings...',
-          click: (): void => {
-            const parent = getEditorWindow() ?? undefined
+          click: (_menuItem, browserWindow): void => {
+            const originating = resolveMenuOriginatingProject(
+              openProjectsRef,
+              browserWindow as BrowserWindow | undefined,
+              BrowserWindow.getFocusedWindow()
+            )
+            const parent = originating?.win ?? getEditorWindow() ?? undefined
             createSettingsWindow(parent)
           }
         }
@@ -556,6 +638,16 @@ export function rebuildMenu(): void {
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
+
+export function rebuildMenuIfAccountScopeChanged(
+  isolationCtx?: ProjectIsolationContext | null,
+  focusedWin?: BrowserWindow | null
+): boolean {
+  const nextKey = accountScopeKey(accountScopeFromIsolation(isolationCtx))
+  if (nextKey === lastMenuAccountScopeKey) return false
+  rebuildMenu(focusedWin)
+  return true
+}
 
 export function setEditorFileOpen(win: BrowserWindow, hasFile: boolean): void {
   editorFileOpenMap.set(win, hasFile)

@@ -598,28 +598,28 @@ interface SessionsConfig {
 
 interface SettingsAPI {
   getEditorConfig: () => Promise<{ swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize: number }>
-  saveEditorConfig: (config: { swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize: number }) => Promise<void>
+  saveEditorConfig: (config: Partial<{ swapPanelsOnFocus: boolean; saveMode: EditorSaveMode; fontSize: number }>) => Promise<void>
   getTerminalConfig: () => Promise<{ fontSize: number }>
-  saveTerminalConfig: (config: { fontSize: number }) => Promise<void>
+  saveTerminalConfig: (config: Partial<{ fontSize: number }>) => Promise<void>
   getReasoningConfig: () => Promise<{ showPanel: boolean }>
-  saveReasoningConfig: (config: { showPanel: boolean }) => Promise<void>
+  saveReasoningConfig: (config: Partial<{ showPanel: boolean }>) => Promise<void>
   getPrivacyConfig: () => Promise<{ maskEmails: boolean; viewerPagesStayInProject: boolean; viewerPagesNetwork: boolean }>
-  savePrivacyConfig: (config: { maskEmails: boolean; viewerPagesStayInProject: boolean; viewerPagesNetwork: boolean }) => Promise<void>
+  savePrivacyConfig: (config: Partial<{ maskEmails: boolean; viewerPagesStayInProject: boolean; viewerPagesNetwork: boolean }>) => Promise<void>
   getWorkInstruction: () => Promise<{ aide: string; override: string | null }>
   saveWorkInstruction: (override: string | null) => Promise<void>
   getToolSettings: () => Promise<Array<{ toolId: string; name: string; fields: SettingsField[]; values: Record<string, unknown> }>>
   updateToolSettings: (toolId: string, values: Record<string, unknown>) => Promise<void>
-  getAccountTools: () => Promise<Array<{ id: string; name: string; hasAccount: boolean }>>
+  getAccountTools: () => Promise<Array<{ id: string; name: string; hasAccountSystem: boolean; hasLoginIdentifier: boolean; unsupportedReason: string | null }>>
   getLoginIdentifier: (toolId: string) => Promise<string | null>
   resizeWindow: (height: number) => void
   getUpdatesConfig: () => Promise<{ notifyFrequency: 'never' | 'daily' | 'weekly' | 'monthly' }>
-  saveUpdatesConfig: (config: { notifyFrequency: 'never' | 'daily' | 'weekly' | 'monthly' }) => Promise<void>
+  saveUpdatesConfig: (config: Partial<{ notifyFrequency: 'never' | 'daily' | 'weekly' | 'monthly' }>) => Promise<void>
   getSkillsConfig: () => Promise<import('../../shared/skillsTypes').SkillsConfig>
-  saveSkillsConfig: (config: import('../../shared/skillsTypes').SkillsConfig) => Promise<void>
+  saveSkillsConfig: (config: Partial<import('../../shared/skillsTypes').SkillsConfig>) => Promise<void>
   getSessionsConfig: () => Promise<SessionsConfig>
-  saveSessionsConfig: (config: SessionsConfig) => Promise<void>
+  saveSessionsConfig: (config: Partial<SessionsConfig>) => Promise<void>
   getRemoteConfig: () => Promise<RemoteConfig>
-  saveRemoteConfig: (config: RemoteConfig) => Promise<void>
+  saveRemoteConfig: (config: Partial<RemoteConfig>) => Promise<void>
   listRemotePeers: () => Promise<import('../../shared/remotePeers').RemotePeersListResult>
   pairRemotePeer: (input: import('../../shared/remotePeers').RemotePeerPairInput) => Promise<import('../../shared/remotePeers').RemotePeerPairResult>
   removeOutboundPeer: (id: string) => Promise<import('../../shared/remotePeers').RemotePeerActionResult>
@@ -628,7 +628,11 @@ interface SettingsAPI {
   getActivatedTools: () => Promise<import('../../shared/cliToolSelection').CliToolOptionItem[]>
   askAiAboutRemote: (toolId: string) => Promise<void>
   getFeatures: () => Promise<import('../../shared/features').FeatureSettings>
-  saveFeatures: (global: import('../../shared/features').FeatureLayer, personal: import('../../shared/features').FeatureLayer | null) => Promise<string | null>
+  saveFeatures: (
+    global: import('../../shared/features').FeatureLayerPatch,
+    personal: import('../../shared/features').FeatureLayerPatch | null,
+    options?: { patch?: boolean }
+  ) => Promise<string | null>
 }
 
 interface SettingsField {

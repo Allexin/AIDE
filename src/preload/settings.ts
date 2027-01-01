@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { SettingsField } from '../shared/settingsTypes'
-import type { FeatureLayer } from '../shared/features'
+import type { FeatureLayer, FeatureLayerPatch } from '../shared/features'
 import type { SkillsConfig } from '../shared/skillsTypes'
 import type {
   RemoteInboundPeerInfo,
@@ -50,7 +50,9 @@ export interface ToolSettingsEntry {
 export interface AccountToolEntry {
   id: string
   name: string
-  hasAccount: boolean
+  hasAccountSystem: boolean
+  hasLoginIdentifier: boolean
+  unsupportedReason: string | null
 }
 
 export interface PrivacyConfig {
@@ -96,13 +98,13 @@ export interface WorkInstruction {
 
 export interface SettingsAPI {
   getEditorConfig: () => Promise<EditorSettingsConfig>
-  saveEditorConfig: (config: EditorSettingsConfig) => Promise<void>
+  saveEditorConfig: (config: Partial<EditorSettingsConfig>) => Promise<void>
   getTerminalConfig: () => Promise<TerminalSettingsConfig>
-  saveTerminalConfig: (config: TerminalSettingsConfig) => Promise<void>
+  saveTerminalConfig: (config: Partial<TerminalSettingsConfig>) => Promise<void>
   getReasoningConfig: () => Promise<ReasoningConfig>
-  saveReasoningConfig: (config: ReasoningConfig) => Promise<void>
+  saveReasoningConfig: (config: Partial<ReasoningConfig>) => Promise<void>
   getPrivacyConfig: () => Promise<PrivacyConfig>
-  savePrivacyConfig: (config: PrivacyConfig) => Promise<void>
+  savePrivacyConfig: (config: Partial<PrivacyConfig>) => Promise<void>
   getWorkInstruction: () => Promise<WorkInstruction>
   saveWorkInstruction: (override: string | null) => Promise<void>
   getToolSettings: () => Promise<ToolSettingsEntry[]>
@@ -111,13 +113,13 @@ export interface SettingsAPI {
   getLoginIdentifier: (toolId: string) => Promise<string | null>
   resizeWindow: (height: number) => void
   getUpdatesConfig: () => Promise<UpdatesConfig>
-  saveUpdatesConfig: (config: UpdatesConfig) => Promise<void>
+  saveUpdatesConfig: (config: Partial<UpdatesConfig>) => Promise<void>
   getSkillsConfig: () => Promise<SkillsConfig>
-  saveSkillsConfig: (config: SkillsConfig) => Promise<void>
+  saveSkillsConfig: (config: Partial<SkillsConfig>) => Promise<void>
   getSessionsConfig: () => Promise<SessionsConfig>
-  saveSessionsConfig: (config: SessionsConfig) => Promise<void>
+  saveSessionsConfig: (config: Partial<SessionsConfig>) => Promise<void>
   getRemoteConfig: () => Promise<RemoteConfig>
-  saveRemoteConfig: (config: RemoteConfig) => Promise<void>
+  saveRemoteConfig: (config: Partial<RemoteConfig>) => Promise<void>
   listRemotePeers: () => Promise<RemotePeersListResult>
   pairRemotePeer: (input: RemotePeerPairInput) => Promise<RemotePeerPairResult>
   removeOutboundPeer: (id: string) => Promise<RemotePeerActionResult>
@@ -127,7 +129,7 @@ export interface SettingsAPI {
   askAiAboutRemote: (toolId: string) => Promise<void>
   getFeatures: () => Promise<FeatureSettings>
   /** Null when saved; the reason when refused (nothing is written then). */
-  saveFeatures: (global: FeatureLayer, personal: FeatureLayer | null) => Promise<string | null>
+  saveFeatures: (global: FeatureLayerPatch, personal: FeatureLayerPatch | null, options?: { patch?: boolean }) => Promise<string | null>
 }
 
 const settingsApi: SettingsAPI = {
@@ -162,7 +164,7 @@ const settingsApi: SettingsAPI = {
   getActivatedTools: () => ipcRenderer.invoke('settings:get-activated-tools'),
   askAiAboutRemote: (toolId) => ipcRenderer.invoke('settings:ask-ai-remote', toolId),
   getFeatures: () => ipcRenderer.invoke('settings:get-features'),
-  saveFeatures: (global, personal) => ipcRenderer.invoke('settings:save-features', global, personal)
+  saveFeatures: (global, personal, options) => ipcRenderer.invoke('settings:save-features', global, personal, options)
 }
 
 contextBridge.exposeInMainWorld('settingsApi', settingsApi)

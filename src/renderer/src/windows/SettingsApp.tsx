@@ -5,6 +5,12 @@ import { maskEmails } from '../../../shared/emailMask'
 import { FEATURE_LABEL, FEATURE_NAMES, describeFeatureValue, resolveFeature, withFeatureChoice, type FeatureName, type FeatureSettings } from '../../../shared/features'
 import { isValidRemotePeerPin, type RemoteInboundPeerInfo, type RemoteOutboundPeerInfo } from '../../../shared/remotePeers'
 import { DEFAULT_STALE_DAYS, MAX_STALE_DAYS, parseStaleDaysInput } from '../components/layout/staleSkillsLogic'
+import { loadSettingsAccountIdentifiers, type SettingsAccountTool } from '../../../shared/settingsAccounts'
+import {
+  cloneSettingsValue,
+  createSettingsSaveController,
+  type SettingsSaveController
+} from '../../../shared/settingsMerge'
 import {
   CLI_FONT_SCALE_KEY,
   DEFAULT_CLI_FONT_SCALE,
@@ -77,11 +83,7 @@ interface ToolSettingsEntry {
   values: Record<string, unknown>
 }
 
-interface AccountToolEntry {
-  id: string
-  name: string
-  hasAccount: boolean
-}
+type AccountToolEntry = SettingsAccountTool
 
 type TabId = 'general' | 'features' | 'cli' | 'remote'
 
@@ -773,29 +775,59 @@ export default function SettingsApp(): React.ReactElement {
   const [features, setFeatures] = useState<FeatureSettings | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const saveControllerRef = useRef<SettingsSaveController | null>(null)
+  if (!saveControllerRef.current) {
+    saveControllerRef.current = createSettingsSaveController()
+  }
 
   useEffect(() => {
+    const controller = saveControllerRef.current!
     window.settingsApi.getEditorConfig().then((cfg) => {
       const fontSize = sanitizeFontSize(cfg.fontSize, DEFAULT_EDITOR_FONT_SIZE)
-      setEditorSettings({ ...cfg, fontSize })
+      const normalized = { ...cfg, fontSize }
+      controller.setBaselineSection('editor', normalized)
+      setEditorSettings(normalized)
       setEditorFontSizeInput(String(fontSize))
     })
     window.settingsApi.getTerminalConfig().then((cfg) => {
       const fontSize = sanitizeFontSize(cfg.fontSize, DEFAULT_TERMINAL_FONT_SIZE)
-      setTerminalSettings({ fontSize })
+      const normalized = { fontSize }
+      controller.setBaselineSection('terminal', normalized)
+      setTerminalSettings(normalized)
       setTerminalFontSizeInput(String(fontSize))
     })
-    window.settingsApi.getReasoningConfig().then(setReasoning)
-    window.settingsApi.getPrivacyConfig().then(setPrivacy)
-    window.settingsApi.getWorkInstruction().then(setWorkInstruction)
-    window.settingsApi.getFeatures().then(setFeatures)
-    window.settingsApi.getUpdatesConfig().then(setUpdates)
+    window.settingsApi.getReasoningConfig().then((cfg) => {
+      controller.setBaselineSection('reasoning', cfg)
+      setReasoning(cfg)
+    })
+    window.settingsApi.getPrivacyConfig().then((cfg) => {
+      controller.setBaselineSection('privacy', cfg)
+      setPrivacy(cfg)
+    })
+    window.settingsApi.getWorkInstruction().then((wi) => {
+      controller.setBaselineSection('workInstructionOverride', wi.override)
+      setWorkInstruction(wi)
+    })
+    window.settingsApi.getFeatures().then((f) => {
+      controller.setBaselineSection('features', f)
+      setFeatures(f)
+    })
+    window.settingsApi.getUpdatesConfig().then((cfg) => {
+      controller.setBaselineSection('updates', cfg)
+      setUpdates(cfg)
+    })
     window.settingsApi.getSkillsConfig().then((cfg) => {
+      controller.setBaselineSection('skills', cfg)
       setSkills(cfg)
       setStaleDaysInput(String(cfg.staleDays))
     })
-    window.settingsApi.getSessionsConfig().then(setSessions)
+    window.settingsApi.getSessionsConfig().then((cfg) => {
+      controller.setBaselineSection('sessions', cfg)
+      setSessions(cfg)
+    })
     window.settingsApi.getRemoteConfig().then((cfg) => {
+      controller.setBaselineSection('remote', cfg)
       setRemote(cfg)
       setInitialRemoteEnabled(cfg.enabled)
     })
@@ -804,72 +836,92 @@ export default function SettingsApp(): React.ReactElement {
       const firstEnabled = tools.find((t) => !t.disabledInProject)
       setSelectedToolId(firstEnabled?.id ?? '')
     })
-    window.settingsApi.getToolSettings().then(setToolSettings)
-    window.settingsApi.getAccountTools().then(async (tools) => {
-      setAccountTools(tools)
-      const ids: Record<string, string | null> = {}
-      for (const t of tools) {
-        if (t.hasAccount) {
-          ids[t.id] = await window.settingsApi.getLoginIdentifier(t.id)
-        }
-      }
-      setAccountIdentifiers(ids)
+    window.settingsApi.getToolSettings().then((entries) => {
+      controller.setBaselineSection(
+        'toolSettings',
+        entries.map((e) => ({
+          toolId: e.toolId,
+          values: cloneSettingsValue(e.values)
+        }))
+      )
+      setToolSettings(entries)
     })
+    const refreshAccounts = async (): Promise<void> => {
+      const tools = await window.settingsApi.getAccountTools()
+      setAccountTools(tools)
+      const ids = await loadSettingsAccountIdentifiers(tools, (toolId) =>
+        window.settingsApi.getLoginIdentifier(toolId)
+      )
+      setAccountIdentifiers(ids)
+    }
+    void refreshAccounts()
+    const onFocus = (): void => {
+      void refreshAccounts()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [])
 
   const handleSave = async (): Promise<void> => {
-    const nextEditor: EditorSettingsConfig = {
-      ...editorSettings,
-      fontSize: parseFontSizeInput(editorFontSizeInput, editorSettings.fontSize)
-    }
-    setEditorSettings(nextEditor)
-    setEditorFontSizeInput(String(nextEditor.fontSize))
-
-    const nextTerminal: TerminalSettingsConfig = {
-      fontSize: parseFontSizeInput(terminalFontSizeInput, terminalSettings.fontSize)
-    }
-    setTerminalSettings(nextTerminal)
-    setTerminalFontSizeInput(String(nextTerminal.fontSize))
-
-    const nextSkills: SkillsConfig = {
-      staleDays: parseStaleDaysInput(staleDaysInput, skills.staleDays)
-    }
-    setSkills(nextSkills)
-    setStaleDaysInput(String(nextSkills.staleDays))
-
-    const nextToolSettings = toolSettings.map((entry) => {
-      if (!entry.fields.some((f) => f.key === CLI_FONT_SCALE_KEY)) return entry
-      return {
-        ...entry,
-        values: {
-          ...entry.values,
-          [CLI_FONT_SCALE_KEY]: sanitizeFontScale(entry.values[CLI_FONT_SCALE_KEY], DEFAULT_CLI_FONT_SCALE)
-        }
+    const controller = saveControllerRef.current!
+    if (controller.isSaving) return
+    setSaving(true)
+    try {
+      const nextEditor: EditorSettingsConfig = {
+        ...editorSettings,
+        fontSize: parseFontSizeInput(editorFontSizeInput, editorSettings.fontSize)
       }
-    })
-    setToolSettings(nextToolSettings)
+      setEditorSettings(nextEditor)
+      setEditorFontSizeInput(String(nextEditor.fontSize))
 
-    const saves: Promise<void>[] = [
-      window.settingsApi.saveEditorConfig(nextEditor),
-      window.settingsApi.saveTerminalConfig(nextTerminal),
-      window.settingsApi.saveReasoningConfig(reasoning),
-      window.settingsApi.savePrivacyConfig(privacy),
-      window.settingsApi.saveWorkInstruction(workInstruction.override),
-      window.settingsApi.saveUpdatesConfig(updates),
-      window.settingsApi.saveSkillsConfig(nextSkills),
-      window.settingsApi.saveSessionsConfig(sessions),
-      window.settingsApi.saveRemoteConfig(remote)
-    ]
-    for (const entry of nextToolSettings) {
-      saves.push(window.settingsApi.updateToolSettings(entry.toolId, entry.values))
+      const nextTerminal: TerminalSettingsConfig = {
+        fontSize: parseFontSizeInput(terminalFontSizeInput, terminalSettings.fontSize)
+      }
+      setTerminalSettings(nextTerminal)
+      setTerminalFontSizeInput(String(nextTerminal.fontSize))
+
+      const nextSkills: SkillsConfig = {
+        staleDays: parseStaleDaysInput(staleDaysInput, skills.staleDays)
+      }
+      setSkills(nextSkills)
+      setStaleDaysInput(String(nextSkills.staleDays))
+
+      const nextToolSettings = toolSettings.map((entry) => {
+        if (!entry.fields.some((f) => f.key === CLI_FONT_SCALE_KEY)) return entry
+        return {
+          ...entry,
+          values: {
+            ...entry.values,
+            [CLI_FONT_SCALE_KEY]: sanitizeFontScale(entry.values[CLI_FONT_SCALE_KEY], DEFAULT_CLI_FONT_SCALE)
+          }
+        }
+      })
+      setToolSettings(nextToolSettings)
+
+      // Advance only the baseline for committed patches — never overwrite live form
+      // state so edits made while an async save is pending stay intact and dirty.
+      const result = await controller.save(window.settingsApi, {
+        editor: nextEditor,
+        terminal: nextTerminal,
+        reasoning,
+        privacy,
+        workInstructionOverride: workInstruction.override,
+        updates,
+        skills: nextSkills,
+        sessions,
+        remote,
+        toolSettings: nextToolSettings.map((entry) => ({ toolId: entry.toolId, values: entry.values })),
+        features
+      })
+      if (!result) return
+
+      setSaveError(result.refusal)
+      if (result.refusal) return
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
+    } finally {
+      setSaving(false)
     }
-    // The switches are refused as a whole when one would go off where it is busy (a run, the plan autopilot).
-    const featureError = features ? window.settingsApi.saveFeatures(features.global, features.project?.personal ?? null) : Promise.resolve(null)
-    const [refusal] = await Promise.all([featureError, ...saves])
-    setSaveError(refusal)
-    if (refusal) return
-    setSaved(true)
-    setTimeout(() => setSaved(false), 2000)
   }
 
   const handleAskAiRemote = (): void => {
@@ -1382,6 +1434,7 @@ export default function SettingsApp(): React.ReactElement {
       <div style={{ flexShrink: 0, padding: '10px 20px', borderTop: '1px solid #2a2a2a', display: 'flex', alignItems: 'center', gap: 12 }}>
         <button
           onClick={handleSave}
+          disabled={saving}
           style={{
             padding: '6px 20px',
             background: '#0e639c',
@@ -1389,10 +1442,11 @@ export default function SettingsApp(): React.ReactElement {
             borderRadius: 3,
             color: '#fff',
             fontSize: 13,
-            cursor: 'pointer'
+            cursor: saving ? 'default' : 'pointer',
+            opacity: saving ? 0.6 : 1
           }}
         >
-          Save
+          {saving ? 'Saving...' : 'Save'}
         </button>
         {saved && <span style={{ color: '#4ec9b0', fontSize: 12 }}>Saved</span>}
         {saveError && <span style={{ color: '#f48771', fontSize: 12 }}>Feature switches not saved: {saveError}</span>}

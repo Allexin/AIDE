@@ -59,9 +59,10 @@ export interface MenuLoadAccountParams<W extends MenuWindowLike> {
   openProjects: ReadonlyMap<string, W> | null
   clickWindow?: MenuWindowLike | null
   focusedWindow?: MenuWindowLike | null
-  autoSaveCurrent: () => Promise<boolean>
-  importCredentials: (isolation?: ProjectIsolationContext) => Promise<void>
-  resolveIsolation?: (projectPath: string) => ProjectIsolationContext
+  hasAccount?: (isolation?: ProjectIsolationContext) => boolean
+  autoSaveCurrent: (isolation?: ProjectIsolationContext) => Promise<boolean>
+  importCredentials: (isolation?: ProjectIsolationContext) => Promise<boolean | void>
+  resolveIsolation?: (projectPath: string, win?: W) => ProjectIsolationContext
 }
 
 /**
@@ -78,13 +79,59 @@ export async function runMenuLoadAccount<W extends MenuWindowLike>(
     params.focusedWindow
   )
   const resolveIso = params.resolveIsolation ?? resolveProjectIsolationContext
-  const isolationCtx = originating ? resolveIso(originating.projectPath) : undefined
+  const isolationCtx = originating ? resolveIso(originating.projectPath, originating.win) : undefined
+  const targetWin = originating?.win ?? null
 
-  const proceed = await params.autoSaveCurrent()
-  if (!proceed) {
-    return { loaded: false, targetWin: originating?.win ?? null, isolationCtx }
+  if (params.hasAccount && !params.hasAccount(isolationCtx)) {
+    return { loaded: false, targetWin, isolationCtx }
   }
 
-  await params.importCredentials(isolationCtx)
-  return { loaded: true, targetWin: originating?.win ?? null, isolationCtx }
+  const proceed = await params.autoSaveCurrent(isolationCtx)
+  if (!proceed) {
+    return { loaded: false, targetWin, isolationCtx }
+  }
+
+  const imported = await params.importCredentials(isolationCtx)
+  if (imported === false) {
+    return { loaded: false, targetWin, isolationCtx }
+  }
+  return { loaded: true, targetWin, isolationCtx }
+}
+
+export interface MenuLogoutAccountParams<W extends MenuWindowLike> {
+  openProjects: ReadonlyMap<string, W> | null
+  clickWindow?: MenuWindowLike | null
+  focusedWindow?: MenuWindowLike | null
+  clearCredentials: (isolation?: ProjectIsolationContext) => Promise<void>
+  setActiveAccount?: (isolation?: ProjectIsolationContext) => void
+  broadcastAccountsChanged?: (isolation?: ProjectIsolationContext) => void
+  rebuildMenu?: () => void
+  offerRestart?: (targetWin: W | null, isolation?: ProjectIsolationContext) => Promise<void>
+  resolveIsolation?: (projectPath: string, win?: W) => ProjectIsolationContext
+}
+
+/**
+ * Execute the "Logout" menu flow, capturing the originating editor window
+ * and its ProjectIsolationContext synchronously BEFORE clearing credentials
+ * or prompting to restart sessions (which can shift focus between windows).
+ */
+export async function runMenuLogoutAccount<W extends MenuWindowLike>(
+  params: MenuLogoutAccountParams<W>
+): Promise<{ targetWin: W | null; isolationCtx?: ProjectIsolationContext }> {
+  const originating = resolveMenuOriginatingProject(
+    params.openProjects,
+    params.clickWindow,
+    params.focusedWindow
+  )
+  const resolveIso = params.resolveIsolation ?? resolveProjectIsolationContext
+  const isolationCtx = originating ? resolveIso(originating.projectPath, originating.win) : undefined
+  const targetWin = originating?.win ?? null
+
+  await params.clearCredentials(isolationCtx)
+  params.setActiveAccount?.(isolationCtx)
+  params.broadcastAccountsChanged?.(isolationCtx)
+  params.rebuildMenu?.()
+  await params.offerRestart?.(targetWin, isolationCtx)
+
+  return { targetWin, isolationCtx }
 }

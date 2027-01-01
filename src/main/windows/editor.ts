@@ -25,7 +25,8 @@ import { ThinkingWatcher } from '../thinking/thinkingWatcher'
 import { thinkingRegistry } from '../thinking/thinkingRegistry'
 import { getRunningCount, killAllProcesses, detachAllProcesses, disposeProcessManager } from '../toolbar/processManager'
 import { startToolbarWatcher } from '../toolbar/toolbarWatcher'
-import { rebuildMenu, removeEditorWindow } from '../menu'
+import { rebuildMenu, rebuildMenuIfAccountScopeChanged, removeEditorWindow } from '../menu'
+import { closeProjectAccountManagerWindow } from './accountManager'
 import type { StartupTerminalOptions } from '../pty/ptyManager'
 import { getProjectUserPath } from '../config/projectUserData'
 import { attachPipelineProject } from '../pipeline'
@@ -199,6 +200,12 @@ export async function openProjectAndTrack(
     }
   })
 
+  // Rebuild application menu whenever focus moves between different account scopes
+  editorWin.on('focus', () => {
+    const liveIsolation = getWindowIsolationContext(editorWin) ?? isolationCtx
+    rebuildMenuIfAccountScopeChanged(liveIsolation, editorWin)
+  })
+
 
   // Intercept close to check for running toolbar processes
   // Unsent comments in the file viewer are asked about first (docs/file-viewer-spec.md).
@@ -250,6 +257,7 @@ export async function openProjectAndTrack(
   })
 
   editorWin.on('closed', () => {
+    const liveIsolation = getWindowIsolationContext(editorWin) ?? isolationCtx
     detachPipeline()
     viewerService.detachProject(projectPath)
     webViewService.detachProject(projectPath)
@@ -273,13 +281,14 @@ export async function openProjectAndTrack(
         {
           tabs: toSave
         },
-        isolationCtx
+        liveIsolation
       )
     }
-    if (isolated && isolationCtx.sessionMetaCachePath) {
-      disposeSessionMetaCache(isolationCtx.sessionMetaCachePath)
+    if (liveIsolation.isolated && liveIsolation.sessionMetaCachePath) {
+      disposeSessionMetaCache(liveIsolation.sessionMetaCachePath)
     }
-    if (isolated) {
+    if (liveIsolation.isolated) {
+      closeProjectAccountManagerWindow(projectPath)
       closeProjectAccountStorage(projectPath)
     }
 
@@ -296,7 +305,8 @@ export async function openProjectAndTrack(
     openProjects.delete(projectPath)
     onProjectsChanged?.()
     removeEditorWindow(editorWin)
-    if (isolated) {
+    if (liveIsolation.isolated) {
+      rebuildMenu()
       unregisterIsolatedDiagnosticPath(projectPath)
     }
   })
