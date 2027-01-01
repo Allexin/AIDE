@@ -288,6 +288,7 @@ describe('opencode headless adapter', () => {
     const initDb = (dbPath: string): import('better-sqlite3').Database => {
       mkdirSync(join(dbPath, '..'), { recursive: true })
       const db = new Database(dbPath)
+      db.exec('PRAGMA synchronous = OFF')
       db.exec(`
         CREATE TABLE session_v2 (
           id TEXT PRIMARY KEY,
@@ -323,9 +324,9 @@ describe('opencode headless adapter', () => {
     const hostConfigPath = join(tempDir(), 'host-opencode.json')
     writeFileSync(hostConfigPath, JSON.stringify({ model: 'host/wrong-model', mcp: { hostMcp: { type: 'local', command: ['x'] } } }))
     const hostDb = initDb(join(hostDataDir, 'opencode.db'))
-    const now = Date.now()
+    const futureTs = Date.now() + 60_000
     hostDb.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-      'hm1', SID, 'assistant', 1, now + 1000, now + 1000,
+      'hm1', SID, 'assistant', 1, futureTs, futureTs,
       JSON.stringify({
         cost: 99.99,
         model: { providerID: 'host', id: 'sneaky-model' },
@@ -338,7 +339,7 @@ describe('opencode headless adapter', () => {
     const isoDbPath = join(isoCtx.xdgDataHome, 'opencode', 'opencode.db')
     const isoDb = initDb(isoDbPath)
     isoDb.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-      'im1', SID, 'assistant', 1, now + 1000, now + 1000,
+      'im1', SID, 'assistant', 1, futureTs, futureTs,
       JSON.stringify({
         cost: 0.042,
         model: { providerID: 'deepseek', id: 'chat' }
@@ -374,8 +375,9 @@ describe('opencode headless adapter', () => {
 
       // Now record a rate-limit retry in the isolated DB -> 3 empty step_start events trigger limit classification from isolated DB
       const isoDb2 = new Database(isoDbPath)
+      isoDb2.exec('PRAGMA synchronous = OFF')
       isoDb2.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-        'im2', SID, 'assistant', 2, now + 2000, now + 2000,
+        'im2', SID, 'assistant', 2, futureTs + 1000, futureTs + 1000,
         JSON.stringify({
           retry: { attempt: 4, error: { type: 'provider.rate-limit', message: 'Isolated 429', retryAfterMs: 120_000 } }
         })

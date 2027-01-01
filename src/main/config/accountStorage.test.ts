@@ -141,9 +141,12 @@ describe('accountScopeFromIsolation and accountScopeKey', () => {
   })
 
   it('maps isolated contexts to a normalized project scope key', () => {
-    const isoA = resolveProjectIsolationContext('E:\\Work\\Alpha\\', { isolated: true })
-    const isoASlash = resolveProjectIsolationContext('E:/Work/Alpha', { isolated: true })
-    const isoB = resolveProjectIsolationContext('E:\\Work\\Beta', { isolated: true })
+    const pathA = process.platform === 'win32' ? 'E:\\Work\\Alpha\\' : '/work/Alpha/'
+    const pathASlash = process.platform === 'win32' ? 'E:/Work/Alpha' : '/work/Alpha'
+    const pathB = process.platform === 'win32' ? 'E:\\Work\\Beta' : '/work/Beta'
+    const isoA = resolveProjectIsolationContext(pathA, { isolated: true })
+    const isoASlash = resolveProjectIsolationContext(pathASlash, { isolated: true })
+    const isoB = resolveProjectIsolationContext(pathB, { isolated: true })
 
     expect(accountScopeFromIsolation(isoA)).toBe(isoA)
     expect(accountScopeKey(isoA)).toBe(accountScopeKey(isoASlash))

@@ -90,12 +90,16 @@ afterEach(() => {
 
 describe('ptyMatchesAccountScope', () => {
   it('matches standard windows for global/standard scopes and only the exact isolated project for isolated scopes', () => {
+    const isoAPath = process.platform === 'win32' ? 'E:\\Work\\IsoA' : '/work/IsoA'
+    const isoAAltPath = process.platform === 'win32' ? 'E:/Work/IsoA/' : '/work/IsoA/'
+    const isoBPath = process.platform === 'win32' ? 'E:\\Work\\IsoB' : '/work/IsoB'
+
     const std = makeFakePtyManager({ projectPath: '/work/std', isolated: false, tabCount: 1 })
-    const isoA = makeFakePtyManager({ projectPath: 'E:\\Work\\IsoA', isolated: true, tabCount: 1 })
-    const isoB = makeFakePtyManager({ projectPath: 'E:\\Work\\IsoB', isolated: true, tabCount: 1 })
+    const isoA = makeFakePtyManager({ projectPath: isoAPath, isolated: true, tabCount: 1 })
+    const isoB = makeFakePtyManager({ projectPath: isoBPath, isolated: true, tabCount: 1 })
 
     const stdCtx = resolveProjectIsolationContext('/work/std', { isolated: false })
-    const isoACtx = resolveProjectIsolationContext('E:/Work/IsoA/', { isolated: true })
+    const isoACtx = resolveProjectIsolationContext(isoAAltPath, { isolated: true })
 
     expect(ptyMatchesAccountScope(std.mgr)).toBe(true)
     expect(ptyMatchesAccountScope(std.mgr, null)).toBe(true)
@@ -142,15 +146,19 @@ describe('offerRestartAfterAccountChange', () => {
   })
 
   it('isolated account change counts and restarts only tabs in that specific isolated project', async () => {
+    const isoAPath = process.platform === 'win32' ? 'E:\\Work\\IsoA' : '/work/IsoA'
+    const isoAAltPath = process.platform === 'win32' ? 'E:/Work/IsoA/' : '/work/IsoA/'
+    const isoBPath = process.platform === 'win32' ? 'E:\\Work\\IsoB' : '/work/IsoB'
+
     const std = makeFakePtyManager({ projectPath: '/work/std', isolated: false, tabCount: 3 })
-    const isoA = makeFakePtyManager({ projectPath: 'E:\\Work\\IsoA', isolated: true, tabCount: 2 })
-    const isoB = makeFakePtyManager({ projectPath: 'E:\\Work\\IsoB', isolated: true, tabCount: 4 })
+    const isoA = makeFakePtyManager({ projectPath: isoAPath, isolated: true, tabCount: 2 })
+    const isoB = makeFakePtyManager({ projectPath: isoBPath, isolated: true, tabCount: 4 })
 
     ptyRegistry.set(makeWindow(), std.mgr)
     ptyRegistry.set(makeWindow(), isoA.mgr)
     ptyRegistry.set(makeWindow(), isoB.mgr)
 
-    const isoACtx = resolveProjectIsolationContext('E:/Work/IsoA/', { isolated: true })
+    const isoACtx = resolveProjectIsolationContext(isoAAltPath, { isolated: true })
     await offerRestartAfterAccountChange('claude-code', null, isoACtx)
 
     expect(hoisted.showMessageBox).toHaveBeenCalledTimes(1)
