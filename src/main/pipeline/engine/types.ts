@@ -14,7 +14,7 @@ import type { LessonsSnapshot } from '../../../shared/pipelineMemory'
 
 export type RunStatus = 'running' | 'pausing' | 'paused' | 'waiting' | 'stopped' | 'finished' | 'failed'
 
-export type Outcome = 'ok' | 'fail'
+export type Outcome = 'ok' | 'warn' | 'fail'
 
 export interface NodeVisit {
   node: string

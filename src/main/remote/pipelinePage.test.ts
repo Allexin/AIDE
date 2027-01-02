@@ -167,4 +167,16 @@ describe('makePipelineHtml', () => {
     expect(script).toContain("planControl('activate', { planId: p.id })")
     expect(script).toContain("if (active.status === 'idle' && (active.state === 'approved' || active.state === 'draft'))")
   })
+
+  it('renders amber warn triangle/chips and distinguishes step/gate escalations from failure escalations', () => {
+    const html = makePipelineHtml(4100, 'proj', 'Project')
+    const script = inlineScripts(html)[0]
+    expect(html).toContain('.chip.warn { color: #f0c674; }')
+    expect(html).toContain('.esc-card.warn')
+    expect(html).toContain('.row.leaf.waiting.warn { border-left-color: #f0c674; }')
+    expect(script).toContain("warn: '⚠'")
+    expect(script).toContain("warn: '#f0c674'")
+    expect(script).toContain("function isWarnEscalation(kind) { return kind === 'step' || kind === 'gate' }")
+    expect(script).toContain("v.outcome === 'warn' ? ' warn'")
+  })
 })

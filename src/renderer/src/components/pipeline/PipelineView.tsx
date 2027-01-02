@@ -29,6 +29,29 @@ const STATUS_COLOR: Record<PipelineRunStatus, string> = {
   running: '#4ec9b0', pausing: '#dcdcaa', paused: '#dcdcaa', waiting: '#f48771', stopped: '#dcdcaa', finished: '#4ec9b0', failed: '#f48771'
 }
 
+/** `step` and `gate` escalations ask for clarification/approval (amber); `engine` and `limit` signal failures (red). */
+function isWarnEscalation(kind: PipelineEscalation['kind'] | undefined): boolean {
+  return kind === 'step' || kind === 'gate'
+}
+
+function pendingEscalationOf(state: PipelineRunState): PipelineEscalation | null {
+  return state.escalations.find((e) => e.answer === null) ?? null
+}
+
+function runStatusColor(state: PipelineRunState): string {
+  if (state.status === 'waiting') {
+    return isWarnEscalation(pendingEscalationOf(state)?.kind) ? '#f0c674' : '#f48771'
+  }
+  return STATUS_COLOR[state.status]
+}
+
+function outcomeColor(outcome: PipelineNodeVisit['outcome']): string {
+  if (outcome === 'fail') return '#f48771'
+  if (outcome === 'warn') return '#f0c674'
+  if (outcome === 'ok') return '#4ec9b0'
+  return '#dcdcaa'
+}
+
 type LoopStepDef = Extract<Step, { type: 'loop' | 'commit' }>
 
 /** The step with this id and its enclosing blocks (outermost first). A commit action resolves to its commit step. */
@@ -107,7 +130,7 @@ export function PipelineTabButton({ isActive, onSelect }: { isActive: boolean; o
   const loop = currentLoopLabel(run.machine, run.state)
   return <div onClick={onSelect} title={`Pipeline run ${run.runId}\n${STATUS_LABEL[status]}${run.state.current ? ` — ${run.state.current}` : ''}`}
     style={{ ...tabStyle, maxWidth: 260, overflow: 'hidden' }}>
-    <span style={{ color: STATUS_COLOR[status], flexShrink: 0 }} className={status === 'running' ? 'pipeline-pulse' : undefined}>●</span>
+    <span style={{ color: runStatusColor(run.state), flexShrink: 0 }} className={status === 'running' ? 'pipeline-pulse' : undefined}>●</span>
     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{run.machine.name}</span>
     {loop && isRunActive(status) && <span style={{ color: '#888', flexShrink: 0 }}>↺ {loop}</span>}
     {planLabel && <span style={{ color: '#888', flexShrink: 0 }}>{planLabel}</span>}
@@ -262,7 +285,7 @@ function RunView({ run, past, withPlan }: { run: PipelineRunSnapshot; past: bool
   return <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', background: '#1e1e1e', fontFamily: 'Segoe UI, sans-serif', color: '#ccc' }}>
     <div style={{ height: 34, flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '0 10px', background: '#252526', borderBottom: '1px solid #3d3d3d', fontSize: 12 }}>
       <span style={{ fontWeight: 600, fontSize: 13 }}>{machine.name}</span>
-      <span style={{ color: STATUS_COLOR[state.status] }}>● {STATUS_LABEL[state.status]}</span>
+      <span style={{ color: runStatusColor(state) }}>● {STATUS_LABEL[state.status]}</span>
       {state.status === 'stopped' && state.limitResumeAt && <span style={{ color: '#dcdcaa', whiteSpace: 'nowrap' }} title={`The run waits for the ${state.limitCli ?? 'CLI'} usage limit to reset and resumes by itself (or earlier with Resume)`}>
         {state.limitCli ?? 'CLI'} usage limit · resumes at {clockTime(state.limitResumeAt)}
       </span>}
@@ -404,9 +427,10 @@ function LeafRow({ id, type, summary, state, shown, onSelect }: FlowProps & { id
   const visits = state.history.filter((h) => h.node === id)
   const last = visits[visits.length - 1]
   const isCurrent = state.current === id && isRunActive(state.status)
+  const pending = isCurrent && state.status === 'waiting' ? pendingEscalationOf(state) : null
   const icon = isCurrent ? (state.status === 'waiting' ? '!' : state.status === 'running' || state.status === 'pausing' ? '●' : '❚❚')
-    : !last ? '○' : last.outcome === 'ok' ? '✓' : last.outcome === 'fail' ? '✗' : last.outcome === 'interrupted' ? '⏸' : '·'
-  const color = isCurrent ? (state.status === 'waiting' ? '#f48771' : '#4ec9b0') : !last ? '#555' : last.outcome === 'fail' ? '#f48771' : last.outcome === 'ok' ? '#4ec9b0' : '#dcdcaa'
+    : !last ? '○' : last.outcome === 'ok' ? '✓' : last.outcome === 'warn' ? '⚠' : last.outcome === 'fail' ? '✗' : last.outcome === 'interrupted' ? '⏸' : '·'
+  const color = isCurrent ? (state.status === 'waiting' ? (isWarnEscalation(pending?.kind) ? '#f0c674' : '#f48771') : '#4ec9b0') : !last ? '#555' : outcomeColor(last.outcome)
   return <div style={{ padding: '3px 10px', background: shown?.node === id ? '#2a2d2e' : 'transparent' }}>
     <div onClick={() => last && onSelect({ node: id, visit: last.visit })} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: last ? 'pointer' : 'default', fontSize: 12 }}>
       <span style={{ width: 14, textAlign: 'center', color }} className={isCurrent && state.status === 'running' ? 'pipeline-pulse' : undefined}>{icon}</span>
@@ -417,7 +441,7 @@ function LeafRow({ id, type, summary, state, shown, onSelect }: FlowProps & { id
     {summary && <div style={{ marginLeft: 22, fontSize: 11, color: '#777', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={summary}>{summary}</div>}
     {visits.length > 1 && <div style={{ marginLeft: 22, display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 2 }}>
       {visits.map((v) => <span key={v.visit} onClick={() => onSelect({ node: id, visit: v.visit })}
-        style={{ fontSize: 10, padding: '0 5px', borderRadius: 3, cursor: 'pointer', border: '1px solid #444', color: v.outcome === 'fail' ? '#f48771' : v.outcome === 'ok' ? '#4ec9b0' : '#aaa', background: shown?.node === id && shown.visit === v.visit ? '#37373d' : 'transparent' }}>
+        style={{ fontSize: 10, padding: '0 5px', borderRadius: 3, cursor: 'pointer', border: '1px solid #444', color: v.outcome === 'fail' ? '#f48771' : v.outcome === 'warn' ? '#f0c674' : v.outcome === 'ok' ? '#4ec9b0' : '#aaa', background: shown?.node === id && shown.visit === v.visit ? '#37373d' : 'transparent' }}>
         #{v.visit}
       </span>)}
     </div>}
@@ -429,14 +453,23 @@ function VisitDetail({ run, visit }: { run: PipelineRunSnapshot; visit: VisitRef
   const node = locate(machine.steps, visit.node)?.step
   const record = state.history.filter((h) => h.node === visit.node && h.visit === visit.visit).slice(-1)[0]
   const running = !record?.finishedAt && state.current === visit.node && isRunActive(state.status)
-  const output = state.outputs[visit.node]
   const hasAgent = node?.type === 'agent' || (node?.type === 'commit' && node.review === 'agent')
   const [pane, setPane] = useState<'transcript' | 'input'>('transcript')
+  const [visitOutput, setVisitOutput] = useState<unknown>(undefined)
+  useEffect(() => {
+    let alive = true
+    setVisitOutput(undefined)
+    if (running) return () => { alive = false }
+    void window.editorApi.pipelineGetOutput(state.runId, visit.node, visit.visit).then((out) => {
+      if (alive) setVisitOutput(out)
+    })
+    return () => { alive = false }
+  }, [state.runId, visit.node, visit.visit, running, record?.finishedAt])
   return <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
     <div style={{ padding: '6px 12px', borderBottom: '1px solid #2d2d2d', fontSize: 12, display: 'flex', gap: 10, alignItems: 'baseline' }}>
       <span style={{ fontWeight: 600, color: '#e0e0e0' }}>{visit.node}</span>
       <span style={{ color: '#888' }}>visit {visit.visit}</span>
-      {record?.outcome && <span style={{ color: record.outcome === 'fail' ? '#f48771' : '#4ec9b0' }}>{record.outcome}</span>}
+      {record?.outcome && <span style={{ color: outcomeColor(record.outcome) }}>{record.outcome}</span>}
       {running && <span style={{ color: '#4ec9b0' }}>running…</span>}
       {record && <span style={{ color: '#666' }}>{elapsed(record.startedAt, record.finishedAt)}</span>}
       {record?.costUsd ? <span style={{ color: '#666' }}>${record.costUsd.toFixed(3)}</span> : null}
@@ -454,10 +487,10 @@ function VisitDetail({ run, visit }: { run: PipelineRunSnapshot; visit: VisitRef
       ? pane === 'input' ? <AgentInputView runId={state.runId} visit={visit} running={running} /> : <AgentTranscript runId={state.runId} visit={visit} running={running} />
       : node?.type === 'check'
         ? <CheckLog runId={state.runId} visit={visit} running={running} />
-        : <pre style={PRE}>{output === undefined ? '(no output)' : JSON.stringify(output, null, 2)}</pre>}
-    {(node?.type === 'agent' || node?.type === 'commit') && output !== undefined && !running && <details style={{ borderTop: '1px solid #2d2d2d', padding: '4px 12px', fontSize: 12 }}>
+        : <pre style={PRE}>{running ? '(running…)' : visitOutput === undefined ? 'Loading…' : visitOutput === null ? '(no output)' : JSON.stringify(visitOutput, null, 2)}</pre>}
+    {(node?.type === 'agent' || node?.type === 'commit') && visitOutput !== undefined && visitOutput !== null && !running && <details style={{ borderTop: '1px solid #2d2d2d', padding: '4px 12px', fontSize: 12 }}>
       <summary style={{ cursor: 'pointer', color: '#888' }}>Output</summary>
-      <pre style={{ ...PRE, maxHeight: 240, padding: '6px 0' }}>{JSON.stringify(output, null, 2)}</pre>
+      <pre style={{ ...PRE, maxHeight: 240, padding: '6px 0' }}>{JSON.stringify(visitOutput, null, 2)}</pre>
     </details>}
   </div>
 }
@@ -548,8 +581,9 @@ function EscalationPanel({ escalation }: { escalation: PipelineEscalation }): Re
     setError(await window.editorApi.pipelineAnswer(escalation.id, action, text))
   }
   const title = escalation.kind === 'engine' ? 'The run cannot continue' : escalation.kind === 'gate' ? 'Approval needed' : escalation.kind === 'limit' ? 'Loop limit reached' : 'Decision needed'
-  return <div className="pipeline-attention" style={{ flexShrink: 0, borderTop: '2px solid #a33', background: '#2b1d1d', padding: '8px 12px', fontSize: 12 }}>
-    <div style={{ fontWeight: 600, color: '#ffb3b3', marginBottom: 4 }}>{title} — {escalation.node} <span style={{ color: '#888', fontWeight: 400 }}>(for {escalationAudience(escalation)}; whoever answers first)</span></div>
+  const warn = isWarnEscalation(escalation.kind)
+  return <div className={warn ? 'pipeline-attention-warn' : 'pipeline-attention'} style={{ flexShrink: 0, borderTop: `2px solid ${warn ? '#a78a2a' : '#a33'}`, background: warn ? '#2f2a1c' : '#2b1d1d', padding: '8px 12px', fontSize: 12 }}>
+    <div style={{ fontWeight: 600, color: warn ? '#f0c674' : '#ffb3b3', marginBottom: 4 }}>{title} — {escalation.node} <span style={{ color: '#888', fontWeight: 400 }}>(for {escalationAudience(escalation)}; whoever answers first)</span></div>
     {escalation.orchestrator?.reason && <div style={{ whiteSpace: 'pre-wrap', color: '#bbb', marginBottom: 6 }}>Orchestrator: {escalation.orchestrator.reason}{escalation.orchestrator.proposal ? ` Proposal: ${escalation.orchestrator.proposal}` : ''}{escalation.orchestrator.answer ? ` Would answer ${escalation.orchestrator.answer.action}: ${escalation.orchestrator.answer.text}` : ''}</div>}
     <div style={{ whiteSpace: 'pre-wrap', color: '#ddd', marginBottom: 6 }}>{escalation.message}</div>
     <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Answer (available to the next steps)" style={{ width: '100%', boxSizing: 'border-box', height: 46, background: '#1e1e1e', color: '#ccc', border: '1px solid #444', borderRadius: 3, padding: 6, fontFamily: 'inherit', fontSize: 12, resize: 'vertical' }} />

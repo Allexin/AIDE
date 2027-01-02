@@ -71,4 +71,33 @@ describe('buildRemoteRunView', () => {
     expect(block(skipped)).toMatchObject({ label: 'commit commit', progress: 'skipped (no git)' })
     expect(leaf(skipped)).toMatchObject({ state: 'ok', summary: 'skipped (no git): the project does not let AIDE commit' })
   })
+
+  it('maps warn outcomes to warn leaf state and preserves per-visit outcomes', () => {
+    const view = buildRemoteRunView(snapshot({
+      status: 'finished', result: 'success', current: null,
+      history: [
+        visit('implement', 1, 'warn'),
+        visit('implement', 2, 'ok'),
+        visit('checks', 1, 'ok'),
+        visit('review', 1, 'fail'),
+        visit('review', 2, 'warn')
+      ]
+    }))
+    const review = view.rows?.find((row) => row.kind === 'leaf' && row.id === 'review')
+    expect(review).toMatchObject({
+      state: 'warn',
+      visits: [
+        expect.objectContaining({ visit: 1, outcome: 'fail' }),
+        expect.objectContaining({ visit: 2, outcome: 'warn' })
+      ]
+    })
+    const impl = view.rows?.find((row) => row.kind === 'leaf' && row.id === 'implement')
+    expect(impl).toMatchObject({
+      state: 'ok',
+      visits: [
+        expect.objectContaining({ visit: 1, outcome: 'warn' }),
+        expect.objectContaining({ visit: 2, outcome: 'ok' })
+      ]
+    })
+  })
 })

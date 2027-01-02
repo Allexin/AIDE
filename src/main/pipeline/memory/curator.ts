@@ -350,7 +350,7 @@ function didAgentVisitPass(
   params: Record<string, unknown>,
   outputCache?: VisitOutputCache
 ): boolean {
-  if (visit.outcome !== 'ok') return false
+  if (visit.outcome !== 'ok' && visit.outcome !== 'warn') return false
   const output = readVisitOutput(state, store, visit, isLastForNode, outputCache)
   if (step.repeatIf) {
     const scope = {

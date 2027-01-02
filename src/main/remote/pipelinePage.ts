@@ -50,8 +50,11 @@ export function makePipelineHtml(port: number, projectId: string, projectName: s
     .acc-name { color: #cccccc; font-weight: 600; }
     .acc-age { opacity: 0.6; }
     .esc-card { margin: 8px 12px; padding: 10px 12px; background: #2b1d1d; border: 1px solid #a33; border-radius: 6px; animation: attention 1.2s ease-in-out infinite alternate; }
+    .esc-card.warn { background: #2f2a1c; border-color: #a78a2a; animation: attention-warn 1.2s ease-in-out infinite alternate; }
     @keyframes attention { from { border-color: #a33; } to { border-color: #f0a500; } }
+    @keyframes attention-warn { from { border-color: #a78a2a; } to { border-color: #f0c674; } }
     .esc-title { color: #ffb3b3; font-weight: 600; }
+    .esc-card.warn .esc-title { color: #f0c674; }
     .esc-meta { margin-top: 2px; color: #888; font-size: 11px; }
     .esc-message { margin: 8px 0; color: #dddddd; white-space: pre-wrap; overflow-wrap: anywhere; }
     .esc-text { width: 100%; min-height: 64px; padding: 7px; color: #d4d4d4; background: #1e1e1e; border: 1px solid #555; border-radius: 4px; font: 13px/1.4 system-ui, sans-serif; resize: vertical; outline: none; }
@@ -73,6 +76,7 @@ export function makePipelineHtml(port: number, projectId: string, projectName: s
     .row.block .progress { margin-left: auto; font-size: 11px; }
     .row.leaf.current { background: #2a2d2e; border-left-color: #4ec9b0; }
     .row.leaf.waiting { border-left-color: #f48771; }
+    .row.leaf.waiting.warn { border-left-color: #f0c674; }
     .leaf-head { display: flex; align-items: baseline; gap: 8px; }
     .leaf-icon { width: 14px; flex-shrink: 0; text-align: center; }
     .leaf-id { color: #cccccc; }
@@ -89,6 +93,7 @@ export function makePipelineHtml(port: number, projectId: string, projectName: s
     .chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 3px 0 0 22px; }
     .chip { padding: 1px 7px; color: #aaa; background: transparent; border: 1px solid #444; border-radius: 3px; font-size: 11px; cursor: pointer; }
     .chip.ok { color: #4ec9b0; }
+    .chip.warn { color: #f0c674; }
     .chip.fail { color: #f48771; }
     .chip.open { background: #37373d; color: #fff; }
     #visit { display: none; position: fixed; inset: 0; z-index: 20; flex-direction: column; background: #1e1e1e; }
@@ -193,8 +198,13 @@ ${HISTORY_STYLE}
     var returnTab = params.get('tab') || ''
     var STATUS_LABEL = { running: 'Running', pausing: 'Pausing...', paused: 'Paused', waiting: 'Waiting for a decision', stopped: 'Stopped', finished: 'Finished', failed: 'Failed' }
     var STATUS_COLOR = { running: '#4ec9b0', pausing: '#dcdcaa', paused: '#dcdcaa', waiting: '#f48771', stopped: '#dcdcaa', finished: '#4ec9b0', failed: '#f48771' }
-    var LEAF_ICON = { pending: '○', running: '●', waiting: '!', held: '❚❚', ok: '✓', fail: '✗', interrupted: '⏸', other: '·' }
-    var LEAF_COLOR = { pending: '#555', running: '#4ec9b0', waiting: '#f48771', held: '#4ec9b0', ok: '#4ec9b0', fail: '#f48771', interrupted: '#dcdcaa', other: '#dcdcaa' }
+    var LEAF_ICON = { pending: '○', running: '●', waiting: '!', held: '❚❚', ok: '✓', warn: '⚠', fail: '✗', interrupted: '⏸', other: '·' }
+    var LEAF_COLOR = { pending: '#555', running: '#4ec9b0', waiting: '#f48771', held: '#4ec9b0', ok: '#4ec9b0', warn: '#f0c674', fail: '#f48771', interrupted: '#dcdcaa', other: '#dcdcaa' }
+    function isWarnEscalation(kind) { return kind === 'step' || kind === 'gate' }
+    function runStatusColor(r) {
+      if (r && r.status === 'waiting') return isWarnEscalation(r.pending && r.pending.kind) ? '#f0c674' : '#f48771'
+      return (r && STATUS_COLOR[r.status]) || '#888'
+    }
 
     var run = null
     var controlError = null
@@ -319,13 +329,14 @@ ${HISTORY_STYLE}
         return
       }
       dot.textContent = '●'
-      dot.style.color = STATUS_COLOR[run.status] || '#888'
+      var statusColor = runStatusColor(run)
+      dot.style.color = statusColor
       dot.className = run.status === 'running' ? 'pulse' : ''
       document.getElementById('name').textContent = run.machineName
       renderElapsed()
       sub.innerHTML = ''
       var status = el('b', '', STATUS_LABEL[run.status] || run.status)
-      status.style.color = STATUS_COLOR[run.status] || '#ccc'
+      status.style.color = statusColor
       sub.appendChild(status)
       if (run.active && run.current) sub.appendChild(document.createTextNode(' · ' + run.current))
       if (run.active && run.loopLabel) sub.appendChild(document.createTextNode(' · ↺ ' + run.loopLabel))
@@ -381,7 +392,7 @@ ${HISTORY_STYLE}
       if (shownEscalationId === pending.id) return
       shownEscalationId = pending.id
       box.innerHTML = ''
-      var card = el('div', 'esc-card')
+      var card = el('div', 'esc-card' + (isWarnEscalation(pending.kind) ? ' warn' : ''))
       card.appendChild(el('div', 'esc-title', pending.title + ' — ' + pending.node))
       card.appendChild(el('div', 'esc-meta', 'For ' + (pending.audience || pending.to) + ', whoever answers first · ' + clock(pending.raisedAt)))
       if (pending.orchestratorNote) card.appendChild(el('div', 'esc-meta', 'Orchestrator: ' + pending.orchestratorNote))
@@ -464,11 +475,12 @@ ${HISTORY_STYLE}
 
     // --- Steps ---
     function leafRow(row) {
-      var node = el('div', 'row leaf' + (row.current ? ' current' : '') + (row.state === 'waiting' ? ' waiting' : ''))
+      var waitingWarn = row.state === 'waiting' && isWarnEscalation(run && run.pending && run.pending.kind)
+      var node = el('div', 'row leaf' + (row.current ? ' current' : '') + (row.state === 'waiting' ? ' waiting' + (waitingWarn ? ' warn' : '') : ''))
       node.style.setProperty('--depth', row.depth)
       var head = el('div', 'leaf-head')
       var icon = el('span', 'leaf-icon' + (row.state === 'running' ? ' pulse' : ''), LEAF_ICON[row.state] || '·')
-      icon.style.color = LEAF_COLOR[row.state] || '#888'
+      icon.style.color = waitingWarn ? '#f0c674' : (LEAF_COLOR[row.state] || '#888')
       head.appendChild(icon)
       head.appendChild(el('span', 'leaf-id', row.id))
       head.appendChild(el('span', 'leaf-type', row.type + (row.cli ? ' · ' + row.cli : '')))
@@ -489,7 +501,7 @@ ${HISTORY_STYLE}
       var chips = el('div', 'chips')
       row.visits.forEach(function(v) {
         var open = openVisit && openVisit.node === row.id && openVisit.visit === v.visit
-        var chip = el('button', 'chip' + (v.outcome === 'ok' ? ' ok' : v.outcome === 'fail' ? ' fail' : '') + (open ? ' open' : ''), '#' + v.visit)
+        var chip = el('button', 'chip' + (v.outcome === 'ok' ? ' ok' : v.outcome === 'warn' ? ' warn' : v.outcome === 'fail' ? ' fail' : '') + (open ? ' open' : ''), '#' + v.visit)
         chip.addEventListener('click', function(e) { e.stopPropagation(); showVisit(row.id, v.visit) })
         chips.appendChild(chip)
       })
@@ -616,8 +628,8 @@ ${HISTORY_STYLE}
     function visitLine(runId, v) {
       var openable = v.agent || v.type === 'check'
       var line = el('div', 'visit-line' + (openable ? ' link' : ''))
-      var icon = el('span', '', !v.finishedAt ? '●' : v.outcome === 'ok' ? '✓' : v.outcome === 'fail' ? '✗' : '·')
-      icon.style.color = !v.finishedAt ? '#4ec9b0' : v.outcome === 'ok' ? '#4ec9b0' : v.outcome === 'fail' ? '#f48771' : '#dcdcaa'
+      var icon = el('span', '', !v.finishedAt ? '●' : v.outcome === 'ok' ? '✓' : v.outcome === 'warn' ? '⚠' : v.outcome === 'fail' ? '✗' : '·')
+      icon.style.color = !v.finishedAt ? '#4ec9b0' : v.outcome === 'ok' ? '#4ec9b0' : v.outcome === 'warn' ? '#f0c674' : v.outcome === 'fail' ? '#f48771' : '#dcdcaa'
       line.appendChild(icon)
       line.appendChild(el('span', '', v.node + (v.visit > 1 ? ' #' + v.visit : '')))
       line.appendChild(el('span', 'leaf-type', v.type + (v.cli ? ' · ' + v.cli : '')))

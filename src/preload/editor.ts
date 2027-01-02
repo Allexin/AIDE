@@ -224,6 +224,7 @@ export interface EditorAPI {
   pipelineGetTranscript: (runId: string, node: string, visit: number) => Promise<unknown[]>
   pipelineGetAgentInput: (runId: string, node: string, visit: number) => Promise<unknown[]>
   pipelineGetCheckLog: (runId: string, node: string, visit: number) => Promise<string>
+  pipelineGetOutput: (runId: string, node: string, visit: number) => Promise<unknown>
   pipelineGetReport: (runId: string) => Promise<unknown>
   onPipelineRunState: (cb: (snapshot: unknown) => void) => () => void
   // Pipeline memory (lessons, Curator candidates, pipeline health notes)
@@ -618,6 +619,7 @@ const editorApi: EditorAPI = {
   pipelineGetTranscript: (runId, node, visit) => ipcRenderer.invoke('pipeline:get-transcript', runId, node, visit),
   pipelineGetAgentInput: (runId, node, visit) => ipcRenderer.invoke('pipeline:get-agent-input', runId, node, visit),
   pipelineGetCheckLog: (runId, node, visit) => ipcRenderer.invoke('pipeline:get-check-log', runId, node, visit),
+  pipelineGetOutput: (runId, node, visit) => ipcRenderer.invoke('pipeline:get-output', runId, node, visit),
   pipelineGetReport: (runId) => ipcRenderer.invoke('pipeline:get-report', runId),
   pipelineMemoryGet: () => ipcRenderer.invoke('pipeline-memory:get'),
   pipelineMemoryApply: (ops, baseRevision) => ipcRenderer.invoke('pipeline-memory:apply', ops, baseRevision),

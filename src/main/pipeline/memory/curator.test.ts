@@ -456,6 +456,26 @@ describe('assessConfirmedPassingFix guardrail', () => {
     expect(assessConfirmedPassingFix(state, machine, store).confirmed).toBe(false)
   })
 
+  it('accepts runs whose final review passed with non-blocking findings (warn outcome)', () => {
+    const dir = makeDir('guardrail-review-warn')
+    const machine = baseMachine()
+    const { store, state } = createStoredRun(dir, 'r-warn', machine, {
+      history: [
+        makeVisit('implement', 1, 'ok', 0),
+        makeVisit('checks', 1, 'ok', 10),
+        makeVisit('review', 1, 'fail', 20),
+        makeVisit('implement', 2, 'ok', 30),
+        makeVisit('checks', 2, 'ok', 40),
+        makeVisit('review', 2, 'warn', 50)
+      ],
+      outputs: {
+        implement: { status: 'done', summary: 'fixed', docsChanged: [], pipelineIssues: [] },
+        review: { verdict: 'accept', blocking: [], non_blocking: ['minor style nit'], summary: 'accepted', pipelineIssues: [] }
+      }
+    })
+    expect(assessConfirmedPassingFix(state, machine, store)).toMatchObject({ confirmed: true })
+  })
+
   it('rejects loop limit escalation continue when checks or review did not pass', () => {
     const dir = makeDir('guardrail-limit-continue')
     const machine = baseMachine()

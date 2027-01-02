@@ -595,18 +595,19 @@ export class PipelineRun {
         return
       }
 
-      visit.outcome = result.outcome
       // What cut the visit off before (an unavailable CLI, a usage limit) has passed; `retries` keeps the count.
       visit.error = null
       if (result.sessionId) { visit.sessionId = result.sessionId; this.state.sessions[id] = result.sessionId }
       if (result.costUsd !== undefined) visit.costUsd = result.costUsd ?? null
       this.state.outputs[id] = result.output
       this.store.writeOutput(this.runId, id, visits, result.output)
-      this.deps.emit(this.runId, 'node_finished', { node: id, visit: visits, outcome: result.outcome, summary: `${id} finished: ${result.outcome}` })
-      if (step.type === 'check' && result.outcome === 'fail') this.deps.emit(this.runId, 'check_failed', { node: id, visit: visits, summary: `check ${id} failed (visit ${visits})` })
+      const outcome: Outcome = step.type === 'agent' ? this.agentOutcome(step, result.output) : result.outcome
+      visit.outcome = outcome
+      this.deps.emit(this.runId, 'node_finished', { node: id, visit: visits, outcome, summary: `${id} finished: ${outcome}` })
+      if (step.type === 'check' && outcome === 'fail') this.deps.emit(this.runId, 'check_failed', { node: id, visit: visits, summary: `check ${id} failed (visit ${visits})` })
       if (step.type === 'agent') this.notePipelineIssues(id, visits, result.output)
 
-      this.afterLeaf(leaf, result.outcome, result.output)
+      this.afterLeaf(leaf, outcome, result.output)
       if (this.state.status !== 'running' && this.state.status !== 'pausing') return
       if (this.state.current === null) { this.finish('success', null); return }
       this.save()
@@ -663,6 +664,13 @@ export class PipelineRun {
     this.state.shadowDisabled = (err instanceof Error ? err.message : String(err)).split('\n')[0]
     this.save()
     logEvent('pipeline.shadow_disabled', { runId: this.runId, reason: this.state.shadowDisabled }, 'warn')
+  }
+
+  /** Semantic outcome of a completed agent step: escalateIf → warn, repeatIf → fail, else inspect output fields. */
+  private agentOutcome(step: AgentStep, output: unknown): Outcome {
+    if (step.escalateIf && evaluateCondition(step.escalateIf, this.scope({}))) return 'warn'
+    if (step.repeatIf && evaluateCondition(step.repeatIf, this.scope({}))) return 'fail'
+    return agentOutputOutcome(output)
   }
 
   /** Where control goes after a leaf completed: an escalation, a loop repeat, or the next step. */
@@ -1324,6 +1332,19 @@ export class PipelineRun {
 /** Where a machine sends a decision; "orchestrator" is the pre-engine-6 name of "agent". */
 function target(to: EscalationTo | undefined): Escalation['to'] {
   return to === 'user' ? 'user' : 'agent'
+}
+
+function hasNonEmptyStrings(value: unknown): boolean {
+  return Array.isArray(value) && value.some((item) => typeof item === 'string' && item.trim().length > 0)
+}
+
+/** Semantic outcome of a completed agent output when neither `escalateIf` nor `repeatIf` fired. */
+export function agentOutputOutcome(output: unknown): Outcome {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return 'ok'
+  const record = output as Record<string, unknown>
+  if (record.verdict === 'reject' || hasNonEmptyStrings(record.blocking)) return 'fail'
+  if (hasNonEmptyStrings(record.non_blocking)) return 'warn'
+  return 'ok'
 }
 
 function quoteGitArg(value: string): string {

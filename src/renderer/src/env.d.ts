@@ -138,7 +138,7 @@ type PipelineMachine = import('../../shared/pipelineMachine').MachineDefinition
 interface PipelineNodeVisit {
   node: string
   visit: number
-  outcome: 'ok' | 'fail' | 'interrupted' | null
+  outcome: 'ok' | 'warn' | 'fail' | 'interrupted' | null
   startedAt: string
   finishedAt: string | null
   sessionId: string | null
@@ -319,6 +319,7 @@ interface EditorAPI {
   pipelineGetTranscript: (runId: string, node: string, visit: number) => Promise<HistoryEntry[]>
   pipelineGetAgentInput: (runId: string, node: string, visit: number) => Promise<import('../../shared/pipelineMachine').AgentInputRecord[]>
   pipelineGetCheckLog: (runId: string, node: string, visit: number) => Promise<string>
+  pipelineGetOutput: (runId: string, node: string, visit: number) => Promise<unknown>
   pipelineGetReport: (runId: string) => Promise<Record<string, unknown> | null>
   onPipelineRunState: (cb: (snapshot: PipelineRunSnapshot) => void) => () => void
   // Pipeline memory (lessons, Curator candidates, pipeline health notes)

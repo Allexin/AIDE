@@ -289,7 +289,7 @@ export function feedbackSections(machine: MachineDefinition, current: string, st
     // The step that asked for this pass has run again in it: its complaint is history now.
     const start = state.iterationStart?.[loop.id]
     const rerun = start === undefined ? undefined : state.history.slice(start).filter((h) => h.node === feedback.from && h.finishedAt && h.outcome && h.outcome !== 'interrupted').at(-1)
-    const superseded = rerun ? `\n\nSuperseded: "${feedback.from}" has run again in this pass (outcome: ${rerun.outcome === 'ok' ? (tree.leaves.get(feedback.from)?.step.type === 'check' ? 'passed' : 'ok') : 'failed'}). The feedback below is what started this pass, not the current state.` : ''
+    const superseded = rerun ? `\n\nSuperseded: "${feedback.from}" has run again in this pass (outcome: ${rerun.outcome === 'fail' ? 'failed' : tree.leaves.get(feedback.from)?.step.type === 'check' ? 'passed' : rerun.outcome}). The feedback below is what started this pass, not the current state.` : ''
     return [`## Feedback: this is ${what}\n\nThe previous pass was repeated because ${feedback.reason}.${superseded}\n\n${feedback.details || '(no details)'}`]
   })
 }

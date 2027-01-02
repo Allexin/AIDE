@@ -735,6 +735,10 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const projectPath = projectWith(event, 'pipelines')
     return projectPath ? pipelineView.checkLog(projectPath, runId, node, visit) : ''
   })
+  ipcMain.handle('pipeline:get-output', (event, runId: string, node: string, visit: number) => {
+    const projectPath = projectWith(event, 'pipelines')
+    return projectPath ? pipelineView.output(projectPath, runId, node, visit) : null
+  })
   // ── Plans: the plan tab ─────────────────────────────────────────────────────────
   ipcMain.handle('plan:get', (event) => {
     const projectPath = projectWith(event, 'plans')

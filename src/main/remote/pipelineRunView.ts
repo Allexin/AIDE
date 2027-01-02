@@ -21,7 +21,7 @@ export interface RemoteVisit {
   retries?: number
 }
 
-export type LeafState = 'pending' | 'running' | 'waiting' | 'held' | 'ok' | 'fail' | 'interrupted' | 'other'
+export type LeafState = 'pending' | 'running' | 'waiting' | 'held' | 'ok' | 'warn' | 'fail' | 'interrupted' | 'other'
 
 export type RemoteStepRow =
   | { kind: 'heading'; depth: number; label: string; tone: 'group' | 'branch'; summary?: string }
@@ -135,7 +135,7 @@ function buildRows(snapshot: RunSnapshot): RemoteStepRow[] {
     const current = active && state.current === id
     const leafState: LeafState = current
       ? state.status === 'waiting' ? 'waiting' : state.status === 'running' || state.status === 'pausing' ? 'running' : 'held'
-      : !last ? 'pending' : last.outcome === 'ok' ? 'ok' : last.outcome === 'fail' ? 'fail' : last.outcome === 'interrupted' ? 'interrupted' : 'other'
+      : !last ? 'pending' : last.outcome === 'ok' ? 'ok' : last.outcome === 'warn' ? 'warn' : last.outcome === 'fail' ? 'fail' : last.outcome === 'interrupted' ? 'interrupted' : 'other'
     const row: RemoteStepRow = { kind: 'leaf', depth, id, type, state: leafState, current, agent, visits: visits.map(visitView) }
     if (summary) row.summary = summary
     if (cli) row.cli = cli

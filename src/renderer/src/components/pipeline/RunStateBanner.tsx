@@ -6,7 +6,8 @@ import { usePipelineStore } from '../../store/usePipelineStore'
  * Nothing is blocked — the user is only warned.
  */
 export default function RunStateBanner(): React.ReactElement | null {
-  const status = usePipelineStore((s) => s.run?.state.status)
+  const state = usePipelineStore((s) => s.run?.state)
+  const status = state?.status
   const open = (): void => usePipelineStore.getState().setViewActive(true)
   if (status === 'running' || status === 'pausing') {
     return <div onClick={open} title="Show the pipeline run" style={{ ...BASE, background: '#4d3f00', color: '#ffd866', borderBottom: '1px solid #6b5900' }}>
@@ -14,7 +15,9 @@ export default function RunStateBanner(): React.ReactElement | null {
     </div>
   }
   if (status === 'waiting') {
-    return <div onClick={open} title="Show the pipeline run" style={{ ...BASE, background: '#5a1d1d', color: '#ffb3b3', borderBottom: '1px solid #7a2a2a' }}>
+    const pending = state?.escalations.find((e) => e.answer === null)
+    const warn = pending?.kind === 'step' || pending?.kind === 'gate'
+    return <div onClick={open} title="Show the pipeline run" style={{ ...BASE, background: warn ? '#2f2a1c' : '#5a1d1d', color: warn ? '#f0c674' : '#ffb3b3', borderBottom: `1px solid ${warn ? '#a78a2a' : '#7a2a2a'}` }}>
       Orchestrator is waiting for a decision — answer in the pipeline tab or in the orchestrator terminal.
     </div>
   }

@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { PipelineRun, UNAVAILABLE_RETRY_MS, type AgentRequest, type EngineDeps, type RunReport } from './runner'
+import { agentOutputOutcome, PipelineRun, UNAVAILABLE_RETRY_MS, type AgentRequest, type EngineDeps, type RunReport } from './runner'
 import { compactReport } from './reportView'
 import { rootSetup, type GitSetup } from '../gitConfig'
 import { RunStore } from './runStore'
@@ -1533,5 +1533,61 @@ describe('project lessons injection & aide/memory commit guard (§2.1, §2.2)', 
     const prepVisits = h.requests.filter((r) => r.label.endsWith(':commitPrep'))
     expect(prepVisits[1].prompt).toContain('aide/memory/lessons.json')
     expect(prepVisits[1].prompt).toContain('git reset HEAD -- aide/memory/lessons.json')
+  })
+})
+
+describe('agent visit semantic outcomes (ok / warn / fail)', () => {
+  it('marks rejected review visits fail, non-blocking accepts warn, clean accepts ok (ignoring pipelineIssues), and escalateIf visits warn', async () => {
+    let implCalls = 0
+    let reviewCalls = 0
+    const h = harness({
+      agent: (req) => {
+        if (req.label.endsWith(':generate')) return { structured: { status: 'done', summary: 'generated', docsChanged: [], pipelineIssues: [] } }
+        if (req.label.endsWith(':contentReview')) {
+          return { structured: { verdict: 'accept', blocking: [], non_blocking: [], summary: 'clean', pipelineIssues: ['minor doc note'] } }
+        }
+        if (req.label.endsWith(':implement')) {
+          implCalls += 1
+          if (implCalls === 1) return { structured: { status: 'blocked', summary: 'need clarification', docsChanged: [], pipelineIssues: [] } }
+          return { structured: { status: 'done', summary: 'implemented', docsChanged: [], pipelineIssues: [] } }
+        }
+        if (req.label.endsWith(':review')) {
+          reviewCalls += 1
+          if (reviewCalls === 1) {
+            return { structured: { verdict: 'reject', blocking: ['missing test'], non_blocking: ['rename var'], summary: 'fix test', pipelineIssues: [] } }
+          }
+          return { structured: { verdict: 'accept', blocking: [], non_blocking: ['rename var'], summary: 'looks good', pipelineIssues: [] } }
+        }
+        return { structured: { commitMessage: 'Add feature X', excluded: [], pipelineIssues: [] } }
+      }
+    })
+
+    await h.run.run()
+    // Stopped on implement escalateIf (visit 1 -> warn).
+    expect(h.state().status).toBe('waiting')
+    expect(h.state().history.filter((v) => v.node === 'contentReview').map((v) => v.outcome)).toEqual(['ok'])
+    expect(h.state().history.filter((v) => v.node === 'implement').map((v) => v.outcome)).toEqual(['warn'])
+    const esc = h.run.pendingEscalation()!
+    expect(esc.kind).toBe('step')
+
+    // Retry implement -> visit 2 ok -> review visit 1 reject (fail) -> implement visit 3 ok -> review visit 2 accept w/ non_blocking (warn) -> commit ok.
+    await h.run.answer(esc.id, { action: 'retry', text: 'use default option', by: 'user' })
+    await waitFor(() => h.run.isFinal())
+
+    expect(h.state().result).toBe('success')
+    expect(h.state().history.filter((v) => v.node === 'implement').map((v) => v.outcome)).toEqual(['warn', 'ok', 'ok'])
+    expect(h.state().history.filter((v) => v.node === 'review').map((v) => v.outcome)).toEqual(['fail', 'warn'])
+    const reviewFinished = h.events.filter((e) => e.type === 'node_finished' && e.data.node === 'review').map((e) => e.data.outcome)
+    expect(reviewFinished).toEqual(['fail', 'warn'])
+  })
+
+  it('classifies agentOutputOutcome edge cases consistently', () => {
+    expect(agentOutputOutcome({ verdict: 'reject', blocking: [], non_blocking: [] })).toBe('fail')
+    expect(agentOutputOutcome({ verdict: 'accept', blocking: ['bug'], non_blocking: [] })).toBe('fail')
+    expect(agentOutputOutcome({ verdict: 'accept', blocking: [], non_blocking: ['nit'] })).toBe('warn')
+    expect(agentOutputOutcome({ verdict: 'accept', blocking: ['  '], non_blocking: ['', '  '] })).toBe('ok')
+    expect(agentOutputOutcome({ verdict: 'accept', blocking: [], non_blocking: [], pipelineIssues: ['broken prompt'] })).toBe('ok')
+    expect(agentOutputOutcome({ status: 'done', summary: 'ok' })).toBe('ok')
+    expect(agentOutputOutcome(null)).toBe('ok')
   })
 })
