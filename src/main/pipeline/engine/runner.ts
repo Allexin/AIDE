@@ -223,6 +223,9 @@ export class PipelineRun {
 
   get definition(): MachineDefinition { return this.machine }
 
+  /** Shallow copy of the run's current params (including any updates from escalation answers). */
+  getParams(): Record<string, unknown> { return { ...this.params } }
+
   isActive(): boolean {
     return this.state.status === 'running' || this.state.status === 'pausing' || this.state.status === 'paused' || this.state.status === 'waiting' || this.state.status === 'stopped'
   }

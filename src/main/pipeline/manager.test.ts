@@ -1059,3 +1059,116 @@ describe('PipelineManager model allowlist enforcement (REQ-7)', () => {
     await escalateManager.abandon(dir, 'cleanup')
   })
 })
+
+describe('PipelineManager read-only runParams & runChangedFiles helpers', () => {
+  it('returns live and stored run params without mutating internal state, and null for unknown runs', async () => {
+    const dir = project('p-params-helper', guideExample())
+    const env = environment((label) =>
+      label.endsWith(':implement')
+        ? { structured: { status: 'plan_wrong', summary: 'pause', docsChanged: [], pipelineIssues: [] } }
+        : happy(label)
+    )
+    const manager = new PipelineManager(env)
+    expect(manager.runParams(dir)).toBeNull()
+    expect(manager.runParams(dir, 'missing-run')).toBeNull()
+
+    const { runId } = await manager.start(dir, 'code-feature', { taskSpec: 'Spec A', acceptance: ['ok'] })
+    await until(() => manager.activeRun(dir)?.state.status === 'waiting')
+
+    const liveParams = manager.runParams(dir, runId)
+    expect(liveParams).toEqual({ taskSpec: 'Spec A', acceptance: ['ok'] })
+    // Mutating returned object must not affect live run params.
+    liveParams!.taskSpec = 'MUTATED'
+    expect(manager.runParams(dir)?.taskSpec).toBe('Spec A')
+
+    // Updating params via escalation answer reflects in runParams and persists on disk.
+    const esc = manager.activeRun(dir)!.pendingEscalation()!
+    await manager.answer(dir, esc.id, { action: 'continue', text: 'go', by: 'user', params: { taskSpec: 'Spec B' } })
+    await until(() => manager.activeRun(dir)?.isFinal() === true)
+    expect(manager.runParams(dir, runId)).toEqual({ taskSpec: 'Spec B', acceptance: ['ok'] })
+
+    // A fresh manager instance reads stored params.json from disk.
+    const reader = new PipelineManager(env)
+    expect(reader.runParams(dir)).toBeNull()
+    expect(reader.runParams(dir, runId)).toEqual({ taskSpec: 'Spec B', acceptance: ['ok'] })
+  })
+
+  it('normalizes, deduplicates, sorts changed files, excludes aide/plans/, supports shadow mode, and falls back to null on errors', async () => {
+    const dir = project('p-changed-files', guideExample())
+    let statusResult: Array<{ path: string; kind: 'modified' | 'added'; staged: boolean; unstaged: boolean }> = [
+      { path: '.\\src\\z.ts', kind: 'modified', staged: false, unstaged: true },
+      { path: 'src/a.ts', kind: 'added', staged: false, unstaged: true },
+      { path: 'src/a.ts', kind: 'modified', staged: true, unstaged: false },
+      { path: 'aide/plans/my-plan.json', kind: 'modified', staged: false, unstaged: true },
+      { path: 'aide/memory/lessons.json', kind: 'modified', staged: false, unstaged: true }
+    ]
+    let throwStatus = false
+    const baseEnv = environment((label) =>
+      label.endsWith(':implement')
+        ? { structured: { status: 'plan_wrong', summary: 'pause', docsChanged: [], pipelineIssues: [] } }
+        : happy(label)
+    )
+    const manager = new PipelineManager({
+      ...baseEnv,
+      deps: (p) => {
+        const d = baseEnv.deps(p)
+        return {
+          ...d,
+          git: {
+            ...d.git,
+            status: async () => {
+              if (throwStatus) throw new Error('git broken')
+              return statusResult
+            }
+          }
+        }
+      }
+    })
+
+    expect(await manager.runChangedFiles(dir)).toBeNull()
+    expect(await manager.runChangedFiles(dir, 'no-such-run')).toBeNull()
+
+    const { runId } = await manager.start(dir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+    await until(() => manager.activeRun(dir)?.state.status === 'waiting')
+
+    expect(await manager.runChangedFiles(dir, runId)).toEqual(['src/a.ts', 'src/z.ts'])
+
+    // Graceful null fallback when git.status throws.
+    throwStatus = true
+    expect(await manager.runChangedFiles(dir, runId)).toBeNull()
+    throwStatus = false
+    await manager.abandon(dir, 'cleanup')
+
+    // Shadow mode (no-git): uses shadow.changes and excludes aide/plans/, falls back to null on error.
+    let shadowThrows = false
+    const shadowManager = new PipelineManager({
+      ...baseEnv,
+      gitSetup: async () => ({ mode: 'none' }),
+      deps: (p) => {
+        const d = baseEnv.deps(p)
+        return {
+          ...d,
+          shadow: {
+            snapshot: async () => ({ project: 'snap1' }),
+            diff: async () => '',
+            changes: async () => {
+              if (shadowThrows) throw new Error('shadow failed')
+              return [
+                { path: 'src\\shadow.ts', kind: 'modified', staged: false, unstaged: true },
+                { path: 'aide/plans/p.json', kind: 'modified', staged: false, unstaged: true }
+              ]
+            },
+            remove: async () => {},
+            removeLeftovers: async () => {}
+          } as unknown as ShadowStore
+        }
+      }
+    })
+    const { runId: shadowRunId } = await shadowManager.start(dir, 'code-feature', { taskSpec: 'Shadow', acceptance: [] })
+    await until(() => shadowManager.activeRun(dir)?.state.status === 'waiting')
+    expect(await shadowManager.runChangedFiles(dir, shadowRunId)).toEqual(['src/shadow.ts'])
+    shadowThrows = true
+    expect(await shadowManager.runChangedFiles(dir, shadowRunId)).toBeNull()
+    await shadowManager.abandon(dir, 'cleanup')
+  })
+})

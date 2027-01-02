@@ -16,6 +16,7 @@ import type { RunVisitInfo } from '../../shared/plan'
 import type { HeadlessRun } from './headless/types'
 import type { AgentRequest } from './engine/runner'
 import { pipelineEvents, type PipelineEventType } from './events'
+import { isAideRecordPath, type FileChange } from './git'
 import type { ShadowStore } from './shadow'
 import { GitConfigError, commitSkipReason, describeGitSetup, resolveCommitRepos, rootSetup, type GitSetup } from './gitConfig'
 import { MemoryStore } from './memory/memoryStore'
@@ -580,6 +581,52 @@ export class PipelineManager extends EventEmitter {
     if (active && (!runId || active.runId === runId)) return active.state
     if (!runId) return null
     return this.store(projectPath).load(runId)?.state ?? null
+  }
+
+  /** Read-only params of the active run, or of a stored run from disk. */
+  runParams(projectPath: string, runId?: string): Record<string, unknown> | null {
+    const active = this.active.get(projectPath)
+    if (active && (!runId || active.runId === runId)) return active.getParams()
+    if (!runId) return null
+    const params = this.store(projectPath).load(runId)?.params
+    return params ? { ...params } : null
+  }
+
+  /**
+   * Read-only sorted, unique project-relative changed file paths for the active
+   * or stored run, excluding AIDE record directories (`aide/plans/`, etc.).
+   * Returns `null` safely when no run state exists or git/shadow cannot be read.
+   */
+  async runChangedFiles(projectPath: string, runId?: string): Promise<string[] | null> {
+    const state = this.runState(projectPath, runId)
+    if (!state) return null
+    try {
+      const deps = this.env.deps(projectPath)
+      const setup = state.git ?? rootSetup(state.projectPath)
+      let changes: FileChange[]
+      if (commitSkipReason(setup)) {
+        if (!state.shadowDisabled && deps.shadow && state.shadow) {
+          try {
+            changes = await deps.shadow.changes({ runId: state.runId, projectPath: state.projectPath, setup }, state.shadow)
+          } catch {
+            if (setup.mode !== 'git') return null
+            changes = await deps.git.status(setup)
+          }
+        } else if (setup.mode === 'git') {
+          changes = await deps.git.status(setup)
+        } else {
+          return null
+        }
+      } else {
+        changes = await deps.git.status(setup)
+      }
+      const normalized = changes
+        .map((c) => c.path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, ''))
+        .filter((p) => p.length > 0 && !isAideRecordPath(p))
+      return [...new Set(normalized)].sort()
+    } catch {
+      return null
+    }
   }
 
   report(projectPath: string, runId: string): (RunReport & { reason?: string | null; note?: string }) | null {

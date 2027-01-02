@@ -236,6 +236,23 @@ raised it:
 - Shadow mode: the answer is not given; the escalation goes to the Strategist with `wouldAnswer`.
 - After three answers to escalations of the same step in a run, AIDE passes the next one on
   without a call: a step that keeps coming back needs more than another answer.
+- When `run.params` defines `scope`, escalation prompts also include `## Scope & changed files`
+  comparing `params.scope` against the run's changed files (excluding `aide/plans/`).
+- For `limit` escalations (`docs/orchestrator-limit-visibility-spec.md`), both stateless and
+  persistent (bootstrap and resumed) turns additionally include:
+  - `## Loop iteration history`: ordered `Iteration 1..N` reconstructed from `RunState.history`,
+    loop leaf membership, per-visit outputs (`outputs/<node>-<visit>.json`), check failures,
+    every reviewer visit's verdict and `blocking[]` findings, concise summaries, and prior retry
+    instructions clipped to 800 characters (bounded to 16,000 characters while preserving the newest
+    iterations).
+  - `## Loop convergence signals`: factual signals for forward progress vs stagnation/regression
+    along the loop chain, persistent reviewer divergence (`>= 2` consecutive recent iterations
+    where upstream reviewer(s) accepted while the same downstream reviewer rejected), out-of-scope
+    file drift, and Orchestrator answers used on the loop out of the per-step cap of three.
+  - `## Loop limit escalations` guidance (injected on `kind === 'limit'` turns only), directing
+    the Orchestrator to `"retry"` only when converging on a narrow in-scope defect and to
+    `"escalate"` on contradiction/flip-flop, complexity spirals, synthetic out-of-spec edge cases,
+    scope creep, or persistent reviewer divergence.
 - Decisions a machine addresses to `user`, and runs outside the autopilot, never reach it.
 - Whoever answers first wins: an answer from the user or the Strategist while the Orchestrator
   decides makes its answer void (noted in the journal). When the run ends, the call is cancelled;

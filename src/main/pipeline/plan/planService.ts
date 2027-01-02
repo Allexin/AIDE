@@ -14,6 +14,7 @@ import { clip, pipelineEvents } from '../events'
 import type { PipelineManager } from '../manager'
 import { applyOps, markDone, newPlan, nextTask, planDetail, planOutline, type PlanOp, type ReplacedAcceptance } from './planFile'
 import { PlanStore } from './planStore'
+import { analyzeScopeDrift, buildLoopIterations, computeLimitSignals, extractScopePatterns, formatLoopHistorySection, formatScopeSection, formatSignalsSection } from './limitContext'
 import { rootSetup, type GitSetup } from '../gitConfig'
 import { journalCommitsText, skippedLabel } from '../../../shared/pipelineCommits'
 
@@ -116,8 +117,21 @@ export const PERSISTENT_ORCHESTRATOR_ROLE = [
   'On every turn, rewrite "shiftNote" from scratch (concise <= 800 characters, 3-5 short facts covering key codebase/spec observations, unresolved risks, and non-obvious decisions in this shift; never append blindly).'
 ].join('\n\n')
 
+/** Dedicated guidance injected only on `kind === 'limit'` escalations (both stateless and persistent). */
+export const LIMIT_ESCALATION_GUIDANCE = [
+  '## Loop limit escalations',
+  'Before deciding between "retry" and "escalate", compare the full `## Loop iteration history` (every prior reviewer `blocking[]` finding and every earlier `retry` instruction) against the latest rejection, along with `## Loop convergence signals` and `## Scope & changed files`.',
+  'Choose `"answer"` with `"retry"` only when the loop is genuinely converging on a narrow, in-scope defect grounded in the spec and acceptance criteria; keep retry instructions concise, concrete, and strictly within `params.scope`.',
+  'Choose `"escalate"` (waking the Strategist with a clear `"reason"` and actionable `"proposal"`) when the history shows any of the following:',
+  '1. **Contradiction / flip-flop**: a reviewer rejects the direct consequence of its own or another reviewer\'s earlier requirement, or asks to revert/replace a previously requested design.',
+  '2. **Complexity spiral**: recent retries are fixing defects introduced by previous retry workarounds rather than converging on the original task spec.',
+  '3. **Synthetic / out-of-spec edge cases**: the blocking objection depends on hypothetical scenarios outside the task spec, acceptance criteria, or target runtime.',
+  '4. **Scope creep**: resolving the objection requires editing files outside `params.scope` or widening acceptance criteria, or out-of-scope edits have already occurred.',
+  '5. **Persistent reviewer divergence**: upstream reviewers repeatedly accept while one downstream reviewer repeatedly rejects with shifting or escalating demands.'
+].join('\n\n')
+
 /** Escalations of one step the Orchestrator answers in a run before the next goes to the Strategist. */
-const MAX_ORCHESTRATOR_ANSWERS_PER_STEP = 3
+export const MAX_ORCHESTRATOR_ANSWERS_PER_STEP = 3
 
 const SHIFT_NOTE_SCHEMA = {
   type: 'string',
@@ -1862,11 +1876,20 @@ export class PlanService extends EventEmitter {
       let prompt: string
       let persistentCall: { state: PersistentTurnState; buildBootstrap(previousNote: ShiftNoteRecord | null, currentPlan: PlanFile, currentTask: PlanTask, currentConfig: PlanOrchestrator): Promise<{ prompt: string; systemAppend: string } | null> } | undefined
 
+      const isLimit = escalation.kind === 'limit'
       if (!persistentActive) {
         if (currentAuto.shift?.sessionId || currentAuto.shift?.inFlight) this.invalidateShiftOnDisk(store, plan.id, 'config_changed')
         schema = escalationSchema(actions)
-        systemAppend = [ESCALATION_ROLE, '## This plan\'s instructions', config.prompt.trim(), '## Output', outputContract('escalationDecision', schema)].join('\n\n')
-        prompt = this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
+        systemAppend = [
+          ESCALATION_ROLE,
+          ...(isLimit ? [LIMIT_ESCALATION_GUIDANCE] : []),
+          '## This plan\'s instructions',
+          config.prompt.trim(),
+          '## Output',
+          outputContract('escalationDecision', schema)
+        ].join('\n\n')
+        prompt = await this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
+        if (!this.isSlotCurrent(projectPath, slot)) return
       } else {
         const prepared = await this.preparePersistentTurn(projectPath, store, plan, task, config, slot)
         if (!prepared) return
@@ -1879,18 +1902,30 @@ export class PlanService extends EventEmitter {
         ): Promise<{ prompt: string; systemAppend: string } | null> => {
           if (!currentConfig.escalations?.includes(escalation.kind) || !!currentConfig.shadow !== !!config.shadow) return null
           return {
-            prompt: this.persistentEscalationBootstrapPrompt(projectPath, currentPlan, currentTask, runId, escalation, actions, previousNote),
-            systemAppend: [PERSISTENT_ORCHESTRATOR_ROLE, '## This plan\'s instructions', currentConfig.prompt.trim(), '## Output', outputContract('escalationDecision', schema)].join('\n\n')
+            prompt: await this.persistentEscalationBootstrapPrompt(projectPath, currentPlan, currentTask, runId, escalation, actions, previousNote),
+            systemAppend: [
+              PERSISTENT_ORCHESTRATOR_ROLE,
+              ...(isLimit ? [LIMIT_ESCALATION_GUIDANCE] : []),
+              '## This plan\'s instructions',
+              currentConfig.prompt.trim(),
+              '## Output',
+              outputContract('escalationDecision', schema)
+            ].join('\n\n')
           }
         }
         if (prepared.turnState.resumed) {
           const latestAuto = store.readAutopilot(plan.id) ?? currentAuto
           prompt = await this.persistentEscalationResumedPrompt(projectPath, store, plan, task, latestAuto, runId, escalation, actions, prepared.turnState.shift.turns + 1, prepared.turnState.shift.lastUsedAt, schema)
           if (!this.isSlotCurrent(projectPath, slot)) return
-          systemAppend = [PERSISTENT_ORCHESTRATOR_ROLE, '## This plan\'s instructions', config.prompt.trim()].join('\n\n')
+          systemAppend = [
+            PERSISTENT_ORCHESTRATOR_ROLE,
+            ...(isLimit ? [LIMIT_ESCALATION_GUIDANCE] : []),
+            '## This plan\'s instructions',
+            config.prompt.trim()
+          ].join('\n\n')
         } else {
           const built = await buildBootstrap(prepared.previousShiftNote, plan, task, config)
-          if (!built) return
+          if (!built || !this.isSlotCurrent(projectPath, slot)) return
           prompt = built.prompt
           systemAppend = built.systemAppend
         }
@@ -1959,7 +1994,58 @@ export class PlanService extends EventEmitter {
     }
   }
 
-  private escalationPrompt(projectPath: string, plan: PlanFile, task: PlanTask, runId: string, escalation: Escalation, actions: string[]): string {
+  private async buildEscalationContextSections(
+    projectPath: string,
+    runId: string,
+    escalation: Escalation
+  ): Promise<{ scopeSection: string; loopHistorySection: string; signalsSection: string }> {
+    const snap = this.manager.runSnapshot(projectPath, runId)
+    const state = snap?.state ?? this.manager.runState(projectPath, runId)
+    const machine = snap?.machine ?? (state ? this.manager.machineEntry(projectPath, state.machineId)?.machine : undefined)
+    const params = this.manager.runParams(projectPath, runId)
+    const scopePatterns = extractScopePatterns(params)
+    const isLimit = escalation.kind === 'limit'
+
+    const changedFiles = (isLimit || scopePatterns.length > 0)
+      ? await this.manager.runChangedFiles(projectPath, runId)
+      : null
+    const scopeAnalysis = changedFiles !== null ? analyzeScopeDrift(params, changedFiles) : null
+    const scopeSection = formatScopeSection(scopeAnalysis, {
+      scopePatterns,
+      ...(isLimit ? { changedFiles } : {})
+    })
+
+    if (!isLimit || !state || !machine) {
+      return { scopeSection, loopHistorySection: '', signalsSection: '' }
+    }
+
+    const { loopLeafOrder, passes } = buildLoopIterations(
+      escalation.node,
+      machine,
+      state.history,
+      state.escalations,
+      (node, visit) => this.manager.output(projectPath, node, visit, runId)?.output
+    )
+    const orchestratorAnswersUsed = state.escalations.filter(
+      (e) => e.node === escalation.node && e.answer?.by === 'orchestrator'
+    ).length
+    const signals = computeLimitSignals({
+      blockId: escalation.node,
+      passes,
+      loopLeafOrder,
+      scopeAnalysis,
+      orchestratorAnswersUsed,
+      maxOrchestratorAnswers: MAX_ORCHESTRATOR_ANSWERS_PER_STEP
+    })
+
+    return {
+      scopeSection,
+      loopHistorySection: formatLoopHistorySection(passes),
+      signalsSection: formatSignalsSection(signals)
+    }
+  }
+
+  private async escalationPrompt(projectPath: string, plan: PlanFile, task: PlanTask, runId: string, escalation: Escalation, actions: string[]): Promise<string> {
     const store = this.store(projectPath)
     const report = this.manager.report(projectPath, runId)
     const state = this.manager.runState(projectPath, runId)
@@ -1967,12 +2053,16 @@ export class PlanService extends EventEmitter {
     const earlier = (state?.escalations ?? []).filter((e) => e.id !== escalation.id).map((e) => `- ${e.kind} at ${e.node}: ${clip(e.message.split('\n')[0], 200)} → ${e.answer ? `${e.answer.action} by the ${e.answer.by}${e.answer.text ? `: ${clip(e.answer.text, 300)}` : ''}` : 'open'}`)
     const source = escalation.source ? this.manager.output(projectPath, escalation.source.step, escalation.source.visit, runId) : null
     const journal = store.readJournal(plan.id).filter((e) => e.kind !== 'attention').slice(-JOURNAL_FOR_PROMPT).map(journalLine)
+    const { scopeSection, loopHistorySection, signalsSection } = await this.buildEscalationContextSections(projectPath, runId, escalation)
     const taskText = [`${task.id}: ${task.title}`, task.spec ? `Spec: ${task.spec}` : '', task.acceptance?.length ? `Acceptance: ${task.acceptance.join('; ')}` : '', machine ? `Machine: ${machine.id} — ${machine.description}` : ''].filter(Boolean).join('\n')
     return [
       planHeading(plan),
       `## Tasks\n\n${planDetail(plan, null)}`,
       `## The task this run does\n\n${taskText}`,
+      scopeSection,
       report ? `## The run so far\n\n${clip(JSON.stringify(compactReport(report)), REPORT_CHARS)}` : '',
+      loopHistorySection,
+      signalsSection,
       earlier.length ? `## Earlier decisions in this run\n\n${earlier.join('\n')}` : '',
       `## The escalation\n\nKind: ${escalation.kind}, at "${escalation.node}". Actions you can choose: ${actions.join(', ')}.\n\n${clip(escalation.message, ESCALATION_MESSAGE_CHARS)}`,
       source ? `## Output of "${source.step}" (visit ${source.visit}), which raised it\n\n${clip(typeof source.output === 'string' ? source.output : JSON.stringify(source.output, null, 2), SOURCE_OUTPUT_CHARS)}` : '',
@@ -1980,8 +2070,8 @@ export class PlanService extends EventEmitter {
     ].filter(Boolean).join('\n\n')
   }
 
-  private persistentEscalationBootstrapPrompt(projectPath: string, plan: PlanFile, task: PlanTask, runId: string, escalation: Escalation, actions: string[], previousNote: ShiftNoteRecord | null): string {
-    const full = this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
+  private async persistentEscalationBootstrapPrompt(projectPath: string, plan: PlanFile, task: PlanTask, runId: string, escalation: Escalation, actions: string[], previousNote: ShiftNoteRecord | null): Promise<string> {
+    const full = await this.escalationPrompt(projectPath, plan, task, runId, escalation, actions)
     const header = [
       `# Turn 1: Escalation inside task "${task.id}"`,
       `Current turn type: escalation inside a step (allowed verdicts: "answer", "escalate"; allowed actions: ${actions.join(', ')}).`
@@ -2010,17 +2100,22 @@ export class PlanService extends EventEmitter {
     const source = escalation.source ? this.manager.output(projectPath, escalation.source.step, escalation.source.visit, runId) : null
     const outside = await this.outsideCommits(projectPath, auto)
     const factual = factualRecordsSinceLastTurn(store, plan.id, state, lastUsedAt, escalation.id)
+    const { scopeSection, loopHistorySection, signalsSection } = await this.buildEscalationContextSections(projectPath, runId, escalation)
     const taskText = [`${task.id}: ${task.title}`, task.spec ? `Spec: ${task.spec}` : '', task.acceptance?.length ? `Acceptance: ${task.acceptance.join('; ')}` : '', machine ? `Machine: ${machine.id} — ${machine.description}` : ''].filter(Boolean).join('\n')
     return [
       `# Turn ${turn}: Escalation inside task "${task.id}"\n\nCurrent turn type: escalation inside a step (allowed verdicts: "answer", "escalate"; allowed actions: ${actions.join(', ')}). This turn's task, instructions, and output JSON schema supersede any previous turn's task or schema.`,
       compactPlanStateSection(plan, task.id),
       `## The task this run does\n\n${taskText}`,
+      scopeSection,
       report ? `## The run so far\n\n${clip(JSON.stringify(compactReport(report)), REPORT_CHARS)}` : '',
+      loopHistorySection,
+      signalsSection,
       earlier.length ? `## Earlier decisions in this run\n\n${earlier.join('\n')}` : '',
       `## The escalation\n\nKind: ${escalation.kind}, at "${escalation.node}". Actions you can choose: ${actions.join(', ')}.\n\n${clip(escalation.message, ESCALATION_MESSAGE_CHARS)}`,
       source ? `## Output of "${source.step}" (visit ${source.visit}), which raised it\n\n${clip(typeof source.output === 'string' ? source.output : JSON.stringify(source.output, null, 2), SOURCE_OUTPUT_CHARS)}` : '',
       outside.length ? `## Commits made outside the plan since the last step\n\n${outside.join('\n')}` : '',
       factual.length ? `## User and Strategist answers / notes since your last turn\n\n${factual.join('\n')}` : '',
+      escalation.kind === 'limit' ? LIMIT_ESCALATION_GUIDANCE : '',
       `## Output\n\n${outputContract('escalationDecision', schema)}`
     ].filter(Boolean).join('\n\n')
   }

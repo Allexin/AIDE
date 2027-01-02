@@ -12,7 +12,7 @@ import { ENGINE_VERSION } from '../engine/compat'
 import { parsePorcelain } from '../git'
 import { pipelineEvents } from '../events'
 import { buildRemotePlanView } from '../../remote/planView'
-import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, escalationSchema, ORCHESTRATOR_ROLE, orchestratorConfigHash, PERSISTENT_ORCHESTRATOR_ROLE, planGoalHash, PlanService, planSpecHash, readAccountSnapshot, SHIFT_NOTE_MAX_CHARS, type AccountSnapshot, type PlanEnvironment } from './planService'
+import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, escalationSchema, LIMIT_ESCALATION_GUIDANCE, MAX_ORCHESTRATOR_ANSWERS_PER_STEP, ORCHESTRATOR_ROLE, orchestratorConfigHash, PERSISTENT_ORCHESTRATOR_ROLE, planGoalHash, PlanService, planSpecHash, readAccountSnapshot, SHIFT_NOTE_MAX_CHARS, type AccountSnapshot, type PlanEnvironment } from './planService'
 import type { GitSetup } from '../gitConfig'
 import type { AutopilotState, JournalEntry, OrchestratorDecision, PlanFile } from '../../../shared/plan'
 import { checkModelAllowed, type CliModelSharingConfig } from '../../models/modelAllowlist'
@@ -3998,5 +3998,337 @@ describe('PlanService orchestrator model allowlist enforcement (REQ-7)', () => {
     expect(attentionOf(fx)?.reason).toContain('Model "sonnet" is not allowed for CLI "claude-code"')
     // Only turn 1 + failed resumed turn 2 ran; the fresh fallback shift aborted before spawning a 3rd CLI call.
     expect(fx.orchestratorPrompts).toHaveLength(2)
+  })
+})
+
+describe('Orchestrator loop-limit visibility & contradiction detection', () => {
+  const MULTI_REVIEW_LOOP: MachineDefinition = {
+    id: 'multi-review-loop',
+    name: 'Multi Review Loop',
+    description: 'Implements, runs checks, and runs two sequential reviewers',
+    engineVersion: ENGINE_VERSION,
+    params: { taskSpec: { type: 'string', description: 'What to do' }, scope: { type: 'string[]', required: false } },
+    defaults: { cli: 'claude-code' },
+    steps: [
+      {
+        type: 'loop',
+        id: 'build',
+        name: 'Implement and review',
+        maxIterations: 2,
+        steps: [
+          { type: 'agent', id: 'implement', role: 'roles/implementer.md', summary: 'Implements', output: 'implementerReport', task: '{{params.taskSpec}}' },
+          { type: 'check', id: 'checks', command: 'npm test', summary: 'Checks' },
+          { type: 'agent', id: 'review_neon', role: 'roles/implementer.md', summary: 'Neon review', output: 'reviewVerdict', repeatIf: "outputs.review_neon.verdict != 'accept'" },
+          { type: 'agent', id: 'review_opus', role: 'roles/implementer.md', summary: 'Opus review', output: 'reviewVerdict', repeatIf: "outputs.review_opus.verdict != 'accept'" }
+        ]
+      },
+      { type: 'commit', id: 'commit', review: 'algorithmic', prep: { type: 'agent', id: 'prep', role: 'roles/implementer.md', summary: 'Prepares', output: 'commitPrep', session: 'new' } }
+    ]
+  } as unknown as MachineDefinition
+
+  interface LoopFixture {
+    dir: string
+    manager: PipelineManager
+    plans: PlanService
+    orchestratorPrompts: AgentRequest[]
+    changedFiles: string[]
+    decide: (request: AgentRequest) => Partial<HeadlessResult>
+    stepAgent: (request: AgentRequest) => Partial<HeadlessResult>
+  }
+
+  function loopFixture(): LoopFixture {
+    const dir = join(root, `loop-${++counter}`)
+    mkdirSync(join(dir, 'aide', 'pipelines', 'roles'), { recursive: true })
+    writeFileSync(join(dir, 'aide', 'pipelines', 'multi-review-loop.json'), JSON.stringify(MULTI_REVIEW_LOOP))
+    writeFileSync(join(dir, 'aide', 'pipelines', 'guarded.json'), JSON.stringify(GUARDED))
+    writeFileSync(join(dir, 'aide', 'pipelines', 'feature.json'), JSON.stringify(MACHINE))
+    writeFileSync(join(dir, 'aide', 'pipelines', 'roles', 'implementer.md'), 'role')
+
+    const lfx: LoopFixture = {
+      dir,
+      orchestratorPrompts: [],
+      changedFiles: ['src/in-scope.ts', 'src/out-of-scope.ts', 'aide/plans/p.json'],
+      decide: () => next(),
+      stepAgent: () => ({ structured: { status: 'done', summary: 'did it', docsChanged: [], pipelineIssues: [] } })
+    } as unknown as LoopFixture
+
+    let sessions = 0
+    const env: ManagerEnvironment = {
+      runsRoot: (p) => join(p, '.aide', 'runs'),
+      libraryDirs: (p) => [{ dir: join(p, 'aide', 'pipelines'), source: 'shared' }],
+      headlessClis: () => ['claude-code'],
+      deps: () => ({
+        startAgent: (request) => {
+          const sessionId = request.resumeSessionId ?? `ls-${++sessions}`
+          let partial: Partial<HeadlessResult>
+          if (request.label.includes('plan-orchestrator')) {
+            lfx.orchestratorPrompts.push(request)
+            partial = lfx.decide(request)
+          } else if (request.label.endsWith(':prep')) {
+            partial = { structured: { commitMessage: 'Done\n\nCo-Authored-By: AIDE <aide@basov.link>', excluded: [], pipelineIssues: [] } }
+          } else {
+            partial = lfx.stepAgent(request)
+          }
+          return {
+            result: Promise.resolve({ ok: true, sessionId, structured: null, finalText: null, costUsd: 0.01, warnings: [], error: null, ...partial }),
+            cancel: async () => {}
+          }
+        },
+        runCheck: (options) => {
+          options.onOutput('checks ok\n')
+          return {
+            pid: 1,
+            done: Promise.resolve({ exitCode: 0, signal: null, timedOut: false, cancelled: false, spawnError: null, stdoutTail: 'checks ok', stderrTail: '' }),
+            cancel: async () => {}
+          }
+        },
+        git: {
+          workingDiff: async () => '+diff',
+          stagedDiff: async () => '+diff',
+          status: async () => lfx.changedFiles.map((path) => ({ path, kind: 'modified' as const, staged: true, unstaged: false })),
+          stagedRecordPaths: async () => [],
+          headSha: async () => 'head0',
+          commitIndex: async (_cwd, message) => ({ sha: 'sha1', files: ['src/in-scope.ts'], message })
+        }
+      })
+    }
+
+    lfx.manager = new PipelineManager(env)
+    lfx.plans = new PlanService(lfx.manager, {
+      userDir: (p) => join(p, '.aide', 'plans'),
+      headSha: async () => 'head0',
+      commitsSince: async () => []
+    })
+    return lfx
+  }
+
+  const isEscalationReq = (request: AgentRequest): boolean => JSON.stringify(request.outputSchema ?? {}).includes('"escalate"')
+
+  it('stateless limit escalation includes full loop iteration history, convergence/divergence signals, scope drift, 800-char retry text, LIMIT_ESCALATION_GUIDANCE, and keeps MAX_ORCHESTRATOR_ANSWERS_PER_STEP = 3', async () => {
+    expect(MAX_ORCHESTRATOR_ANSWERS_PER_STEP).toBe(3)
+    const lfx = loopFixture()
+    lfx.plans.create(lfx.dir, {
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'CHECK-LIMIT', escalations: ['limit'] },
+      tasks: [{ id: 'one', title: 'First', machine: 'multi-review-loop', params: { scope: ['src/in-scope.ts'] }, acceptance: ['works'] }]
+    })
+    lfx.plans.activate(lfx.dir, 'p')
+
+    let opusVisits = 0
+    lfx.stepAgent = (req) => {
+      if (req.label.endsWith(':implement')) return { structured: { status: 'done', summary: `Impl visit ${opusVisits + 1}`, docsChanged: [], pipelineIssues: [] } }
+      if (req.label.endsWith(':review_neon')) return { structured: { verdict: 'accept', blocking: [], non_blocking: [], summary: 'Neon accepts', pipelineIssues: [] } }
+      if (req.label.endsWith(':review_opus')) {
+        opusVisits++
+        return {
+          structured: {
+            verdict: 'reject',
+            blocking: [`Opus blocking finding #${opusVisits}: flip-flop design demand`],
+            non_blocking: [],
+            summary: `Opus rejects #${opusVisits}`,
+            pipelineIssues: []
+          }
+        }
+      }
+      return { structured: { status: 'done', summary: 'ok', docsChanged: [], pipelineIssues: [] } }
+    }
+
+    const longRetryInstruction = 'Keep changes strictly in src/in-scope.ts; ' + 'X'.repeat(550)
+    let limitAnswers = 0
+    lfx.decide = (req) => {
+      if (!isEscalationReq(req)) {
+        return { structured: { verdict: 'next', reason: 'start', proposal: '', handoff: '', params: { taskSpec: 'Do feature' } } }
+      }
+      limitAnswers++
+      return {
+        structured: {
+          verdict: 'answer',
+          action: 'retry',
+          text: `${longRetryInstruction} [retry ${limitAnswers}]`,
+          reason: `retry ${limitAnswers}`,
+          proposal: ''
+        }
+      }
+    }
+
+    await lfx.plans.run(lfx.dir)
+    // After 3 Orchestrator limit answers, the 4th limit escalation must be passed directly to the Strategist without a 4th Orchestrator call.
+    await until(() => pipelineEvents.since(lfx.dir, null, 0).some((e) => e.type === 'escalation' && e.data.quiet !== true))
+
+    const escCalls = lfx.orchestratorPrompts.filter(isEscalationReq)
+    expect(escCalls).toHaveLength(3)
+
+    // First limit escalation (after iterations 1 and 2)
+    const first = escCalls[0]
+    expect(first.systemAppend).toContain(LIMIT_ESCALATION_GUIDANCE)
+    expect(first.systemAppend).toContain('## Loop limit escalations')
+    expect(first.systemAppend).toContain('Contradiction / flip-flop')
+    expect(first.systemAppend).toContain('Complexity spiral')
+    expect(first.systemAppend).toContain('Synthetic / out-of-spec edge cases')
+    expect(first.systemAppend).toContain('Scope creep')
+    expect(first.systemAppend).toContain('Persistent reviewer divergence')
+
+    expect(first.prompt).toContain('## Loop iteration history')
+    expect(first.prompt).toContain('### Iteration 1')
+    expect(first.prompt).toContain('### Iteration 2')
+    expect(first.prompt).toContain('Opus blocking finding #1: flip-flop design demand')
+    expect(first.prompt).toContain('Opus blocking finding #2: flip-flop design demand')
+    expect(first.prompt).toContain('## Loop convergence signals')
+    expect(first.prompt).toContain('Reviewer divergence: upstream reviewer(s) (review_neon) accepted while "review_opus" rejected for 2 consecutive iterations.')
+    expect(first.prompt).toContain('Scope drift: 1 changed file(s) are outside params.scope: src/out-of-scope.ts.')
+    expect(first.prompt).toContain('Orchestrator answers on "build" so far: 0 / 3.')
+    expect(first.prompt).toContain('## Scope & changed files')
+    expect(first.prompt).toContain('params.scope: src/in-scope.ts')
+    expect(first.prompt).toContain('src/out-of-scope.ts')
+    expect(first.prompt).not.toContain('aide/plans/p.json')
+
+    // Second limit escalation (after iteration 3): preserves full >300-char prior retry instruction up to 800 chars and shows 1 / 3 answers used.
+    const second = escCalls[1]
+    expect(second.prompt).toContain('### Iteration 3')
+    expect(second.prompt).toContain(`${longRetryInstruction} [retry 1]`)
+    expect(second.prompt).toContain('Orchestrator answers on "build" so far: 1 / 3.')
+
+    // Third limit escalation shows 2 / 3 answers used, and the 4th is forwarded automatically by AIDE.
+    expect(escCalls[2].prompt).toContain('Orchestrator answers on "build" so far: 2 / 3.')
+    const fourthEsc = lfx.manager.activeRun(lfx.dir)!.state.escalations.at(-1)!
+    expect(fourthEsc.orchestrator).toMatchObject({ status: 'escalated', reason: expect.stringContaining('answered 3 escalations') })
+
+    await lfx.manager.abandon(lfx.dir, 'cleanup')
+  })
+
+  it('keeps non-limit escalations free of LIMIT_ESCALATION_GUIDANCE and loop history/signals, while surfacing scope when params.scope is set', async () => {
+    const lfx = loopFixture()
+    lfx.plans.create(lfx.dir, {
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'CHECK-STEP', escalations: ['step'] },
+      tasks: [{ id: 'one', title: 'First', machine: 'guarded', params: { scope: ['src/in-scope.ts'] } }]
+    })
+    lfx.plans.activate(lfx.dir, 'p')
+
+    let visits = 0
+    lfx.stepAgent = () => ({
+      structured: { status: ++visits === 1 ? 'plan_wrong' : 'done', summary: visits === 1 ? 'blocked once' : 'done', docsChanged: [], pipelineIssues: [] }
+    })
+    lfx.decide = (req) => isEscalationReq(req)
+      ? { structured: { verdict: 'answer', action: 'retry', text: 'Proceed', reason: 'ok', proposal: '' } }
+      : { structured: { verdict: 'next', reason: 'go', proposal: '', handoff: '', params: { taskSpec: 'Do it' } } }
+
+    await lfx.plans.run(lfx.dir)
+    await until(() => lfx.plans.snapshot(lfx.dir).autopilot?.attention?.kind === 'finished')
+
+    const escCall = lfx.orchestratorPrompts.find(isEscalationReq)!
+    expect(escCall.systemAppend).not.toContain('## Loop limit escalations')
+    expect(escCall.prompt).not.toContain('## Loop limit escalations')
+    expect(escCall.prompt).not.toContain('## Loop iteration history')
+    expect(escCall.prompt).not.toContain('## Loop convergence signals')
+    expect(escCall.prompt).toContain('## Scope & changed files')
+    expect(escCall.prompt).toContain('src/out-of-scope.ts')
+  })
+
+  it('wires loop history, signals, scope, and LIMIT_ESCALATION_GUIDANCE into persistent resumed and bootstrap limit escalations only', async () => {
+    const lfx = loopFixture()
+    lfx.plans.create(lfx.dir, {
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'CHECK-PERSISTENT', persistent: true, escalations: ['limit'] },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'multi-review-loop', params: { scope: ['src/in-scope.ts'] }, acceptance: ['works'] },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+    lfx.plans.activate(lfx.dir, 'p')
+
+    let opusVisits = 0
+    lfx.stepAgent = (req) => {
+      if (req.label.endsWith(':implement')) return { structured: { status: 'done', summary: 'implemented', docsChanged: [], pipelineIssues: [] } }
+      if (req.label.endsWith(':review_neon')) return { structured: { verdict: 'accept', blocking: [], non_blocking: [], summary: 'neon ok', pipelineIssues: [] } }
+      if (req.label.endsWith(':review_opus')) {
+        opusVisits++
+        if (opusVisits <= 2) {
+          return { structured: { verdict: 'reject', blocking: [`Persistent opus issue ${opusVisits}`], non_blocking: [], summary: 'opus reject', pipelineIssues: [] } }
+        }
+        return { structured: { verdict: 'accept', blocking: [], non_blocking: [], summary: 'opus accept', pipelineIssues: [] } }
+      }
+      return { structured: { status: 'done', summary: 'ok', docsChanged: [], pipelineIssues: [] } }
+    }
+
+    let orchCalls = 0
+    lfx.decide = (req) => {
+      orchCalls++
+      if (!isEscalationReq(req)) {
+        return { structured: { verdict: 'next', reason: 'next', proposal: '', handoff: '', params: orchCalls === 1 ? { taskSpec: 'Task 1' } : { taskSpec: 'Task 2', scope: null }, shiftNote: `note ${orchCalls}` } }
+      }
+      return { structured: { verdict: 'answer', action: 'retry', text: 'Fix opus issue within src/in-scope.ts', reason: 'narrow fix', proposal: '', shiftNote: 'handled limit' } }
+    }
+
+    await lfx.plans.run(lfx.dir)
+    await until(() => lfx.plans.snapshot(lfx.dir).autopilot?.attention?.kind === 'finished')
+
+    expect(lfx.orchestratorPrompts).toHaveLength(3)
+    const [turn1, turn2LimitResumed, turn3Next] = lfx.orchestratorPrompts
+
+    // Turn 1 (between-task bootstrap): no limit guidance or loop history.
+    expect(turn1.resumeSessionId).toBeUndefined()
+    expect(turn1.systemAppend).not.toContain('## Loop limit escalations')
+    expect(turn1.prompt).not.toContain('## Loop iteration history')
+
+    // Turn 2 (resumed persistent limit escalation): includes history, signals, scope, and LIMIT_ESCALATION_GUIDANCE.
+    expect(turn2LimitResumed.resumeSessionId).toBeDefined()
+    expect(turn2LimitResumed.systemAppend).toContain(PERSISTENT_ORCHESTRATOR_ROLE)
+    expect(turn2LimitResumed.systemAppend).toContain(LIMIT_ESCALATION_GUIDANCE)
+    expect(turn2LimitResumed.prompt).toContain('## Loop iteration history')
+    expect(turn2LimitResumed.prompt).toContain('Persistent opus issue 1')
+    expect(turn2LimitResumed.prompt).toContain('Persistent opus issue 2')
+    expect(turn2LimitResumed.prompt).toContain('## Loop convergence signals')
+    expect(turn2LimitResumed.prompt).toContain('Reviewer divergence: upstream reviewer(s) (review_neon) accepted while "review_opus" rejected for 2 consecutive iterations.')
+    expect(turn2LimitResumed.prompt).toContain('## Scope & changed files')
+    expect(turn2LimitResumed.prompt).toContain(LIMIT_ESCALATION_GUIDANCE)
+
+    // Turn 3 (resumed between-task decision): no limit guidance or loop history carried over.
+    expect(turn3Next.resumeSessionId).toBe(turn2LimitResumed.resumeSessionId)
+    expect(turn3Next.systemAppend).not.toContain('## Loop limit escalations')
+    expect(turn3Next.prompt).not.toContain('## Loop limit escalations')
+    expect(turn3Next.prompt).not.toContain('## Loop iteration history')
+    expect(turn3Next.prompt).not.toContain('## Loop convergence signals')
+
+    // Now test persistent BOOTSTRAP on a limit escalation (maxTurns: 1 forces fresh shift bootstrap on turn 2).
+    const boot = loopFixture()
+    boot.plans.create(boot.dir, {
+      id: 'p',
+      title: 'P',
+      orchestrator: { cli: 'claude-code', prompt: 'CHECK-BOOT', persistent: true, maxTurns: 1, escalations: ['limit'] },
+      tasks: [{ id: 'one', title: 'First', machine: 'multi-review-loop', params: { scope: ['src/in-scope.ts'] } }]
+    })
+    boot.plans.activate(boot.dir, 'p')
+    let bootOpus = 0
+    boot.stepAgent = (req) => {
+      if (req.label.endsWith(':implement')) return { structured: { status: 'done', summary: 'impl', docsChanged: [], pipelineIssues: [] } }
+      if (req.label.endsWith(':review_neon')) return { structured: { verdict: 'accept', blocking: [], non_blocking: [], summary: 'neon ok', pipelineIssues: [] } }
+      if (req.label.endsWith(':review_opus')) {
+        bootOpus++
+        return { structured: { verdict: 'reject', blocking: [`Bootstrap blocking #${bootOpus}`], non_blocking: [], summary: 'reject', pipelineIssues: [] } }
+      }
+      return { structured: { status: 'done', summary: 'ok', docsChanged: [], pipelineIssues: [] } }
+    }
+    boot.decide = (req) => isEscalationReq(req)
+      ? { structured: { verdict: 'escalate', action: null, text: '', reason: 'divergent reviewer', proposal: 'stop and adjust spec', shiftNote: 'escalated' } }
+      : { structured: { verdict: 'next', reason: 'go', proposal: '', handoff: '', params: { taskSpec: 'Task 1' }, shiftNote: 'started' } }
+
+    await boot.plans.run(boot.dir)
+    await until(() => pipelineEvents.since(boot.dir, null, 0).some((e) => e.type === 'escalation' && e.data.quiet !== true))
+
+    const bootLimitCall = boot.orchestratorPrompts.find(isEscalationReq)!
+    expect(bootLimitCall.resumeSessionId).toBeUndefined() // fresh bootstrap shift due to maxTurns: 1
+    expect(bootLimitCall.systemAppend).toContain(PERSISTENT_ORCHESTRATOR_ROLE)
+    expect(bootLimitCall.systemAppend).toContain(LIMIT_ESCALATION_GUIDANCE)
+    expect(bootLimitCall.prompt).toContain('# Turn 1: Escalation inside task "one"')
+    expect(bootLimitCall.prompt).toContain('## Loop iteration history')
+    expect(bootLimitCall.prompt).toContain('Bootstrap blocking #1')
+    expect(bootLimitCall.prompt).toContain('Bootstrap blocking #2')
+    expect(bootLimitCall.prompt).toContain('## Loop convergence signals')
+    expect(bootLimitCall.prompt).toContain('## Scope & changed files')
+    await boot.manager.abandon(boot.dir, 'cleanup')
   })
 })
