@@ -13,7 +13,7 @@ vi.mock('electron', () => ({
   BrowserWindow: class {}
 }))
 
-import { PtyManager, buildPtyLaunchEnv } from './ptyManager'
+import { PTY_DATA_FLUSH_MAX_BYTES, PTY_DATA_FLUSH_MS, PtyManager, buildPtyLaunchEnv } from './ptyManager'
 import { buildPowerShellHistoryInit, defaultShell, findExecutablePosix, isWindows } from '../platform'
 import { resolveProjectIsolationContext, writeProjectIsolationFlag } from '../config/projectIsolation'
 import * as cliRegistry from './cliTools/registry'
@@ -654,6 +654,303 @@ describe('Isolated plain-shell / wrapper shell history & PtyManager CLI blocking
     } finally {
       mgr.disposeAll()
       getByIdSpy.mockRestore()
+    }
+  })
+})
+
+describe('PtyManager terminal:data batching and title deduplication', () => {
+  function createControllablePty() {
+    let dataCb: ((data: string) => void) | null = null
+    let exitCb: ((e: { exitCode: number; signal?: number }) => void) | null = null
+    const pty = {
+      pid: 7777,
+      write: vi.fn(),
+      resize: vi.fn(),
+      kill: vi.fn(),
+      onData: (cb: (data: string) => void) => {
+        dataCb = cb
+      },
+      onExit: (cb: (e: { exitCode: number; signal?: number }) => void) => {
+        exitCb = cb
+      }
+    }
+    return {
+      pty,
+      emitData: (chunk: string) => dataCb?.(chunk),
+      emitExit: (exitCode = 0) => exitCb?.({ exitCode })
+    }
+  }
+
+  function spawnTabWithTool(mgr: PtyManager, tool: CliTool): { tabId: string } {
+    return (mgr as unknown as { spawnNewSessionTab(t: CliTool): { tabId: string } }).spawnNewSessionTab(tool)
+  }
+
+  it('coalesces terminal:data within an 8 ms fixed window while keeping raw side-effects synchronous', () => {
+    vi.useFakeTimers()
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-batch-'))
+    tempDirs.push(project)
+    const sent: Array<{ channel: string; payload: unknown }> = []
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn((channel: string, payload: unknown) => {
+          sent.push({ channel, payload })
+        })
+      }
+    } as unknown as import('electron').BrowserWindow
+
+    const ctrl = createControllablePty()
+    spawnMock.mockReturnValue(ctrl.pty)
+
+    const onPtyActivity = vi.fn()
+    const checkStartupHealth = vi.fn(() => 'pending' as const)
+    const tool: CliTool = {
+      ...createMinimalTool(),
+      onPtyActivity,
+      checkStartupHealth
+    }
+
+    const mgr = new PtyManager(fakeWin, project)
+    mgr.rawLogEnabled = true
+    try {
+      const { tabId } = spawnTabWithTool(mgr, tool)
+      const receivedRaw: string[] = []
+      mgr.subscribeToOutput(tabId, (chunk) => receivedRaw.push(chunk))
+
+      ctrl.emitData('chunk-1 ')
+      vi.advanceTimersByTime(3)
+      ctrl.emitData('chunk-2 ')
+      vi.advanceTimersByTime(3)
+      ctrl.emitData('chunk-3')
+
+      // Synchronous hooks must have run immediately for every raw chunk
+      expect(onPtyActivity).toHaveBeenCalledTimes(3)
+      expect(checkStartupHealth).toHaveBeenCalledTimes(3)
+      expect(receivedRaw).toEqual(['chunk-1 ', 'chunk-2 ', 'chunk-3'])
+      expect(sent.filter((e) => e.channel === 'cli:log')).toHaveLength(3)
+
+      // No terminal:data IPC has been sent before the 8 ms fixed window elapses
+      expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(0)
+
+      // Fixed window from first chunk (6 ms elapsed + 2 ms = 8 ms) flushes all three as one IPC
+      vi.advanceTimersByTime(PTY_DATA_FLUSH_MS - 6)
+      const dataEvents = sent.filter((e) => e.channel === 'terminal:data')
+      expect(dataEvents).toEqual([
+        { channel: 'terminal:data', payload: { tabId, data: 'chunk-1 chunk-2 chunk-3' } }
+      ])
+    } finally {
+      mgr.disposeAll()
+      vi.useRealTimers()
+    }
+  })
+
+  it('flushes immediately when accumulated buffer reaches the 64 KB cap', () => {
+    vi.useFakeTimers()
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-cap-'))
+    tempDirs.push(project)
+    const sent: Array<{ channel: string; payload: unknown }> = []
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn((channel: string, payload: unknown) => {
+          sent.push({ channel, payload })
+        })
+      }
+    } as unknown as import('electron').BrowserWindow
+
+    const ctrl = createControllablePty()
+    spawnMock.mockReturnValue(ctrl.pty)
+
+    const mgr = new PtyManager(fakeWin, project)
+    try {
+      const { tabId } = spawnTabWithTool(mgr, createMinimalTool())
+
+      const halfCap = 'x'.repeat(PTY_DATA_FLUSH_MAX_BYTES / 2)
+      ctrl.emitData(halfCap)
+      expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(0)
+
+      ctrl.emitData(halfCap)
+      // Flushed synchronously upon hitting 64 KB cap without waiting for the 8 ms timer
+      const dataEvents = sent.filter((e) => e.channel === 'terminal:data')
+      expect(dataEvents).toHaveLength(1)
+      expect((dataEvents[0].payload as { tabId: string; data: string }).tabId).toBe(tabId)
+      expect((dataEvents[0].payload as { tabId: string; data: string }).data.length).toBe(
+        PTY_DATA_FLUSH_MAX_BYTES
+      )
+
+      // Advancing past 8 ms does not emit a duplicate flush
+      vi.advanceTimersByTime(PTY_DATA_FLUSH_MS * 2)
+      expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(1)
+    } finally {
+      mgr.disposeAll()
+      vi.useRealTimers()
+    }
+  })
+
+  it('flushes pending buffered data before emitting terminal:tab-exited on pty.onExit', () => {
+    vi.useFakeTimers()
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-exit-flush-'))
+    tempDirs.push(project)
+    const sent: Array<{ channel: string; payload: unknown }> = []
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn((channel: string, payload: unknown) => {
+          sent.push({ channel, payload })
+        })
+      }
+    } as unknown as import('electron').BrowserWindow
+
+    const ctrl = createControllablePty()
+    spawnMock.mockReturnValue(ctrl.pty)
+
+    const mgr = new PtyManager(fakeWin, project)
+    try {
+      const { tabId } = spawnTabWithTool(mgr, createMinimalTool())
+
+      ctrl.emitData('final line before exit\r\n')
+      expect(sent).toHaveLength(0)
+
+      ctrl.emitExit(0)
+      expect(sent.map((e) => e.channel)).toEqual(['terminal:data', 'terminal:tab-exited'])
+      expect(sent[0].payload).toEqual({ tabId, data: 'final line before exit\r\n' })
+      expect(sent[1].payload).toEqual({ tabId })
+
+      vi.advanceTimersByTime(PTY_DATA_FLUSH_MS * 2)
+      expect(sent).toHaveLength(2)
+    } finally {
+      mgr.disposeAll()
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears pending timers and buffers on closeTab, rollbackFailedTabSpawn, disposeAll, and disposeAllAndWaitExit', async () => {
+    vi.useFakeTimers()
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-cleanup-'))
+    tempDirs.push(project)
+    const sent: Array<{ channel: string; payload: unknown }> = []
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn((channel: string, payload: unknown) => {
+          sent.push({ channel, payload })
+        })
+      }
+    } as unknown as import('electron').BrowserWindow
+
+    const mgr = new PtyManager(fakeWin, project)
+    try {
+      // 1. closeTab discards buffered data and cancels its timer
+      const ctrl1 = createControllablePty()
+      spawnMock.mockReturnValueOnce(ctrl1.pty)
+      const tab1 = spawnTabWithTool(mgr, createMinimalTool())
+      ctrl1.emitData('pending-close')
+      mgr.closeTab(tab1.tabId)
+      vi.advanceTimersByTime(PTY_DATA_FLUSH_MS * 2)
+      expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(0)
+
+      // 2. rollbackFailedTabSpawn discards buffered data and cancels its timer
+      const ctrl2 = createControllablePty()
+      spawnMock.mockReturnValueOnce(ctrl2.pty)
+      const tool2 = createMinimalTool()
+      const tab2 = spawnTabWithTool(mgr, tool2)
+      ctrl2.emitData('pending-rollback')
+      ;(
+        mgr as unknown as { rollbackFailedTabSpawn(id: string, t: CliTool, p?: unknown): void }
+      ).rollbackFailedTabSpawn(tab2.tabId, tool2, ctrl2.pty)
+      vi.advanceTimersByTime(PTY_DATA_FLUSH_MS * 2)
+      expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(0)
+
+      // 3. disposeAll discards all pending timers/buffers
+      const ctrl3 = createControllablePty()
+      spawnMock.mockReturnValueOnce(ctrl3.pty)
+      spawnTabWithTool(mgr, createMinimalTool())
+      ctrl3.emitData('pending-dispose-all')
+      mgr.disposeAll()
+      vi.advanceTimersByTime(PTY_DATA_FLUSH_MS * 2)
+      expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(0)
+
+      // 4. disposeAllAndWaitExit discards all pending timers/buffers
+      const mgrWait = new PtyManager(fakeWin, project)
+      try {
+        const ctrl4 = createControllablePty()
+        ctrl4.pty.kill = vi.fn(() => ctrl4.emitExit(0))
+        spawnMock.mockReturnValueOnce(ctrl4.pty)
+        spawnTabWithTool(mgrWait, createMinimalTool())
+        ctrl4.emitData('pending-dispose-wait')
+        const exited = await mgrWait.disposeAllAndWaitExit(1000)
+        expect(exited).toBe(true)
+        vi.advanceTimersByTime(PTY_DATA_FLUSH_MS * 2)
+        expect(sent.filter((e) => e.channel === 'terminal:data')).toHaveLength(0)
+      } finally {
+        mgrWait.disposeAll()
+      }
+    } finally {
+      mgr.disposeAll()
+      vi.useRealTimers()
+    }
+  })
+
+  it('fast-paths extractTitle without OSC prefix and deduplicates unchanged titles', () => {
+    vi.useFakeTimers()
+    const project = mkdtempSync(join(tmpdir(), 'aide-pty-title-dedup-'))
+    tempDirs.push(project)
+    const sent: Array<{ channel: string; payload: unknown }> = []
+    const fakeWin = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn((channel: string, payload: unknown) => {
+          sent.push({ channel, payload })
+        })
+      }
+    } as unknown as import('electron').BrowserWindow
+
+    const ctrl = createControllablePty()
+    spawnMock.mockReturnValue(ctrl.pty)
+
+    const detectTitleEvent = vi.fn()
+    const tool: CliTool = {
+      ...createMinimalTool(),
+      detectTitleEvent
+    }
+
+    const mgr = new PtyManager(fakeWin, project)
+    try {
+      const { tabId } = spawnTabWithTool(mgr, tool)
+
+      // No OSC prefix -> fast-path skip
+      ctrl.emitData('plain output without title')
+      expect(sent.filter((e) => e.channel === 'terminal:tab-title')).toHaveLength(0)
+      expect(detectTitleEvent).not.toHaveBeenCalled()
+
+      // First title emits IPC and calls detectTitleEvent
+      ctrl.emitData('\x1b]0;OpenCode — Building\x07')
+      expect(sent.filter((e) => e.channel === 'terminal:tab-title')).toEqual([
+        { channel: 'terminal:tab-title', payload: { tabId, title: 'OpenCode — Building' } }
+      ])
+      expect(detectTitleEvent).toHaveBeenCalledTimes(1)
+      expect(detectTitleEvent).toHaveBeenLastCalledWith(tabId, null, 'OpenCode — Building')
+
+      // Repeated identical title (both BEL and ST terminated, and split across chunks) is skipped
+      ctrl.emitData('\x1b]0;OpenCode — Building\x07')
+      ctrl.emitData('\x1b]2;OpenCode — Building\x1b\\')
+      ctrl.emitData('\x1b]0;OpenCode — ')
+      ctrl.emitData('Building\x07')
+      expect(sent.filter((e) => e.channel === 'terminal:tab-title')).toHaveLength(1)
+      expect(detectTitleEvent).toHaveBeenCalledTimes(1)
+
+      // New distinct title emits IPC and calls detectTitleEvent with previous title
+      ctrl.emitData('\x1b]0;OpenCode — Idle\x07')
+      expect(sent.filter((e) => e.channel === 'terminal:tab-title')).toHaveLength(2)
+      expect(sent.filter((e) => e.channel === 'terminal:tab-title')[1].payload).toEqual({
+        tabId,
+        title: 'OpenCode — Idle'
+      })
+      expect(detectTitleEvent).toHaveBeenCalledTimes(2)
+      expect(detectTitleEvent).toHaveBeenLastCalledWith(tabId, 'OpenCode — Building', 'OpenCode — Idle')
+    } finally {
+      mgr.disposeAll()
+      vi.useRealTimers()
     }
   })
 })

@@ -74,6 +74,10 @@ type StartupResult = 'ok' | 'dead' | 'unknown'
 const READY_TIMEOUT_MS = 15000
 const EXIT_TIMEOUT_MS = 5000
 
+/** Fixed-window IPC coalescing for outgoing `terminal:data` chunks per tab. */
+export const PTY_DATA_FLUSH_MS = 8
+export const PTY_DATA_FLUSH_MAX_BYTES = 64 * 1024
+
 let tabIdCounter = 0
 function nextTabId(): string {
   return `tab-${++tabIdCounter}`
@@ -148,6 +152,8 @@ export class PtyManager {
   private prevTitleCache = new Map<string, string>()
   private outputListeners = new Map<string, Set<(data: string) => void>>()
   private submitQueues = new Map<string, Promise<void>>()
+  private pendingData = new Map<string, string>()
+  private pendingDataTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Last transcript_path a hook bound for a tab — used to rebind only on change. */
   private hookBoundPath = new Map<string, string>()
   /** Closed/killed PTYs whose `onExit` has not yet fired, retained so retries never
@@ -600,6 +606,7 @@ export class PtyManager {
     this.healthChecks.delete(tabId)
     this.outputListeners.delete(tabId)
     this.submitQueues.delete(tabId)
+    this.clearPendingTerminalData(tabId)
     tabActivity.forget(tabId)
     try {
       tab.pty.kill()
@@ -739,6 +746,7 @@ export class PtyManager {
       this.healthChecks.clear()
       this.outputListeners.clear()
       this.submitQueues.clear()
+      this.clearAllPendingTerminalData()
       this.hookBoundPath.clear()
       return allExited && this.pendingExits.size === 0
     } finally {
@@ -767,6 +775,7 @@ export class PtyManager {
     this.titleCache.clear()
     this.outputListeners.clear()
     this.submitQueues.clear()
+    this.clearAllPendingTerminalData()
   }
 
   getActiveSessions(): { tabId: string; sessionId: string | null; title: string; toolId: string }[] {
@@ -894,6 +903,7 @@ export class PtyManager {
     this.prevTitleCache.delete(tabId)
     this.outputListeners.delete(tabId)
     this.submitQueues.delete(tabId)
+    this.clearPendingTerminalData(tabId)
     tabActivity.forget(tabId)
     this.unwireHooks(tabId)
     try {
@@ -955,6 +965,8 @@ export class PtyManager {
   }
 
   private extractTitle(tabId: string, data: string): void {
+    if (!this.titleBufs.has(tabId) && !data.includes('\x1b]')) return
+
     const buf = (this.titleBufs.get(tabId) ?? '') + data
 
     const m = /\x1b\](?:0|2);([^\x07\x1b]*)\x07/.exec(buf)
@@ -963,8 +975,12 @@ export class PtyManager {
     if (m?.[1]) {
       const title = m[1].trim()
       if (title) {
-        const tab = this.tabs.get(tabId)
         const prev = this.prevTitleCache.get(tabId) ?? null
+        if (title === prev) {
+          this.titleBufs.delete(tabId)
+          return
+        }
+        const tab = this.tabs.get(tabId)
         this.prevTitleCache.set(tabId, title)
         this.titleCache.set(tabId, title)
         this.send('terminal:tab-title', { tabId, title })
@@ -979,6 +995,49 @@ export class PtyManager {
         this.titleBufs.delete(tabId)
       }
     }
+  }
+
+  private enqueueTerminalData(tabId: string, data: string): void {
+    if (data.length === 0 || !this.tabs.has(tabId)) return
+    const next = (this.pendingData.get(tabId) ?? '') + data
+    this.pendingData.set(tabId, next)
+    if (next.length >= PTY_DATA_FLUSH_MAX_BYTES) {
+      this.flushTerminalData(tabId)
+    } else if (!this.pendingDataTimers.has(tabId)) {
+      const timer = setTimeout(() => this.flushTerminalData(tabId), PTY_DATA_FLUSH_MS)
+      this.pendingDataTimers.set(tabId, timer)
+    }
+  }
+
+  private flushTerminalData(tabId: string): void {
+    const timer = this.pendingDataTimers.get(tabId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      this.pendingDataTimers.delete(tabId)
+    }
+    const buffered = this.pendingData.get(tabId)
+    if (buffered === undefined) return
+    this.pendingData.delete(tabId)
+    if (buffered.length > 0) {
+      this.send('terminal:data', { tabId, data: buffered })
+    }
+  }
+
+  private clearPendingTerminalData(tabId: string): void {
+    const timer = this.pendingDataTimers.get(tabId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      this.pendingDataTimers.delete(tabId)
+    }
+    this.pendingData.delete(tabId)
+  }
+
+  private clearAllPendingTerminalData(): void {
+    for (const timer of this.pendingDataTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.pendingDataTimers.clear()
+    this.pendingData.clear()
   }
 
   /** The CLI's command line with what AIDE adds to the launch, or undefined for a plain shell. */
@@ -1036,7 +1095,7 @@ export class PtyManager {
       this.extractTitle(tabId, data)
       tool?.onPtyActivity?.(tabId)
       this.outputListeners.get(tabId)?.forEach((cb) => cb(data))
-      this.send('terminal:data', { tabId, data })
+      this.enqueueTerminalData(tabId, data)
       if (this.rawLogEnabled) {
         const escaped = data.replace(/[^\x20-\x7e\t\n]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`)
         this.send('cli:log', { channel: `pty-raw[${tabId}]`, message: escaped })
@@ -1053,6 +1112,7 @@ export class PtyManager {
       resolveExit = resolve
     })
     pty.onExit(({ exitCode, signal }) => {
+      this.flushTerminalData(tabId)
       const tab = this.tabs.get(tabId)
       if (tab) tab.exited = true
       this.pendingExits.delete(tabId)

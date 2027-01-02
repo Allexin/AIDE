@@ -14,6 +14,18 @@ import {
   clearCtrlHoverState
 } from './terminalShortcuts'
 import {
+  buildWheelReport,
+  isMouseReportEvent,
+  stripMouseModeControlSequences,
+  updateMouseTrackingFromData,
+  type MouseTrackingState
+} from './terminalMouseMode'
+import {
+  attachWebglAddon,
+  createTerminalWebglState,
+  type TerminalWebglState
+} from './terminalRenderer'
+import {
   DEFAULT_CLI_FONT_SCALE,
   computeTerminalFontSize
 } from '../../../../shared/terminalFont'
@@ -70,57 +82,6 @@ interface FitFn {
   focus: () => void
 }
 
-const SGR_MOUSE_EVENT_RE = /^\x1b\[<(\d+);(\d+);(\d+)([mM])$/
-const X10_MOUSE_EVENT_RE = /^\x1b\[M[\x00-\xff]{3}$/
-const MOUSE_PRIVATE_MODES = new Set(['9', '1000', '1001', '1002', '1003', '1005', '1006', '1015', '1016'])
-
-function isMouseReportEvent(data: string): boolean {
-  return SGR_MOUSE_EVENT_RE.test(data) || X10_MOUSE_EVENT_RE.test(data)
-}
-
-function stripMouseModeControlSequences(data: string): string {
-  // Drop DEC private mouse mode toggles so xterm keeps normal text selection.
-  return data.replace(/\x1b\[\?([0-9;]+)([hl])/g, (_full, modes: string, action: string) => {
-    const kept = modes
-      .split(';')
-      .map((m) => m.trim())
-      .filter((m) => m.length > 0 && !MOUSE_PRIVATE_MODES.has(m))
-
-    if (kept.length === 0) return ''
-    return `\x1b[?${kept.join(';')}${action}`
-  })
-}
-
-// Tracks whether the foreground app (e.g. Claude Code) enabled mouse tracking and
-// which encoding it requested. We strip these modes from xterm's view to keep text
-// selection working, but we still need to know they're active so the mouse wheel can
-// be forwarded to the app as scroll reports instead of being turned into arrow keys.
-interface MouseTrackingState {
-  enabled: boolean
-  sgr: boolean
-}
-
-function updateMouseTrackingFromData(data: string, state: MouseTrackingState): void {
-  const re = /\x1b\[\?([0-9;]+)([hl])/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(data)) !== null) {
-    const on = m[2] === 'h'
-    for (const mode of m[1].split(';').map((s) => s.trim())) {
-      if (mode === '1000' || mode === '1002' || mode === '1003') state.enabled = on
-      else if (mode === '1006') state.sgr = on
-    }
-  }
-}
-
-function buildWheelReport(state: MouseTrackingState, up: boolean, col: number, row: number): string {
-  const btn = up ? 64 : 65
-  if (state.sgr) {
-    return `\x1b[<${btn};${col};${row}M`
-  }
-  // X10 encoding fallback (button + coordinates offset by 32)
-  return `\x1b[M${String.fromCharCode(32 + btn)}${String.fromCharCode(32 + col)}${String.fromCharCode(32 + row)}`
-}
-
 // ── TerminalTab: one xterm.js instance per session tab ───────────────────────
 
 interface TerminalTabProps {
@@ -130,13 +91,26 @@ interface TerminalTabProps {
   isLocked: boolean
   onMount: (tabId: string, fit: FitFn) => void
   onUnmount: (tabId: string) => void
+  onRegisterData: (tabId: string, handler: (data: string) => void) => void
+  onUnregisterData: (tabId: string) => void
   onAttention: (tabId: string) => void
 }
 
-function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, onAttention }: TerminalTabProps): React.ReactElement {
+function TerminalTab({
+  tabId,
+  toolId,
+  isActive,
+  isLocked,
+  onMount,
+  onUnmount,
+  onRegisterData,
+  onUnregisterData,
+  onAttention
+}: TerminalTabProps): React.ReactElement {
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
+  const webglStateRef = useRef<TerminalWebglState>(createTerminalWebglState())
   const toolIdRef = useRef(toolId)
   const isLockedRef = useRef(isLocked)
   // Tracks the foreground app's mouse-tracking state so the wheel can be forwarded
@@ -195,6 +169,8 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
+
+    webglStateRef.current = createTerminalWebglState()
 
     const terminal = new Terminal({
       theme: VS_DARK_THEME,
@@ -463,17 +439,13 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
       window.editorApi.terminalWrite(tabId, data)
     })
 
-    // Subscribe to PTY data for this tab
-    const removeData = window.editorApi.onTerminalData((receivedTabId, data) => {
-      if (receivedTabId === tabId) {
-        // Track mouse-mode toggles before stripping them from xterm's view, so the
-        // wheel handler knows whether to forward scroll reports to the app.
-        updateMouseTrackingFromData(data, mouseTrackingRef.current)
-        terminal.write(stripMouseModeControlSequences(data))
-      }
+    // Register PTY data handler with TerminalPanel's single IPC dispatcher
+    onRegisterData(tabId, (data) => {
+      // Track mouse-mode toggles before stripping them from xterm's view, so the
+      // wheel handler knows whether to forward scroll reports to the app.
+      updateMouseTrackingFromData(data, mouseTrackingRef.current)
+      terminal.write(stripMouseModeControlSequences(data))
     })
-
-
 
     // Initial fit if active and terminal fits its visible container
     if (isActive && (!swapPanelsOnFocusRef.current || focusedPanelRef.current === 'terminal')) {
@@ -493,13 +465,24 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onWindowBlur)
       oscDisposable.dispose()
-      removeData()
+      onUnregisterData(tabId)
       onUnmount(tabId)
       terminal.dispose()
       terminalRef.current = null
       fitAddonRef.current = null
     }
   }, [tabId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Attach hardware-accelerated WebGL2 renderer only while this tab is active
+  // so at most one terminal WebGL context is alive per window.
+  useEffect(() => {
+    const terminal = terminalRef.current
+    if (!terminal || !isActive) return undefined
+    return attachWebglAddon(terminal, {
+      isActive,
+      state: webglStateRef.current
+    })
+  }, [isActive, tabId])
 
   // Live-update xterm font size when global terminal font size or per-CLI scale changes
   useEffect(() => {
@@ -669,6 +652,8 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
 
   // Map of tabId → fit+focus functions (populated by TerminalTab on mount)
   const fitFunctions = useRef<Map<string, FitFn>>(new Map())
+  // Map of tabId → PTY data handler (dispatched in O(1) from a single IPC listener)
+  const dataHandlersRef = useRef<Map<string, (data: string) => void>>(new Map())
   const containerRef = useRef<HTMLDivElement>(null)
 
   // Track whether fit() calls are allowed: always when focus-swap is disabled,
@@ -691,6 +676,21 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
 
   const handleUnmount = useCallback((tabId: string) => {
     fitFunctions.current.delete(tabId)
+  }, [])
+
+  const handleRegisterData = useCallback((tabId: string, handler: (data: string) => void) => {
+    dataHandlersRef.current.set(tabId, handler)
+  }, [])
+
+  const handleUnregisterData = useCallback((tabId: string) => {
+    dataHandlersRef.current.delete(tabId)
+  }, [])
+
+  // Single IPC listener for PTY data across all open terminal tabs
+  useEffect(() => {
+    return window.editorApi.onTerminalData((tabId, data) => {
+      dataHandlersRef.current.get(tabId)?.(data)
+    })
   }, [])
 
   const handleAttention = useCallback((tabId: string) => {
@@ -1057,6 +1057,8 @@ export default function TerminalPanel({ style }: TerminalPanelProps): React.Reac
             isLocked={remoteLockedTabs.has(tab.tabId)}
             onMount={handleMount}
             onUnmount={handleUnmount}
+            onRegisterData={handleRegisterData}
+            onUnregisterData={handleUnregisterData}
             onAttention={handleAttention}
           />
         ))}

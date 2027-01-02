@@ -37,6 +37,7 @@ Coalesces a burst of events into one piece of work. The delay is the burst windo
 guess about when something finishes.
 
 - `filetree/watcher` — git refresh (300 ms) and FS change batches.
+- `pty/ptyManager` — fixed-window coalescing of outgoing `terminal:data` IPC pushes per tab (8 ms window, 64 KB immediate-flush cap).
 - `filetree/fileIndex` — index rebuild; the delay grows with the last build time.
 - `toolbar/toolbarWatcher` — toolbar config reload.
 - CLI scanners (`codexScanner`, `devinScanner`, `openCodeScanner`, `cursorAgentStoreScanner`) — re-scan after watch events.

@@ -90,9 +90,13 @@ export const useSessionStore = create<SessionState>((set) => ({
     })),
 
   updateSlug: (tabId: string, slug: string) =>
-    set((state) => ({
-      tabs: state.tabs.map((t) => (t.tabId === tabId ? { ...t, slug } : t))
-    })),
+    set((state) => {
+      const idx = state.tabs.findIndex((t) => t.tabId === tabId)
+      if (idx === -1 || state.tabs[idx].slug === slug) return state
+      return {
+        tabs: state.tabs.map((t, i) => (i === idx ? { ...t, slug } : t))
+      }
+    }),
 
   updateSessionId: (tabId: string, sessionId: string) =>
     set((state) => ({
