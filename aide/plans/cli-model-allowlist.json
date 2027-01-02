@@ -1,0 +1,189 @@
+{
+  "id": "cli-model-allowlist",
+  "title": "Per-CLI Shared Models Allowlist, Update Checker & models_list MCP",
+  "goal": "Give users per-CLI manual checkbox control over which models are shared with AIDE agents and pipelines (with CLI default always allowed), expose a zero-subprocess models_list MCP tool with normalized search, enforce configured allowlists in subagent_spawn and pipeline validate/start, and run an opt-in per-CLI background model update checker with Settings UI and Status Bar notifications.",
+  "spec": "docs/cli-model-allowlist-spec.md",
+  "state": "done",
+  "revision": 5,
+  "orchestrator": {
+    "cli": "codex",
+    "effort": "low",
+    "prompt": "Check that the completed task met all of its acceptance criteria and followed docs/cli-model-allowlist-spec.md without regressing existing CLI tools, subagents, or pipelines. Wake the Strategist if a run changed a shared interface differently from the spec, if a reviewer flagged a proxy/isolation/persistence bug or broken test invariant (such as serverInstructions <= 240 chars), or if the run ended without a commit. You may answer a limit escalation with retry once when the last review findings are small and concrete; pass everything else on.",
+    "maxUnreviewed": 3,
+    "escalations": [
+      "limit"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "model-allowlist-core",
+      "title": "Allowlist config model, matcher, and catalog cache store",
+      "status": "done",
+      "phase": "Slice 1: Core Allowlist, Discovery & Update Checker",
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §1 and REQ-1 of docs/cli-model-allowlist-spec.md: add CliModelSharingConfig (`restrictModels`, `allowedModels`, `autoCheckModels`) and typed helpers (`getCliModelSharingConfig`, `updateCliModelSharingConfig`) to src/main/config/appConfig.ts; create src/main/models/modelAllowlist.ts (`CliModelInfo`, `normalizeModelForCheck`, `checkModelAllowed` with OpenCode `#variant` base matching and default-always-allowed semantics, and `matchModelQuery` with normalized token + minor-version fallback matching); create src/main/models/modelCatalogStore.ts for `<userData>/aide-cli-models.json` persistence, initial `seenModelIds` seeding, and diff helpers (`computeCliModelDiff`: `missingAllowedModels`, `newModelIds`). Add thorough unit tests and commit docs/cli-model-allowlist-spec.md alongside this change."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#1-data-model--storage-srcmainconfigappconfigts-srcmainmodels",
+      "acceptance": [
+        "AppConfig persists optional cliModels (CliModelSharingConfig: restrictModels, allowedModels, autoCheckModels) with getCliModelSharingConfig and updateCliModelSharingConfig helpers without breaking existing aide-config.json files",
+        "checkModelAllowed allows omitted/empty model always, allows any model when restrictModels is false, strictly rejects unlisted models when restrictModels is true (including empty allowedModels = default-only), and matches OpenCode #variant models against base model before '#'",
+        "matchModelQuery matches case-insensitively across id, name, and provider with separator normalization and minor-version fallback so 'hy4.1' matches 'opencode/hy4-flash-free' and 'Opus' matches 'claude-opus-5-5-high' without matching unrelated models",
+        "modelCatalogStore persists and loads <userData>/aide-cli-models.json cleanly, tolerates missing/corrupt files, and computes missingAllowedModels and unseen newModelIds without clearing user selections on error",
+        "docs/cli-model-allowlist-spec.md is committed alongside this change; unit tests, npm run typecheck, and npm test pass"
+      ]
+    },
+    {
+      "id": "cli-model-discovery",
+      "title": "Per-CLI model discovery adapters and parsers for all 6 headless CLIs",
+      "status": "done",
+      "phase": "Slice 1: Core Allowlist, Discovery & Update Checker",
+      "after": [
+        "model-allowlist-core"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §2 and REQ-2 of docs/cli-model-allowlist-spec.md: create src/main/models/cliModelDiscovery.ts with `supportsModelAutoCheck`, `discoverCliModels`, and exported pure parsers for all 6 headless CLIs (`antigravity`, `codex`, `open-code`, `cursor-agent`, `devin`, `claude-code`). Reuse existing executable resolvers (`resolveAntigravityExecutable`, `resolveExecutable`, `resolveOpenCodeExecutable`, `resolveCursorExecutable`), `getEnvOverrides()` proxy env (preserving `NODE_USE_ENV_PROXY: '1'` for cursor-agent), and optional `ProjectIsolationContext`. For `open-code`, run `opencode models --standalone` and enrich `provider` (prefix before `/`) and human-readable `name` from `opencode.db` `kv['models-dev:v7:catalog']` gzipped `base` JSON via read-only SQLite (falling back cleanly to slug if unavailable). For `codex`, read `CODEX_HOME/models_cache.json` locally. For `claude-code`, return standard aliases (`opus`, `sonnet`, `haiku`, `opus[1m]`, `sonnet[1m]`) with `source: 'aliases'`. Add comprehensive unit tests with fixture outputs and temp DB/cache files (no live network calls)."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#2-per-cli-discovery-adapters-srcmainmodelsclimodeldiscoveryts",
+      "acceptance": [
+        "All 6 headless CLIs (antigravity, codex, open-code, cursor-agent, devin, claude-code) are handled by discoverCliModels with supportsModelAutoCheck returning false only for claude-code",
+        "Pure parsers accurately parse real CLI output formats for antigravity (tab-separated), codex (models_cache.json), open-code (provider/model + opencode.db kv['models-dev:v7:catalog'] gzipped base names with graceful fallback), cursor-agent ('id - Name' with ANSI stripping), devin (indented family/model lines), and claude-code (standard aliases)",
+        "Subprocess discovery uses each CLI's existing executable resolver, getEnvOverrides() proxy env (including NODE_USE_ENV_PROXY for cursor-agent), optional ProjectIsolationContext, bounded timeout, windowsHide: true, and returns structured { ok: false, error } without throwing on failure",
+        "Unit tests cover every parser, opencode.db gzipped catalog enrichment + fallback, proxy/isolation env wiring, and timeout/error handling without live network calls; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "model-update-checker",
+      "title": "Background model update checker, status summary, and lifecycle wiring",
+      "status": "done",
+      "phase": "Slice 1: Core Allowlist, Discovery & Update Checker",
+      "after": [
+        "cli-model-discovery"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement §3 and REQ-3 of docs/cli-model-allowlist-spec.md, plus resolve Slice 1 review followups f1 and f2:\n1. Followups f1 & f2:\n   - src/main/config/appConfig.ts: trim `toolId` in `getCliModelSharingConfig` and `updateCliModelSharingConfig` so in-memory indexing matches `sanitizeCliModelsMap` on load.\n   - src/main/models/modelCatalogStore.ts: lazily initialize from disk once on first read/write when `initModelCatalogStore()` has not been called yet, so saving before explicit init never overwrites existing cached entries on disk; add a regression test proving pre-init save preserves existing entries.\n2. Background model update checker: create src/main/models/modelUpdateChecker.ts (`initModelUpdateChecker`, `stopModelUpdateChecker`, `refreshCliModels`, `checkAutoEnabledCliModels`, `getCliModelsSummary`, `markCliModelsSeen`, `broadcastCliModelsStatus`), wire lifecycle init/stop in src/main/index.ts alongside `initUpdater()`, and document the 24h check interval in docs/timers.md. Ensure per-CLI opt-in (`autoCheckModels === true`), concurrent refresh deduplication, first-fetch `seenModelIds` seeding, safe preservation of `allowedModels` on fetch errors, and `'cli-models:status-changed'` broadcast to all non-destroyed BrowserWindows. Add thorough unit tests."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#3-background-model-update-checker-srcmainmodelsmodelupdatecheckerts",
+      "acceptance": [
+        "initModelUpdateChecker / stopModelUpdateChecker are wired in src/main/index.ts with startup stale check (>24h) and 24h interval, documented in docs/timers.md",
+        "Auto-check runs only for CLIs that are activated, installed, supportsModelAutoCheck === true, and have autoCheckModels === true; concurrent refreshCliModels calls for the same CLI deduplicate cleanly",
+        "Transient fetch errors record lastError without marking existing allowedModels as missing or unchecking user selections; first successful fetch seeds seenModelIds without spamming new-model alerts",
+        "getCliModelsSummary computes per-CLI and aggregate missingAllowedModels and unseen newModelIds, markCliModelsSeen updates seenModelIds, and 'cli-models:status-changed' is broadcast to all non-destroyed BrowserWindows on status changes",
+        "Followups f1 and f2 resolved: appConfig.ts trims toolId in getCliModelSharingConfig/updateCliModelSharingConfig; modelCatalogStore.ts lazily initializes from disk on first read/write when uninitialized (with a regression test verifying an existing cache file is preserved)",
+        "Unit tests verify startup/interval checks, opt-in filtering, deduplication, error preservation, first-fetch seeding, markSeen, broadcasts, and f1/f2 fixes; npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "mcp-models-and-subagents",
+      "title": "Core models_list MCP tool, subagent_spawn allowlist enforcement, and agent docs",
+      "status": "done",
+      "phase": "Slice 2: MCP models_list & Hard Enforcement",
+      "after": [
+        "model-update-checker"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 2 part 1 (REQ-5, REQ-6, REQ-8) of docs/cli-model-allowlist-spec.md, plus resolve Slice 1 followups f3 and f5:\n1. Standalone `models_list` core MCP tool (src/main/pipeline/mcp/modelTools.ts, src/main/pipeline/mcp/tools.ts, src/main/pipeline/index.ts):\n   - Create `ModelToolEnvironment` and `buildModelTools(env)` implementing `models_list({ cli?, query? })`.\n   - Zero live CLI subprocess calls: read strictly from `getCliModelSharingConfig(cliId)` and `getCliModelCatalog(cliId)` (using `CLAUDE_CODE_MODEL_ALIASES` as metadata lookup fallback for `claude-code` when uncached).\n   - Scope strictly to enabled (`activeHeadlessToolsForProject`), installed (`tool.isInstalled()`), and project-allowed (`checkCliAllowed`) CLIs; never expose disabled CLIs.\n   - Return per CLI `{ id, name, restricted, defaultAllowed: true, models: CliModelInfo[] }` where `models` contains the user's shared `allowedModels` enriched with cached `name`/`provider` (or `[]` when unconfigured). When `query` is provided, filter `models` using `matchModelQuery` and include only CLIs with at least one matching model.\n   - Register in `buildPipelineTools()` (`src/main/pipeline/mcp/tools.ts` -> core `aide` server, ungated `toolFeature === null`, automatically included in `coreEagerTools`) and wire in `buildToolsForProject()` (`src/main/pipeline/index.ts`).\n2. `subagent_spawn` discovery & hard allowlist enforcement (src/main/pipeline/mcp/subagentTools.ts, src/main/agents/subagents.ts, src/main/pipeline/index.ts):\n   - Add optional `cliModels?(cliId: string): { restricted: boolean; models: CliModelInfo[] }` and `checkModelAllowed?(cli: string, model: string | undefined): CheckModelAllowedResult` to `SubagentToolEnvironment` (preserving existing test harness compatibility when omitted) and wire both in `buildToolsForProject()`.\n   - When `cliModels` is provided, enrich each CLI in `subagent_spawn()` discovery output with `restricted` and `models`.\n   - Enforce `checkModelAllowed` in `subagent_spawn` handler before calling `service.spawn`, in `SubagentService.spawn`/`resume` (via optional injected checker matching `checkCliAllowed`), and in the `subagents` start closure in `src/main/pipeline/index.ts`.\n3. Agent guidance & docs (REQ-8):\n   - Update `serverInstructions()` in `src/main/pipeline/mcp/tools.ts`: add `models (models_list)` to the first-sentence compact index while keeping `firstSentence.length <= 240` chars across `all`, `core`, and `orchestration` scopes (compact labels like `web (web_view)`, `tree (filetree_highlight)` while keeping every token asserted in `tools.test.ts` and `features.test.ts`), and add concise guidance directing agents to `models_list` and forbidding bypassing disabled CLIs or allowlists via shell. Update `features.test.ts` ungated core tool list expectation to include `models_list`.\n   - Update `subagent_spawn` description to reference `models_list` and not invoking disabled CLIs via shell.\n   - Update `resources/docs/pipeline-authoring.md` (§3 Model and effort) and `resources/docs/plan-guide.md` (`orchestrator.model`) to direct authors to call `models_list` before selecting `cli`/`model`.\n4. Slice 1 followups f3 & f5:\n   - `src/main/models/cliModelDiscovery.ts` (`parseOpenCodeModelsOutput`): validate provider prefix before `/` against `/^[A-Za-z0-9][A-Za-z0-9._-]*$/` so stray URLs/paths are ignored.\n   - `src/main/models/modelUpdateChecker.ts`: guard `saveCliModelCatalogSuccess`/`saveCliModelCatalogError` calls against synchronous FS errors (e.g. Windows `EPERM` on `renameSync`) and log a warning via `deps.log` instead of rejecting background `checkAutoEnabledCliModels` promises.\nAdd thorough unit tests in `modelTools.test.ts`, `subagents.test.ts`, `tools.test.ts`, `features.test.ts`, `cliModelDiscovery.test.ts`, and `modelUpdateChecker.test.ts`."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#4-mcp--pipeline-integration",
+      "acceptance": [
+        "REQ-5: models_list core MCP tool in src/main/pipeline/mcp/modelTools.ts is registered in buildPipelineTools (core scope, always-on, auto-included in coreEagerTools), makes zero live CLI subprocess calls, filters strictly to enabled/installed/project-allowed CLIs, and supports optional cli and normalized query filters (verified by tests for 'hy4.1' -> 'opencode/hy4-flash-free' and 'Opus' -> 'claude-opus-5-5-high')",
+        "REQ-6: subagent_spawn() discovery returns restricted and shared models inline per enabled CLI when wired in buildToolsForProject(); subagent_spawn(cli, task, model?) and SubagentService.spawn/resume enforce configured allowlists (always allowing omitted model / default and unconfigured CLIs, matching OpenCode #variant against base model)",
+        "REQ-8: serverInstructions() includes models_list and shell-bypass prohibition while keeping the first-sentence compact index <= 240 chars across all scopes (tools.test.ts & features.test.ts pass); subagent_spawn description, resources/docs/pipeline-authoring.md, and resources/docs/plan-guide.md direct authors to models_list",
+        "Slice 1 followups f3 and f5 resolved: parseOpenCodeModelsOutput validates provider prefix with /^[A-Za-z0-9][A-Za-z0-9._-]*$/, and modelUpdateChecker catches synchronous catalog persistence errors in refreshCliModels/checkAutoEnabledCliModels with diagnostics warning instead of rejecting background promises",
+        "Unit tests cover modelTools, subagent discovery/enforcement, serverInstructions & features invariants, and f3/f5 regressions; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "pipeline-and-plan-model-enforcement",
+      "title": "Pipeline validate/start, Curator, and Plan Orchestrator model allowlist enforcement",
+      "status": "done",
+      "phase": "Slice 2: MCP models_list & Hard Enforcement",
+      "after": [
+        "model-update-checker",
+        "mcp-models-and-subagents"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 2 part 2 (REQ-7) of docs/cli-model-allowlist-spec.md:\n1. `src/main/pipeline/engine/validate.ts`:\n   - Add optional `checkModelAllowed?(cli: string, model: string | undefined): CheckModelAllowedResult` to `ValidationEnvironment`.\n   - Validate effective `(cli, model)` when `checkModelAllowed` is provided:\n     - `machine.defaults`: when both `defaults.cli` and `defaults.model` are set, check `(defaults.cli, defaults.model)` at `\"defaults\"`.\n     - `agent` steps (including `commit.prep`): resolve effective `cli = step.cli ?? defaultCli` and effective `model = step.model ?? machine.defaults?.model`; when both are present, check `(cli, model)` (avoid duplicate error when both `cli` and `model` came directly from `defaults` already reported at `\"defaults\"`, while still checking cross-CLI inheritance where `step.cli` overrides `defaults.cli` or `step.model` is explicit).\n     - `commit.reviewer` (when `step.review === 'agent'`): resolve effective `cli = step.reviewer?.cli ?? defaultCli` and `model = step.reviewer?.model ?? machine.defaults?.model`; check with the same deduplication rule.\n2. `src/main/pipeline/manager.ts` & `src/main/pipeline/memory/curator.ts`:\n   - Add optional `checkModelAllowed` to `ManagerEnvironment` and forward it in `validate(entry)` (covering `pipeline_validate`, `pipeline_list`, `pipeline_start`, `pipeline_reload`, `machineProblem()`, and `smokeTestMachine()`).\n   - Add `checkHeadlessModel(cli: string, model: string | undefined): string | null` alongside `checkHeadlessCli(cli)`.\n   - Extend `CuratorHost` (`curator.ts`) with optional `checkHeadlessModel` (wired from `manager.ts`) and enforce it in `curateRun` right after `resolveCli()` against `(cliResolution.cli, config.model)`.\n3. `src/main/pipeline/plan/planService.ts`:\n   - Enforce `this.manager.checkHeadlessModel(orchestrator.cli, orchestrator.model)` in `create()`, `edit()` (when setting `orchestrator`), `run()`, and before invoking the orchestrator (`decide()`, `answerEscalation()`, `startFreshFallbackShift()`).\n4. `src/main/pipeline/index.ts`:\n   - Wire `checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, getCliModelSharingConfig(cli))` into `pipelineManager`.\n   - Enforce `checkModelAllowed(cli, options.model, getCliModelSharingConfig(cli))` in `createLivePipelineDeps().startAgent` right after `enabledCheck(cli)` as runtime defense-in-depth.\nAdd comprehensive unit tests covering allowed models, disallowed models, default-only (`restrictModels: true, allowedModels: []`), unconfigured CLIs (`restrictModels: false`), omitted `model`, inherited `defaults.model` across steps, OpenCode `#variant`, Curator, and PlanService orchestrator checks."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#4-mcp--pipeline-integration",
+      "acceptance": [
+        "REQ-7: ValidationEnvironment in src/main/pipeline/engine/validate.ts supports optional checkModelAllowed and validates effective (cli, model) on machine.defaults, every agent step (inheriting defaults.cli/defaults.model), and every commit.reviewer",
+        "REQ-7: PipelineManager (validate, start, reload, listMachines, machineProblem, smoke, and PipelineCurator) and PlanService (plan_create, plan_edit, plan_run, decide, answerEscalation, startFreshFallbackShift) enforce configured allowlists and reject disallowed models with clear English errors",
+        "REQ-7: createLivePipelineDeps().startAgent in src/main/pipeline/index.ts enforces checkModelAllowed as runtime defense-in-depth; omitted model (default) and unconfigured CLIs (restrictModels: false) always pass, and OpenCode #variant models match their base model",
+        "Unit tests in validate.test.ts, manager.test.ts, curator, and planService/planTools tests cover allowed, disallowed, default-only, unconfigured, inherited defaults.model, and OpenCode #variant cases; npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "cli-models-ipc-and-preload",
+      "title": "Shared CLI model DTOs, IPC handlers, preload APIs, and Settings navigation",
+      "status": "done",
+      "phase": "Slice 3: Settings UI & Status Bar Notifications",
+      "after": [
+        "pipeline-and-plan-model-enforcement"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 3 part 1 (IPC, preload, shared DTOs, Settings navigation widening, and Slice 2 followup f4) of docs/cli-model-allowlist-spec.md (§5, REQ-4):\n1. Shared DTOs (`src/shared/cliModelsTypes.ts`):\n   - Define serializable types shared by main, preloads, and renderer: `CliModelInfo`, `CliModelSharingConfig`, `CliModelCatalogSource`, `CliModelDiff`, `CliModelStatusSummary`, `CliModelsSummary`, `RefreshCliModelsResult`, `CliModelsStateEntry` (`cliId`, `cliName`, `supportsAutoCheck`, `config`, `models`, `source`, `lastCheckedAt`, `lastError`, `missingAllowedModels`, `newModelIds`), and `CliModelsState` (`{ clis: CliModelsStateEntry[]; summary: CliModelsSummary }`). Re-use these types cleanly from `src/main/models/*` / `appConfig.ts` where appropriate without introducing circular deps.\n2. Settings window navigation (`src/main/windows/settings.ts`):\n   - Widen `SettingsNavigationTarget.section` from `'project-environment'` to `string` so callers can target `{ tab: 'cli', section: cliId }` both on initial window creation (URL query params) and via `'settings:navigate'` IPC on an existing window.\n3. IPC handlers (`src/main/ipc/index.ts`, with helper logic factored cleanly for unit testing following `isolationIpc.test.ts`):\n   - `cli-models:get-state`: enumerate activated headless CLIs (ordered with default tool first via `orderToolsWithDefault`, filtered by `Boolean(tool.headless) && activated.includes(tool.id)`), build `CliModelsStateEntry` per CLI (for `claude-code`, supply `getClaudeCodeModelAliases()` when no cached catalog exists yet so standard aliases are immediately selectable), plus `summary: getCliModelsSummary()`.\n   - `cli-models:update-config`: `(toolId: string, patch: Partial<CliModelSharingConfig>)` -> call `updateCliModelSharingConfig(toolId, patch)`, call `broadcastCliModelsStatus({ onlyIfChanged: false })`, return updated `CliModelsState`.\n   - `cli-models:refresh`: `(toolId: string)` -> call `refreshCliModels(toolId)`, return `{ result, state }`.\n   - `cli-models:mark-seen`: `(toolId: string)` -> call `markCliModelsSeen(toolId)`, return updated `CliModelsState`.\n   - `cli-models:get-summary`: return `getCliModelsSummary()`.\n   - `settings:open-cli-models`: `(cliId?: string)` -> get sender `BrowserWindow` and call `createSettingsWindow(senderWin ?? undefined, { tab: 'cli', ...(cliId ? { section: cliId } : {}) })`.\n   - In `cli-tools:activate` and `cli-tools:deactivate`, call `broadcastCliModelsStatus({ onlyIfChanged: true })` right next to `broadcastSkillsChanged()`.\n4. Preload & Renderer types (keep interfaces, object literals, and `env.d.ts` strictly in sync):\n   - `src/preload/settings.ts`: widen `SettingsNavigationTarget.section` to `string`; add `getCliModelsState`, `updateCliModelSharing`, `refreshCliModels`, `markCliModelsSeen`, `onCliModelsStatusChanged` (listening to `'cli-models:status-changed'`, returning unsubscribe).\n   - `src/preload/editor.ts`: add `getCliModelsSummary`, `onCliModelsStatusChanged`, `openCliModelsSettings(cliId?: string)`.\n   - `src/renderer/src/env.d.ts`: sync `SettingsAPI` (including `onNavigate` section type) and `EditorAPI`.\n5. Slice 2 followup f4 (`src/main/agents/subagents.ts`):\n   - In `SubagentService.spawn`, normalize `const model = options.model?.trim() || undefined` before validation and runner invocation so direct programmatic callers match MCP whitespace handling.\nAdd thorough unit tests for the new IPC handlers, `settings.ts` CLI section navigation, and `SubagentService.spawn` model normalization."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#5-settings-ui-ipc--status-bar",
+      "acceptance": [
+        "src/shared/cliModelsTypes.ts defines serializable DTOs (CliModelInfo, CliModelSharingConfig, CliModelStatusSummary, CliModelsSummary, CliModelsStateEntry, CliModelsState, RefreshCliModelsResult) shared across main, preloads, and renderer",
+        "src/main/windows/settings.ts widens SettingsNavigationTarget.section to string so { tab: 'cli', section: cliId } navigates to a specific CLI via query params and settings:navigate IPC",
+        "src/main/ipc/index.ts registers cli-models:get-state (with claude-code alias fallback when uncached), cli-models:update-config (broadcasting status), cli-models:refresh, cli-models:mark-seen, cli-models:get-summary, and settings:open-cli-models, and calls broadcastCliModelsStatus in cli-tools:activate and cli-tools:deactivate",
+        "src/preload/settings.ts, src/preload/editor.ts (both interfaces and object literals), and src/renderer/src/env.d.ts are strictly in sync; Slice 2 followup f4 (trim/normalize options.model in SubagentService.spawn) is resolved",
+        "Unit tests cover cli-models IPC handlers, settings.ts cli section navigation, and SubagentService.spawn model whitespace normalization; npm run typecheck and npm test pass"
+      ]
+    },
+    {
+      "id": "settings-cli-models-ui-and-statusbar",
+      "title": "Settings -> CLI Shared Models UI and Status Bar model-update sensor",
+      "status": "done",
+      "phase": "Slice 3: Settings UI & Status Bar Notifications",
+      "after": [
+        "pipeline-and-plan-model-enforcement",
+        "cli-models-ipc-and-preload"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Implement Slice 3 part 2 (Settings -> CLI Shared Models UI & Status Bar model-update sensor for REQ-4) of docs/cli-model-allowlist-spec.md (§5, REQ-4):\n1. Pure UI logic & unit tests (`src/renderer/src/components/layout/cliModelsStatusLogic.ts` & `.test.ts`, following `staleSkillsLogic.ts` pattern):\n   - StatusBar formatting helper (`formatCliModelsStatusSensor(summary)`): returns `null` when `!summary.hasAlerts`; otherwise returns `{ label, tooltip, severity: 'warning' | 'info', targetCliId }` in clean English (e.g. `Models: 1 missing`, `Models: +2 new`, `Models: 1 missing, +2 new`, with tooltip naming affected CLIs and counts).\n   - Settings model list helpers (`buildSharedModelRows`, `groupModelRowsByProvider`, `toggleAllowedModelSelection`):\n     - Merges catalog models with any `allowedModels` IDs missing from the catalog (marking them `unavailable: true` so the user can still see and uncheck them), marks unseen IDs from `newModelIds` with `isNew: true`, filters case-insensitively across `id`, `name`, and `provider` (also using normalized search if helpful), and groups by `provider` whenever models carry a `provider` (e.g. OpenCode: `opencode`, `zai-coding-plan`, `deepseek`, `anthropic`, `aitunnel`). Never synthesize a fake `Free` badge.\n     - `toggleAllowedModelSelection(config, modelId, checked)`: checking a model adds it (deduped) and auto-enables `restrictModels: true` if it was `false`; unchecking removes it while preserving `restrictModels: true` (allowing default-only mode until the user explicitly turns the restrict toggle off).\n2. Settings -> CLI tab (`src/renderer/src/windows/SettingsApp.tsx`):\n   - Generalize `pendingSection` from `'project-environment' | null` to `string | null`; maintain a ref map for CLI `<fieldset>` sections so `settings:navigate` with `{ tab: 'cli', section: cliId }` switches to `'cli'` and scrolls that CLI section into view once loaded.\n   - Load `window.settingsApi.getCliModelsState()` on mount and subscribe to `window.settingsApi.onCliModelsStatusChanged(...)` to re-fetch state when background checks update it.\n   - Inside `<ToolSettingsSection>`, when a `CliModelsStateEntry` exists for `entry.toolId` (activated headless CLIs only — excludes non-headless tools like `qwen-code`), render a clean English **\"Shared Models (Allowlist)\"** subsection using `SettingsApp.tsx`'s inline style palette (`#222`/`#242424` container, `#333`/`#444` borders, `#f5a623` warning, `#9cdcfe`/`#4fc3f7` info, `#f48771` error):\n     - Header note indicating changes apply immediately (independent of bottom `Save`).\n     - Toggle checkbox: `Restrict subagents & pipelines to selected models` + short hint (`CLI default is always allowed; when off, all models are allowed.`).\n     - Checkbox (only when `entry.supportsAutoCheck`): `Check for model updates automatically`.\n     - Action bar: `Refresh models` button (disabled with `Refreshing...` while in flight), `Mark new as seen` button when `newModelIds.length > 0`, last-checked timestamp, and inline error message when `lastError` is set.\n     - Search input (`Filter models...`) + scrollable list (max-height ~220px) grouped by `provider` when present, each row showing checkbox, display name (when different from `id`), monospace `id`, and `New` / `Unavailable` badges.\n     - Custom model ID input + `Add` button (adds trimmed non-empty model ID to `allowedModels` and auto-enables `restrictModels: true`, works for `claude-code` pinned slugs and any CLI).\n3. Status Bar sensor (`src/renderer/src/components/layout/StatusBar.tsx`):\n   - Fetch initial `window.editorApi.getCliModelsSummary()` and subscribe to `window.editorApi.onCliModelsStatusChanged(...)` (with `active` flag and unsubscribe cleanup).\n   - Render clickable English sensor on the left beside `staleSkills` whenever `formatCliModelsStatusSensor(summary)` is non-null: `role=\"button\"`, `tabIndex={0}`, `onClick` + `Enter`/`Space` -> `window.editorApi.openCliModelsSettings(sensor.targetCliId ?? undefined)`, amber `#ffe066` for `'warning'` (missing allowed models) and light info color (`#bfe8ff`) for `'info'` (unseen new models).\nEnsure all UI strings are strictly English. Add thorough unit tests for `cliModelsStatusLogic.ts` and verify `npm run typecheck` and `npm test` pass."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md#5-settings-ui-ipc--status-bar",
+      "acceptance": [
+        "REQ-4: Settings -> CLI tab renders per-CLI Shared Models (Allowlist) controls in English for activated headless CLIs only (restrict toggle auto-enabling on checkbox check, default-only supported, auto-check toggle hidden for claude-code, Refresh button with loading/timestamp/error, search box, provider grouping for OpenCode without fake Free badge, model checkboxes with display name/ID/New/Unavailable badges keeping unavailable checked models uncheckable, custom model ID input, mark-new-as-seen button)",
+        "REQ-4: settings:navigate with { tab: 'cli', section: cliId } switches SettingsApp to the CLI tab and scrolls to/highlights the targeted CLI section; SettingsApp refreshes live on cli-models:status-changed",
+        "REQ-4: StatusBar subscribes to cli-models:status-changed and displays a clickable English sensor on the left (warning color for missing allowed models, info color for unseen new models, clear English tooltip) that opens Settings -> CLI at firstAffectedCliId",
+        "Pure helper logic in src/renderer/src/components/layout/cliModelsStatusLogic.ts (StatusBar display/tooltip formatting + Settings model filtering/grouping/toggle helpers) is covered by unit tests; all UI text is English; npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    },
+    {
+      "id": "spec-audit",
+      "title": "Fix alias-catalog missing-model alert, IPC validation, UI merge race, and finalize spec status",
+      "status": "done",
+      "phase": "Slice 4: Final Spec Audit",
+      "after": [
+        "settings-cli-models-ui-and-statusbar"
+      ],
+      "machine": "code-feature",
+      "params": {
+        "taskSpec": "Close all P1 and P2 findings from the independent Final Spec Audit of docs/cli-model-allowlist-spec.md:\n1. [P1 — REQ-3/REQ-4] Prevent false `missingAllowedModels` / `Unavailable` / permanent StatusBar warning for `claude-code` custom pinned models after Refresh:\n   - In `src/main/models/modelCatalogStore.ts` (`computeCliModelDiff`): exclude non-authoritative alias catalogs from missing-model detection (`const canCheckMissing = entry.lastError === null && entry.models.length > 0 && entry.source !== 'aliases'`).\n   - In `src/renderer/src/components/layout/cliModelsStatusLogic.ts` (`buildSharedModelRows`): also guard `entry.source !== 'aliases'` when marking catalog-absent allowed models unavailable (defense-in-depth).\n   - Add regression tests in `modelCatalogStore.test.ts`, `modelUpdateChecker.test.ts`, `cliModelsIpc.test.ts`, and `cliModelsStatusLogic.test.ts` verifying that custom pinned slugs on `claude-code` (`source: 'aliases'`) after Refresh produce `missingAllowedModels: []`, no `Unavailable` flag, and `hasAlerts: false`.\n2. [P2 — REQ-4] Runtime argument validation in `src/main/ipc/cliModelsIpc.ts` (`createCliModelsIpcHandlers`):\n   - Validate that `toolId` is a non-empty trimmed string matching a registered headless CLI (`registered.some((t) => Boolean(t.headless) && t.id === normalizedId)`) across `updateConfig`, `refresh`, and `markSeen`.\n   - Validate that `patch` in `updateConfig` is a plain object (`patch !== null && typeof patch === 'object' && !Array.isArray(patch)`).\n   - On invalid input, never mutate `aide-config.json` or `aide-cli-models.json` (for `refresh`, return `{ result: { ok: false, cliId, entry: null, diff: { missingAllowedModels: [], newModelIds: [] }, error: '...' }, state: buildCliModelsState(deps) }`; for `updateConfig` / `markSeen`, throw a clear validation `Error`).\n   - Add unit tests in `src/main/ipc/cliModelsIpc.test.ts` covering non-string `toolId`, unknown/non-headless `toolId`, and malformed `patch`.\n3. [P2 — REQ-4] Eliminate optimistic state-merge race in `src/renderer/src/windows/SettingsApp.tsx`:\n   - Extract a shared `mergeCliModelsState(prev, next)` helper reusing the `cliModelsUpdateSeqRef[cliId] > cliModelsCompletedSeqRef[cliId]` guard, and use it in `refreshCliModelsState`, `handleRefreshCliModels`, and `handleMarkCliModelsSeen` so concurrent Refresh or Mark-as-seen cannot briefly overwrite an in-flight checkbox toggle.\n4. [P2 — REQ-8] Update line 3 of `docs/cli-model-allowlist-spec.md` to `Status: Implemented`.\nVerify `npm run typecheck` and `npm test` pass completely."
+      },
+      "spec": "docs/cli-model-allowlist-spec.md",
+      "acceptance": [
+        "P1 fix: computeCliModelDiff in src/main/models/modelCatalogStore.ts excludes entry.source === 'aliases' from missingAllowedModels detection, and buildSharedModelRows in src/renderer/src/components/layout/cliModelsStatusLogic.ts guards entry.source !== 'aliases' as defense-in-depth; custom pinned slugs on claude-code after Refresh produce missingAllowedModels: [] and hasAlerts: false",
+        "P2 fix: createCliModelsIpcHandlers in src/main/ipc/cliModelsIpc.ts validates that toolId is a trimmed string matching a registered headless CLI and that updateConfig patch is a plain object before mutating config or catalog store, with unit tests in cliModelsIpc.test.ts",
+        "P2 fix: SettingsApp.tsx extracts a shared mergeCliModelsState(prev, next) helper preserving in-flight optimistic config updates (cliModelsUpdateSeqRef > cliModelsCompletedSeqRef) and uses it in refreshCliModelsState, handleRefreshCliModels, and handleMarkCliModelsSeen",
+        "P2 docs: docs/cli-model-allowlist-spec.md status header on line 3 is updated to 'Status: Implemented'",
+        "Regression unit tests cover claude-code source: 'aliases' custom models (modelCatalogStore.test.ts, modelUpdateChecker.test.ts, cliModelsIpc.test.ts, cliModelsStatusLogic.test.ts) and IPC argument validation; npm run typecheck and npm test pass"
+      ],
+      "checkpoint": true
+    }
+  ],
+  "followups": []
+}
