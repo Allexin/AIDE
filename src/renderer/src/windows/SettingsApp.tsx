@@ -1,10 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { SettingsField } from '../../../shared/settingsTypes'
 import type { SkillsConfig } from '../../../shared/skillsTypes'
+import type {
+  CliModelSharingConfig,
+  CliModelsState,
+  CliModelsStateEntry
+} from '../../../shared/cliModelsTypes'
 import { maskEmails } from '../../../shared/emailMask'
 import { FEATURE_LABEL, FEATURE_NAMES, describeFeatureValue, resolveFeature, withFeatureChoice, type FeatureName, type FeatureSettings } from '../../../shared/features'
 import { isValidRemotePeerPin, type RemoteInboundPeerInfo, type RemoteOutboundPeerInfo } from '../../../shared/remotePeers'
 import { DEFAULT_STALE_DAYS, MAX_STALE_DAYS, parseStaleDaysInput } from '../components/layout/staleSkillsLogic'
+import {
+  addCustomAllowedModel,
+  buildSharedModelRows,
+  formatModelLastChecked,
+  groupModelRowsByProvider,
+  toggleAllowedModelSelection
+} from '../components/layout/cliModelsStatusLogic'
 import { loadSettingsAccountIdentifiers, type SettingsAccountTool } from '../../../shared/settingsAccounts'
 import {
   cloneSettingsValue,
@@ -679,15 +691,396 @@ function FeaturesSection({ value, onChange }: {
   )
 }
 
-function ToolSettingsSection({ entry, terminalFontSize, onChange }: {
+function SharedModelsSection({
+  entry,
+  refreshing,
+  busy,
+  actionError,
+  onUpdateConfig,
+  onRefresh,
+  onMarkSeen
+}: {
+  entry: CliModelsStateEntry
+  refreshing: boolean
+  busy: boolean
+  actionError: string | null
+  onUpdateConfig: (patch: Partial<CliModelSharingConfig>) => void
+  onRefresh: () => void
+  onMarkSeen: () => void
+}): React.ReactElement {
+  const [searchQuery, setSearchQuery] = useState('')
+  const [customModelInput, setCustomModelInput] = useState('')
+
+  const allRows = buildSharedModelRows(entry)
+  const filteredRows = searchQuery.trim() ? buildSharedModelRows(entry, searchQuery) : allRows
+  const groups = groupModelRowsByProvider(filteredRows)
+  const showProviderHeaders = groups.some((g) => g.provider !== null)
+
+  const handleAddCustom = (): void => {
+    const { nextConfig, addedId } = addCustomAllowedModel(entry.config, customModelInput)
+    if (!addedId) return
+    onUpdateConfig(nextConfig)
+    setCustomModelInput('')
+  }
+
+  return (
+    <div
+      style={{
+        background: '#222',
+        border: '1px solid #333',
+        borderRadius: 3,
+        padding: '10px 12px',
+        marginTop: 12
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 8,
+          marginBottom: 8
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12, fontWeight: 600, color: '#d4d4d4' }}>
+            Shared Models (Allowlist)
+          </span>
+          {entry.missingAllowedModels.length > 0 && (
+            <span
+              style={{
+                fontSize: 10,
+                padding: '1px 6px',
+                borderRadius: 3,
+                background: 'rgba(245, 166, 35, 0.16)',
+                border: '1px solid #f5a623',
+                color: '#f5a623'
+              }}
+            >
+              {entry.missingAllowedModels.length} missing
+            </span>
+          )}
+          {entry.newModelIds.length > 0 && (
+            <span
+              style={{
+                fontSize: 10,
+                padding: '1px 6px',
+                borderRadius: 3,
+                background: 'rgba(79, 195, 247, 0.16)',
+                border: '1px solid #4fc3f7',
+                color: '#9cdcfe'
+              }}
+            >
+              +{entry.newModelIds.length} new
+            </span>
+          )}
+        </div>
+        <span style={{ fontSize: 11, color: '#777' }}>
+          Changes apply immediately.
+        </span>
+      </div>
+
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginBottom: 4 }}>
+        <input
+          type="checkbox"
+          checked={entry.config.restrictModels}
+          onChange={(e) => onUpdateConfig({ restrictModels: e.target.checked })}
+        />
+        <span>Restrict subagents &amp; pipelines to selected models</span>
+      </label>
+      <p style={{ margin: '0 0 8px 22px', fontSize: 11, color: '#777', lineHeight: 1.45 }}>
+        CLI default is always allowed; when off, all models are allowed.
+        {entry.config.restrictModels && entry.config.allowedModels.length === 0 && (
+          <span style={{ display: 'block', color: '#9cdcfe', marginTop: 2 }}>
+            No models selected — restricted to CLI default only.
+          </span>
+        )}
+      </p>
+
+      {entry.supportsAutoCheck && (
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginBottom: 8 }}>
+          <input
+            type="checkbox"
+            checked={entry.config.autoCheckModels}
+            onChange={(e) => onUpdateConfig({ autoCheckModels: e.target.checked })}
+          />
+          <span>Check for model updates automatically</span>
+        </label>
+      )}
+
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          flexWrap: 'wrap',
+          marginBottom: 8
+        }}
+      >
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={refreshing}
+          style={{
+            ...smallBtnStyle,
+            opacity: refreshing ? 0.6 : 1,
+            cursor: refreshing ? 'default' : 'pointer'
+          }}
+        >
+          {refreshing ? 'Refreshing...' : 'Refresh models'}
+        </button>
+        {entry.newModelIds.length > 0 && (
+          <button
+            type="button"
+            onClick={onMarkSeen}
+            disabled={busy}
+            style={{
+              ...smallBtnStyle,
+              border: '1px solid #4fc3f7',
+              color: '#9cdcfe',
+              opacity: busy ? 0.6 : 1,
+              cursor: busy ? 'default' : 'pointer'
+            }}
+          >
+            Mark new as seen
+          </button>
+        )}
+        <span style={{ fontSize: 11, color: '#888' }}>
+          {formatModelLastChecked(entry.lastCheckedAt, entry.source)}
+        </span>
+      </div>
+
+      {entry.lastError && (
+        <p style={{ margin: '0 0 8px', fontSize: 11, color: '#f48771', lineHeight: 1.4, wordBreak: 'break-word' }}>
+          Last refresh failed: {entry.lastError}
+        </p>
+      )}
+      {actionError && actionError !== entry.lastError && (
+        <p style={{ margin: '0 0 8px', fontSize: 11, color: '#f48771', lineHeight: 1.4, wordBreak: 'break-word' }}>
+          {actionError}
+        </p>
+      )}
+
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
+        <input
+          type="text"
+          placeholder="Filter models..."
+          aria-label={`Filter ${entry.cliName} models`}
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          style={{ ...inputStyle, fontSize: 12, padding: '4px 8px' }}
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={() => setSearchQuery('')}
+            style={{ ...smallBtnStyle, padding: '4px 8px', flexShrink: 0 }}
+          >
+            Clear
+          </button>
+        )}
+      </div>
+
+      <div
+        style={{
+          maxHeight: 220,
+          overflowY: 'auto',
+          background: '#242424',
+          border: '1px solid #333',
+          borderRadius: 3,
+          marginBottom: 8
+        }}
+      >
+        {allRows.length === 0 ? (
+          <div style={{ padding: '8px 10px', fontSize: 11, color: '#777' }}>
+            No models cached yet. Click &quot;Refresh models&quot; or add a custom model ID below.
+          </div>
+        ) : filteredRows.length === 0 ? (
+          <div style={{ padding: '8px 10px', fontSize: 11, color: '#777' }}>
+            No models match &quot;{searchQuery.trim()}&quot;.
+          </div>
+        ) : (
+          groups.map((group) => (
+            <div key={group.provider ?? '__ungrouped__'}>
+              {showProviderHeaders && (
+                <div
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: '#9cdcfe',
+                    background: '#1f1f1f',
+                    padding: '4px 8px',
+                    borderBottom: '1px solid #333',
+                    position: 'sticky',
+                    top: 0
+                  }}
+                >
+                  {group.provider ?? 'Other'}
+                </div>
+              )}
+              {group.rows.map((row) => {
+                const showDisplayName = Boolean(row.name && row.name !== row.id)
+                return (
+                  <label
+                    key={row.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '5px 8px',
+                      borderBottom: '1px solid #2c2c2c',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={row.checked}
+                      onChange={(e) =>
+                        onUpdateConfig(toggleAllowedModelSelection(entry.config, row.id, e.target.checked))
+                      }
+                    />
+                    <span
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        minWidth: 0,
+                        flex: 1
+                      }}
+                    >
+                      {showDisplayName && (
+                        <span style={{ color: '#e0e0e0', fontSize: 12, wordBreak: 'break-word' }}>
+                          {row.name}
+                        </span>
+                      )}
+                      <span
+                        style={{
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                          color: showDisplayName ? '#999' : '#e0e0e0',
+                          wordBreak: 'break-all'
+                        }}
+                      >
+                        {row.id}
+                      </span>
+                      {row.isNew && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            padding: '0 5px',
+                            borderRadius: 3,
+                            background: 'rgba(79, 195, 247, 0.16)',
+                            border: '1px solid #4fc3f7',
+                            color: '#9cdcfe',
+                            flexShrink: 0
+                          }}
+                        >
+                          New
+                        </span>
+                      )}
+                      {row.unavailable && (
+                        <span
+                          title="This model was not found in the latest catalog. Uncheck to remove it from the allowlist."
+                          style={{
+                            fontSize: 10,
+                            padding: '0 5px',
+                            borderRadius: 3,
+                            background: 'rgba(245, 166, 35, 0.16)',
+                            border: '1px solid #f5a623',
+                            color: '#f5a623',
+                            flexShrink: 0
+                          }}
+                        >
+                          Unavailable
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          ))
+        )}
+      </div>
+
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <input
+          type="text"
+          placeholder="Add custom model ID (e.g. pinned model slug)"
+          aria-label={`Custom model ID for ${entry.cliName}`}
+          value={customModelInput}
+          onChange={(e) => setCustomModelInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              handleAddCustom()
+            }
+          }}
+          style={{ ...inputStyle, fontSize: 12, padding: '4px 8px', fontFamily: 'monospace' }}
+        />
+        <button
+          type="button"
+          onClick={handleAddCustom}
+          disabled={!customModelInput.trim()}
+          style={{
+            ...smallBtnStyle,
+            padding: '4px 12px',
+            flexShrink: 0,
+            opacity: customModelInput.trim() ? 1 : 0.55,
+            cursor: customModelInput.trim() ? 'pointer' : 'default'
+          }}
+        >
+          Add
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ToolSettingsSection({
+  entry,
+  terminalFontSize,
+  onChange,
+  cliModelsEntry,
+  refreshingModels,
+  updatingModels,
+  modelsActionError,
+  onUpdateCliModels,
+  onRefreshCliModels,
+  onMarkCliModelsSeen,
+  fieldsetRef,
+  highlighted
+}: {
   entry: ToolSettingsEntry
   terminalFontSize: number
   onChange: (values: Record<string, unknown>) => void
+  cliModelsEntry?: CliModelsStateEntry
+  refreshingModels?: boolean
+  updatingModels?: boolean
+  modelsActionError?: string | null
+  onUpdateCliModels?: (patch: Partial<CliModelSharingConfig>) => void
+  onRefreshCliModels?: () => void
+  onMarkCliModelsSeen?: () => void
+  fieldsetRef?: (el: HTMLFieldSetElement | null) => void
+  highlighted?: boolean
 }): React.ReactElement | null {
-  if (entry.fields.length === 0) return null
+  if (entry.fields.length === 0 && !cliModelsEntry) return null
 
   return (
-    <fieldset style={fieldsetStyle}>
+    <fieldset
+      ref={fieldsetRef}
+      id={`cli-section-${entry.toolId}`}
+      tabIndex={-1}
+      style={{
+        ...fieldsetStyle,
+        outline: 'none',
+        borderColor: highlighted ? '#4fc3f7' : '#444',
+        boxShadow: highlighted ? '0 0 0 1px rgba(79, 195, 247, 0.45)' : 'none',
+        transition: 'border-color 0.25s ease, box-shadow 0.25s ease'
+      }}
+    >
       <legend style={legendStyle}>{entry.name}</legend>
       {entry.fields.map((field) => {
         if (field.visibleWhen) {
@@ -751,6 +1144,17 @@ function ToolSettingsSection({ entry, terminalFontSize, onChange }: {
           </div>
         )
       })}
+      {cliModelsEntry && onUpdateCliModels && onRefreshCliModels && onMarkCliModelsSeen && (
+        <SharedModelsSection
+          entry={cliModelsEntry}
+          refreshing={Boolean(refreshingModels)}
+          busy={Boolean(updatingModels)}
+          actionError={modelsActionError ?? null}
+          onUpdateConfig={onUpdateCliModels}
+          onRefresh={onRefreshCliModels}
+          onMarkSeen={onMarkCliModelsSeen}
+        />
+      )}
     </fieldset>
   )
 }
@@ -764,9 +1168,11 @@ export default function SettingsApp(): React.ReactElement {
     if (initialSectionParam === 'project-environment') return 'general'
     return 'general'
   })
-  const [pendingSection, setPendingSection] = useState<'project-environment' | null>(() =>
-    initialSectionParam === 'project-environment' ? 'project-environment' : null
-  )
+  const [pendingSection, setPendingSection] = useState<string | null>(() => {
+    const trimmed = initialSectionParam?.trim()
+    return trimmed ? trimmed : null
+  })
+  const [highlightedCliId, setHighlightedCliId] = useState<string | null>(null)
   const [navigateSeq, setNavigateSeq] = useState(0)
   const [projectIsolation, setProjectIsolation] = useState<ProjectIsolationInfo | null>(null)
   const [projectIsolationLoaded, setProjectIsolationLoaded] = useState(false)
@@ -775,6 +1181,16 @@ export default function SettingsApp(): React.ReactElement {
   const [isolationNotice, setIsolationNotice] = useState<string | null>(null)
   const projectEnvRef = useRef<HTMLFieldSetElement | null>(null)
   const switchEnvBtnRef = useRef<HTMLButtonElement | null>(null)
+  const cliSectionRefs = useRef<Map<string, HTMLFieldSetElement>>(new Map())
+  const mountedRef = useRef(true)
+  const [cliModelsState, setCliModelsState] = useState<CliModelsState | null>(null)
+  const [cliModelsLoaded, setCliModelsLoaded] = useState(false)
+  const [refreshingCliIds, setRefreshingCliIds] = useState<Record<string, boolean>>({})
+  const [updatingCliIds, setUpdatingCliIds] = useState<Record<string, boolean>>({})
+  const [cliModelsActionErrors, setCliModelsActionErrors] = useState<Record<string, string | null>>({})
+  const cliModelsUpdateQueuesRef = useRef<Map<string, Promise<void>>>(new Map())
+  const cliModelsUpdateSeqRef = useRef<Record<string, number>>({})
+  const cliModelsCompletedSeqRef = useRef<Record<string, number>>({})
   const [editorSettings, setEditorSettings] = useState<EditorSettingsConfig>({
     swapPanelsOnFocus: true,
     saveMode: 'ask',
@@ -836,6 +1252,40 @@ export default function SettingsApp(): React.ReactElement {
       if (prev && tools.some((t) => t.id === prev && !t.disabledInProject)) return prev
       return firstEnabled?.id ?? ''
     })
+  }, [])
+
+  const refreshCliModelsState = useCallback(async (): Promise<void> => {
+    try {
+      const state = await window.settingsApi.getCliModelsState()
+      if (mountedRef.current) {
+        setCliModelsState((prev) => {
+          if (!prev) return state
+          return {
+            ...state,
+            clis: state.clis.map((nextEntry) => {
+              const latestSeq = cliModelsUpdateSeqRef.current[nextEntry.cliId] ?? 0
+              const doneSeq = cliModelsCompletedSeqRef.current[nextEntry.cliId] ?? 0
+              if (latestSeq <= doneSeq) return nextEntry
+              const prevEntry = prev.clis.find((c) => c.cliId === nextEntry.cliId)
+              return prevEntry ? { ...nextEntry, config: prevEntry.config } : nextEntry
+            })
+          }
+        })
+      }
+    } catch {
+      // Preserve last known state on transient IPC failure
+    } finally {
+      if (mountedRef.current) {
+        setCliModelsLoaded(true)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
   }, [])
 
   useEffect(() => {
@@ -901,27 +1351,34 @@ export default function SettingsApp(): React.ReactElement {
     })
     void refreshAccounts()
     void refreshProjectIsolation()
+    void refreshCliModelsState()
+    const unsubscribeCliModels = window.settingsApi.onCliModelsStatusChanged(() => {
+      void refreshCliModelsState()
+    })
     const unsubscribeNavigate = window.settingsApi.onNavigate((target) => {
       if (target.tab && isTabId(target.tab)) {
         setActiveTab(target.tab)
       } else if (target.section === 'project-environment') {
         setActiveTab('general')
       }
-      if (target.section === 'project-environment') {
-        setPendingSection('project-environment')
+      const section = target.section?.trim()
+      if (section) {
+        setPendingSection(section)
         setNavigateSeq((n) => n + 1)
       }
     })
     const onFocus = (): void => {
       void refreshAccounts()
       void refreshProjectIsolation()
+      void refreshCliModelsState()
     }
     window.addEventListener('focus', onFocus)
     return () => {
+      unsubscribeCliModels()
       unsubscribeNavigate()
       window.removeEventListener('focus', onFocus)
     }
-  }, [refreshAccounts, refreshActivatedTools, refreshProjectIsolation])
+  }, [refreshAccounts, refreshActivatedTools, refreshCliModelsState, refreshProjectIsolation])
 
   useEffect(() => {
     if (activeTab !== 'general' || pendingSection !== 'project-environment') return
@@ -932,6 +1389,119 @@ export default function SettingsApp(): React.ReactElement {
     focusTarget.focus()
     setPendingSection(null)
   }, [activeTab, pendingSection, navigateSeq, projectIsolationLoaded])
+
+  useEffect(() => {
+    if (activeTab !== 'cli' || !pendingSection || !cliModelsLoaded) return
+    const sectionEl = cliSectionRefs.current.get(pendingSection)
+    if (!sectionEl) return
+    sectionEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    sectionEl.focus()
+    setHighlightedCliId(pendingSection)
+    setPendingSection(null)
+  }, [activeTab, pendingSection, navigateSeq, toolSettings, cliModelsLoaded])
+
+  useEffect(() => {
+    if (!highlightedCliId) return
+    const timer = setTimeout(() => {
+      setHighlightedCliId(null)
+    }, 2500)
+    return () => clearTimeout(timer)
+  }, [highlightedCliId, navigateSeq])
+
+  const handleUpdateCliModelSharing = useCallback(
+    (toolId: string, patch: Partial<CliModelSharingConfig>): void => {
+      setCliModelsActionErrors((prev) => ({ ...prev, [toolId]: null }))
+      setCliModelsState((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          clis: prev.clis.map((entry) =>
+            entry.cliId === toolId
+              ? { ...entry, config: { ...entry.config, ...patch } }
+              : entry
+          )
+        }
+      })
+
+      const seq = (cliModelsUpdateSeqRef.current[toolId] ?? 0) + 1
+      cliModelsUpdateSeqRef.current[toolId] = seq
+
+      const prevQueue = cliModelsUpdateQueuesRef.current.get(toolId) ?? Promise.resolve()
+      const nextQueue = prevQueue
+        .catch(() => {})
+        .then(async () => {
+          try {
+            const nextState = await window.settingsApi.updateCliModelSharing(toolId, patch)
+            if (mountedRef.current && cliModelsUpdateSeqRef.current[toolId] === seq) {
+              setCliModelsState(nextState)
+            }
+          } catch (err) {
+            if (mountedRef.current && cliModelsUpdateSeqRef.current[toolId] === seq) {
+              setCliModelsActionErrors((prev) => ({
+                ...prev,
+                [toolId]: err instanceof Error ? err.message : String(err)
+              }))
+              void refreshCliModelsState()
+            }
+          } finally {
+            cliModelsCompletedSeqRef.current[toolId] = Math.max(
+              cliModelsCompletedSeqRef.current[toolId] ?? 0,
+              seq
+            )
+          }
+        })
+      cliModelsUpdateQueuesRef.current.set(toolId, nextQueue)
+    },
+    [refreshCliModelsState]
+  )
+
+  const handleRefreshCliModels = useCallback(async (toolId: string): Promise<void> => {
+    setRefreshingCliIds((prev) => ({ ...prev, [toolId]: true }))
+    setCliModelsActionErrors((prev) => ({ ...prev, [toolId]: null }))
+    try {
+      const { result, state } = await window.settingsApi.refreshCliModels(toolId)
+      if (!mountedRef.current) return
+      setCliModelsState(state)
+      if (!result.ok && result.error) {
+        const entryError = state.clis.find((c) => c.cliId === toolId)?.lastError
+        if (!entryError) {
+          setCliModelsActionErrors((prev) => ({ ...prev, [toolId]: result.error }))
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setCliModelsActionErrors((prev) => ({
+        ...prev,
+        [toolId]: err instanceof Error ? err.message : String(err)
+      }))
+    } finally {
+      if (mountedRef.current) {
+        setRefreshingCliIds((prev) => ({ ...prev, [toolId]: false }))
+      }
+    }
+  }, [])
+
+  const handleMarkCliModelsSeen = useCallback(async (toolId: string): Promise<void> => {
+    setUpdatingCliIds((prev) => ({ ...prev, [toolId]: true }))
+    setCliModelsActionErrors((prev) => ({ ...prev, [toolId]: null }))
+    try {
+      const state = await window.settingsApi.markCliModelsSeen(toolId)
+      if (mountedRef.current) {
+        setCliModelsState(state)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setCliModelsActionErrors((prev) => ({
+          ...prev,
+          [toolId]: err instanceof Error ? err.message : String(err)
+        }))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUpdatingCliIds((prev) => ({ ...prev, [toolId]: false }))
+      }
+    }
+  }, [])
 
   const handleSwitchProjectIsolation = async (): Promise<void> => {
     if (!projectIsolation || switchingIsolation) return
@@ -1077,7 +1647,14 @@ export default function SettingsApp(): React.ReactElement {
         <h2 style={{ margin: '0 0 10px', fontSize: 15, color: '#e0e0e0' }}>Settings</h2>
         <div style={{ display: 'flex', borderBottom: '1px solid #333' }}>
           {TABS.map((tab) => (
-            <button key={tab.id} onClick={() => setActiveTab(tab.id)} style={tabBtnStyle(tab.id)}>
+            <button
+              key={tab.id}
+              onClick={() => {
+                setPendingSection(null)
+                setActiveTab(tab.id)
+              }}
+              style={tabBtnStyle(tab.id)}
+            >
               {tab.label}
             </button>
           ))}
@@ -1432,14 +2009,32 @@ export default function SettingsApp(): React.ReactElement {
             {toolSettings.length === 0 && (
               <p style={{ color: '#777', fontSize: 12 }}>No CLI tool settings available.</p>
             )}
-            {toolSettings.map((entry) => (
-              <ToolSettingsSection
-                key={entry.toolId}
-                entry={entry}
-                terminalFontSize={terminalSettings.fontSize}
-                onChange={(values) => updateToolValues(entry.toolId, values)}
-              />
-            ))}
+            {toolSettings.map((entry) => {
+              const cliModelsEntry = cliModelsState?.clis.find((c) => c.cliId === entry.toolId)
+              return (
+                <ToolSettingsSection
+                  key={entry.toolId}
+                  entry={entry}
+                  terminalFontSize={terminalSettings.fontSize}
+                  onChange={(values) => updateToolValues(entry.toolId, values)}
+                  cliModelsEntry={cliModelsEntry}
+                  refreshingModels={Boolean(refreshingCliIds[entry.toolId])}
+                  updatingModels={Boolean(updatingCliIds[entry.toolId])}
+                  modelsActionError={cliModelsActionErrors[entry.toolId] ?? null}
+                  onUpdateCliModels={(patch) => handleUpdateCliModelSharing(entry.toolId, patch)}
+                  onRefreshCliModels={() => { void handleRefreshCliModels(entry.toolId) }}
+                  onMarkCliModelsSeen={() => { void handleMarkCliModelsSeen(entry.toolId) }}
+                  fieldsetRef={(el) => {
+                    if (el) {
+                      cliSectionRefs.current.set(entry.toolId, el)
+                    } else {
+                      cliSectionRefs.current.delete(entry.toolId)
+                    }
+                  }}
+                  highlighted={highlightedCliId === entry.toolId}
+                />
+              )
+            })}
           </>
         )}
 

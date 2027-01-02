@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import type { CliModelsSummary } from '../../../../shared/cliModelsTypes'
 import type { SkillsScanResult } from '../../../../shared/skillsTypes'
 import { PlanSensor } from '../pipeline/PlanView'
 import { useFileTreeStore } from '../../store/useFileTreeStore'
@@ -6,6 +7,7 @@ import { useEditorStore } from '../../store/useEditorStore'
 import { useSessionStore } from '../../store/useSessionStore'
 import UpdateDialog from './UpdateDialog'
 import StaleSkillsDialog from './StaleSkillsDialog'
+import { formatCliModelsStatusSensor } from './cliModelsStatusLogic'
 import {
   createLatestScanRunner,
   formatStaleSkillsLabel,
@@ -147,6 +149,28 @@ export default function StatusBar(): React.ReactElement {
     return runner.run()
   }, [])
 
+  // ── CLI model updates / allowlist sensor (left) ─────────────────────────────
+  const [cliModelsSummary, setCliModelsSummary] = useState<CliModelsSummary | null>(null)
+
+  useEffect(() => {
+    let active = true
+    window.editorApi
+      .getCliModelsSummary()
+      .then((summary) => {
+        if (active) setCliModelsSummary(summary)
+      })
+      .catch(() => {})
+    const unsubscribe = window.editorApi.onCliModelsStatusChanged((summary) => {
+      if (active) setCliModelsSummary(summary)
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
+
+  const cliModelsSensor = formatCliModelsStatusSensor(cliModelsSummary)
+
   // ── Git branch sensor (left) ─────────────────────────────────────────────────
   const branch = gitStatus?.available ? gitStatus.branch : null
 
@@ -237,6 +261,29 @@ export default function StatusBar(): React.ReactElement {
             style={{ ...sensorStyle, color: '#ffe066', cursor: 'pointer' }}
           >
             {formatStaleSkillsLabel(skillsStatus.staleCount)}
+          </span>
+        )}
+        {cliModelsSensor && (
+          <span
+            role="button"
+            tabIndex={0}
+            title={cliModelsSensor.tooltip}
+            onClick={() => {
+              void window.editorApi.openCliModelsSettings(cliModelsSensor.targetCliId ?? undefined)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                void window.editorApi.openCliModelsSettings(cliModelsSensor.targetCliId ?? undefined)
+              }
+            }}
+            style={{
+              ...sensorStyle,
+              color: cliModelsSensor.severity === 'warning' ? '#ffe066' : '#bfe8ff',
+              cursor: 'pointer'
+            }}
+          >
+            {cliModelsSensor.label}
           </span>
         )}
       </div>

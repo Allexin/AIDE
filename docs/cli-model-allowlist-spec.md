@@ -1,6 +1,6 @@
 # Per-CLI Shared Models Allowlist, Model Update Checker & `models_list` MCP Tool
 
-Status: In progress (§1 core data model, allowlist matcher, and catalog cache store; §2 per-CLI model discovery adapters; §3 background model update checker; §4 `models_list` MCP tool, `subagent_spawn` discovery/enforcement, pipeline/Curator/Plan Orchestrator enforcement, and agent docs; §5 shared CLI model DTOs, IPC handlers, preload APIs, and Settings navigation implemented)
+Status: In progress (§1 core data model, allowlist matcher, and catalog cache store; §2 per-CLI model discovery adapters; §3 background model update checker; §4 `models_list` MCP tool, `subagent_spawn` discovery/enforcement, pipeline/Curator/Plan Orchestrator enforcement, and agent docs; §5 shared CLI model DTOs, IPC handlers, preload APIs, Settings -> CLI Shared Models UI, Settings navigation, and Status Bar model-update sensor implemented; pending final spec audit)
 
 ## Overview
 
