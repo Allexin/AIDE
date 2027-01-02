@@ -13,6 +13,7 @@ import {
 import { normalizePathForCompare } from '../platform'
 import { assertToolAllowedInProject, ToolIsolationError, type ToolIsolationCheck } from '../pty/cliTools/isolationGuard'
 import { getToolById } from '../pty/cliTools/registry'
+import type { CheckModelAllowedResult } from '../models/modelAllowlist'
 import type { HistoryBlock, HistoryEntry } from '../pty/cliTools/types'
 import type { SubagentState, SubagentUiItem, TabSubagentsState } from '../../shared/subagentTypes'
 
@@ -411,14 +412,17 @@ export class SubagentService {
   private readonly waitingTabs = new Map<string, number>()
   private hooks: SubagentNotificationHooks = {}
   private readonly checkCliAllowed: (projectPath: string, cli: string) => ToolIsolationCheck
+  private readonly checkModelAllowed?: (cli: string, model: string | undefined) => CheckModelAllowedResult
 
   constructor(
     private readonly runRoot: (projectPath: string) => string,
     private readonly start: (cli: string, options: RunOptions) => HeadlessRun,
     private readonly reportError: (error: unknown, id: string) => void,
-    checkCliAllowed?: (projectPath: string, cli: string) => ToolIsolationCheck
+    checkCliAllowed?: (projectPath: string, cli: string) => ToolIsolationCheck,
+    checkModelAllowed?: (cli: string, model: string | undefined) => CheckModelAllowedResult
   ) {
     this.checkCliAllowed = checkCliAllowed ?? defaultCheckCliAllowed
+    this.checkModelAllowed = checkModelAllowed
   }
 
   setNotificationHooks(hooks: SubagentNotificationHooks): void {
@@ -432,6 +436,10 @@ export class SubagentService {
     const allowed = this.checkCliAllowed(owner.projectPath, options.cli)
     if (!allowed.allowed) {
       throw new ToolIsolationError(allowed.reason)
+    }
+    const modelAllowed = this.checkModelAllowed?.(options.cli, options.model)
+    if (modelAllowed && !modelAllowed.allowed) {
+      throw new Error(modelAllowed.reason)
     }
     this.checkCapacity(owner)
     const owned = this.owned(owner)
@@ -497,6 +505,8 @@ export class SubagentService {
     if (!agent.sessionId) throw new Error('The subagent has no session to continue.')
     const allowed = this.checkCliAllowed(owner.projectPath, agent.cli)
     if (!allowed.allowed) throw new ToolIsolationError(allowed.reason)
+    const modelAllowed = this.checkModelAllowed?.(agent.cli, agent.model)
+    if (modelAllowed && !modelAllowed.allowed) throw new Error(modelAllowed.reason)
     this.checkCapacity(owner)
     this.run(agent, task)
     this.emitUiState(owner)

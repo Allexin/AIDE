@@ -48,7 +48,17 @@ describe('work instruction', () => {
     expect(firstSentence).toContain('plan_*')
     expect(firstSentence).toContain('pipeline_*')
     expect(firstSentence).toContain('subagent_*')
+    expect(firstSentence).toContain('models_list')
     expect(firstSentence).not.toContain('agent_spawn')
+    expect(text).toContain('models_list')
+    expect(text).toContain('shell')
+
+    for (const scope of ['all', 'core', 'orchestration'] as const) {
+      const scoped = serverInstructions(AIDE_WORK_INSTRUCTION, ALL_FEATURES_ON, scope)
+      const scopedFirst = scoped.slice(0, scoped.indexOf('. ') + 1)
+      expect(scopedFirst.length).toBeGreaterThan(0)
+      expect(scopedFirst.length).toBeLessThanOrEqual(240)
+    }
   })
 
   it('initialize reads instructions given as a function at every call', async () => {

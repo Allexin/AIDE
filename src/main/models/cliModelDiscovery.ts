@@ -391,6 +391,8 @@ export function readOpenCodeCatalogNames(
   }
 }
 
+const OPENCODE_PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
 /**
  * Parses `opencode models --standalone` stdout (`provider/model` per line),
  * enriching `provider` (prefix before first `/`) and optional human-readable `name`
@@ -408,10 +410,11 @@ export function parseOpenCodeModelsOutput(
     if (!id || /\s/.test(id)) continue
     const slashIdx = id.indexOf('/')
     if (slashIdx <= 0 || slashIdx === id.length - 1) continue
+    const provider = id.slice(0, slashIdx)
+    if (!OPENCODE_PROVIDER_RE.test(provider)) continue
     if (seen.has(id)) continue
     seen.add(id)
 
-    const provider = id.slice(0, slashIdx)
     const catalogName = catalogMeta?.get(id)?.name?.trim()
     models.push(catalogName ? { id, name: catalogName, provider } : { id, provider })
   }

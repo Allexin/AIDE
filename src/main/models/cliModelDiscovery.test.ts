@@ -229,6 +229,29 @@ describe('pure per-CLI parsers', () => {
     ])
   })
 
+  it('parseOpenCodeModelsOutput ignores lines with invalid provider prefixes such as URLs or paths (f3)', () => {
+    const stdout = [
+      'https://example.com/docs/models',
+      'http://localhost:8080/v1/models',
+      'C:\\Users\\Allex/model-a',
+      './relative/model-b',
+      '../parent/model-c',
+      '/leading-slash/model-d',
+      '-bad-prefix/model-e',
+      '_bad-prefix/model-f',
+      'bad:prefix/model-g',
+      'z.ai/glm-5',
+      'my_provider/model-1',
+      'zai-coding-plan/glm-5.3-highspeed'
+    ].join('\n')
+
+    expect(parseOpenCodeModelsOutput(stdout)).toEqual([
+      { id: 'z.ai/glm-5', provider: 'z.ai' },
+      { id: 'my_provider/model-1', provider: 'my_provider' },
+      { id: 'zai-coding-plan/glm-5.3-highspeed', provider: 'zai-coding-plan' }
+    ])
+  })
+
   it('parseOpenCodeCatalogBase decodes gzipped base64 array and record catalog payloads', () => {
     const arrayRow = encodeCatalogRow([
       {

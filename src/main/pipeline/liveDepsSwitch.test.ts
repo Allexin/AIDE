@@ -27,7 +27,7 @@ vi.mock('@electron-toolkit/utils', () => ({
   is: { dev: false }
 }))
 
-import { createLivePipelineDeps } from './index'
+import { createLivePipelineDeps, createLiveSubagentStarter } from './index'
 import { PipelineManager } from './manager'
 import { ENGINE_VERSION } from './engine/compat'
 import type { MachineDefinition } from './engine/types'
@@ -414,5 +414,62 @@ describe('createLivePipelineDeps().runCheck isolation env', () => {
     const observedStd = JSON.parse(stdOut.trim()) as Record<string, string | null>
     expect(observedStd.HOME).toBe(process.env.HOME ?? null)
     expect(observedStd.USERPROFILE).toBe(process.env.USERPROFILE ?? null)
+  })
+
+  it('createLiveSubagentStarter enforces model allowlists before invoking startHeadless (REQ-6)', async () => {
+    const projectPath = makeTempDir('aide-subagent-starter-')
+    const stdCtx = resolveProjectIsolationContext(projectPath, { isolated: false })
+    const fakeTool = {
+      id: 'open-code',
+      name: 'OpenCode 2',
+      supportsIsolation: true,
+      headless: { run: vi.fn() }
+    } as unknown as CliTool
+    const startHeadlessRun = vi.fn<() => HeadlessRun>(() => ({
+      result: Promise.resolve({
+        ok: true,
+        sessionId: 's1',
+        structured: null,
+        finalText: 'ok',
+        costUsd: null,
+        warnings: [],
+        error: null
+      }),
+      cancel: async () => {}
+    }))
+
+    const starter = createLiveSubagentStarter({
+      getTool: () => fakeTool,
+      resolveIsolation: () => stdCtx,
+      isEnabled: () => true,
+      getSharingConfig: () => ({
+        restrictModels: true,
+        allowedModels: ['opencode/hy4-flash-free'],
+        autoCheckModels: false
+      }),
+      startHeadlessRun
+    })
+
+    const baseOpts = {
+      cwd: projectPath,
+      runDir: projectPath,
+      label: 'subagent:test',
+      prompt: 'hi',
+      permissions: 'read-only' as const
+    }
+
+    // Disallowed model fails cleanly without calling startHeadless.
+    const rejected = await starter('open-code', { ...baseOpts, model: 'anthropic/claude-opus-5-5' }).result
+    expect(rejected.ok).toBe(false)
+    expect(rejected.error?.code).toBe('failed')
+    expect(rejected.error?.message).toContain('anthropic/claude-opus-5-5')
+    expect(startHeadlessRun).not.toHaveBeenCalled()
+
+    // Base-model match for OpenCode #variant and omitted model both succeed.
+    const variantOk = await starter('open-code', { ...baseOpts, model: 'opencode/hy4-flash-free#high' }).result
+    expect(variantOk.ok).toBe(true)
+    const defaultOk = await starter('open-code', { ...baseOpts, model: undefined }).result
+    expect(defaultOk.ok).toBe(true)
+    expect(startHeadlessRun).toHaveBeenCalledTimes(2)
   })
 })

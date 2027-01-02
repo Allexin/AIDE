@@ -8,7 +8,10 @@ import { pipelineServer } from './server/pipelineServer'
 export { pipelineServer }
 import { writeLauncher } from './server/runtimeFiles'
 import { AIDE_WORK_INSTRUCTION, buildPipelineTools, filterToolsByScope, serverInstructions } from './mcp/tools'
-import { getAppConfig } from '../config/appConfig'
+import { resolveSharedCliModels } from './mcp/modelTools'
+import { getAppConfig, getCliModelSharingConfig } from '../config/appConfig'
+import { checkModelAllowed } from '../models/modelAllowlist'
+import { getCliModelCatalog } from '../models/modelCatalogStore'
 import { getActivatedTools } from '../config/appState'
 import { orchestrators } from './orchestrators'
 import { setLaunchMcpProvider } from '../pty/ptyManager'
@@ -257,23 +260,44 @@ export const appEndpoints = new AppEndpointService({
   localPort: () => pipelineServer.getPort()
 })
 
-export const subagents = new SubagentService(
-  (projectPath) => getProjectUserPath(projectPath, 'subagents'),
-  (cli, options) => {
-    const tool = getToolById(cli)
+export interface LiveSubagentStarterOverrides {
+  getTool?: typeof getToolById
+  resolveIsolation?: (projectPath: string) => ProjectIsolationContext
+  isEnabled?: (cli: string) => boolean
+  getSharingConfig?: typeof getCliModelSharingConfig
+  startHeadlessRun?: typeof startHeadless
+}
+
+export function createLiveSubagentStarter(overrides: LiveSubagentStarterOverrides = {}) {
+  return (cli: string, options: Parameters<ConstructorParameters<typeof SubagentService>[1]>[1]) => {
+    const getTool = overrides.getTool ?? getToolById
+    const resolveIso = overrides.resolveIsolation ?? resolveProjectIsolationFromRegistry
+    const enabledCheck = overrides.isEnabled ?? isCliEnabled
+    const getSharing = overrides.getSharingConfig ?? getCliModelSharingConfig
+    const startHeadlessFn = overrides.startHeadlessRun ?? startHeadless
+
+    const tool = getTool(cli)
     if (!tool?.headless) return failedRun('not_installed', `CLI "${cli}" does not support headless runs`)
-    const isolation = resolveProjectIsolationFromRegistry(options.cwd)
+    const isolation = resolveIso(options.cwd)
     const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
     if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
-    if (!isCliEnabled(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
-    return startHeadless(tool, { ...options, isolation, env: { AIDE_TAB_ID: undefined } })
-  },
+    if (!enabledCheck(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
+    const modelCheck = checkModelAllowed(cli, options.model, getSharing(cli))
+    if (!modelCheck.allowed) return failedRun('failed', modelCheck.reason)
+    return startHeadlessFn(tool, { ...options, isolation, env: { AIDE_TAB_ID: undefined } })
+  }
+}
+
+export const subagents = new SubagentService(
+  (projectPath) => getProjectUserPath(projectPath, 'subagents'),
+  createLiveSubagentStarter(),
   (error, id) => logEvent('subagent-error', { id, message: error instanceof Error ? error.message : String(error) }, 'warn'),
   (projectPath, cli) => {
     const tool = getToolById(cli)
     if (!tool) return { allowed: true }
     return assertToolAllowedInProject(tool, isProjectIsolated(projectPath))
-  }
+  },
+  (cli, model) => checkModelAllowed(cli, model, getCliModelSharingConfig(cli))
 )
 
 const subagentUiListeners = new Set<(projectPath: string, state: TabSubagentsState) => void>()
@@ -394,13 +418,33 @@ export async function startPipelineServer(): Promise<void> {
             const tool = getToolById(cli)
             if (!tool) return { allowed: true }
             return assertToolAllowedInProject(tool, isProjectIsolated(proj))
-          }
+          },
+          cliModels: (cliId) =>
+            resolveSharedCliModels(cliId, getCliModelSharingConfig(cliId), getCliModelCatalog(cliId)),
+          checkModelAllowed: (cli, model) =>
+            checkModelAllowed(cli, model, getCliModelSharingConfig(cli))
         },
         apps: {
           list: (proj, tabId) => appEndpoints.listApps(proj, tabId),
           attach: (proj, tabId, id, force) => appEndpoints.attachApp(proj, tabId, id, force),
           call: (proj, tabId, action, args, appId) => appEndpoints.callAction(proj, tabId, action, args, appId),
           detach: (proj, tabId, appId) => appEndpoints.detachApp(proj, tabId, appId)
+        },
+        models: {
+          listClis: async (proj) => {
+            const candidates = activeHeadlessToolsForProject(proj)
+            const installed = await Promise.allSettled(
+              candidates.map(async (tool) => (await tool.isInstalled()) ? [{ id: tool.id, name: tool.name }] : [])
+            )
+            return installed.flatMap((check) => check.status === 'fulfilled' ? check.value : [])
+          },
+          getSharingConfig: getCliModelSharingConfig,
+          getCatalog: getCliModelCatalog,
+          checkCliAllowed: (proj, cli) => {
+            const tool = getToolById(cli)
+            if (!tool) return { allowed: true }
+            return assertToolAllowedInProject(tool, isProjectIsolated(proj))
+          }
         }
       }))
     }

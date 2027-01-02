@@ -8,8 +8,10 @@ import {
   buildSubagentTools,
   formatWaitResponse,
   WAIT_RESPONSE_BUDGET_CHARS,
-  type SubagentCliCapability
+  type SubagentCliCapability,
+  type SubagentToolEnvironment
 } from '../pipeline/mcp/subagentTools'
+import { checkModelAllowed } from '../models/modelAllowlist'
 import { orchestrators } from '../pipeline/orchestrators'
 import {
   describeToolBlock,
@@ -48,13 +50,17 @@ function mcpHarness(
   opts?: {
     enabledClis?: () => string[]
     installedClis?: () => Promise<SubagentCliCapability[]>
+    cliModels?: SubagentToolEnvironment['cliModels']
+    checkModelAllowed?: SubagentToolEnvironment['checkModelAllowed']
   }
 ) {
   const tools = buildSubagentTools(() => ({
     service,
     liveTab: () => true,
     installedClis: opts?.installedClis ?? (async () => defaultCapabilities(opts?.enabledClis ? opts.enabledClis() : ['codex'])),
-    enabledClis: opts?.enabledClis
+    enabledClis: opts?.enabledClis,
+    cliModels: opts?.cliModels,
+    checkModelAllowed: opts?.checkModelAllowed
   }))
   const server = new McpServer({ name: 'aide', version: 'test', instructions: '' }, () => tools)
   const call = async (name: string, args: Record<string, unknown>) => {
@@ -957,5 +963,158 @@ describe('headless subagents', () => {
       spawnTool.handler({ cli: 'blocked-cli', task: 'inspect' }, ctx)
     ).rejects.toThrow('Blocked CLI does not support isolation.')
     expect(start).not.toHaveBeenCalled()
+  })
+
+  it('exposes restricted and shared models inline in subagent_spawn discovery and references models_list in description (REQ-6 & REQ-8)', async () => {
+    const start = vi.fn(() => pending().run)
+    const service = new SubagentService(() => runRoot, start, vi.fn())
+    const { call, listTools } = mcpHarness(service, {
+      enabledClis: () => ['open-code', 'codex'],
+      installedClis: async () => [
+        { id: 'open-code', name: 'OpenCode 2', supportsMessage: false, supportsResume: true },
+        { id: 'codex', name: 'Codex', supportsMessage: false, supportsResume: true },
+        { id: 'devin', name: 'Devin', supportsMessage: false, supportsResume: false }
+      ],
+      cliModels: (cliId) =>
+        cliId === 'open-code'
+          ? {
+              restricted: true,
+              models: [{ id: 'opencode/hy4-flash-free', name: 'Hy4 flash Free', provider: 'opencode' }]
+            }
+          : { restricted: false, models: [] }
+    })
+
+    const spawnTool = (await listTools()).find((t) => t.name === 'subagent_spawn')!
+    expect(spawnTool.description).toContain('models_list')
+    expect(spawnTool.description).toContain('shell')
+
+    const discovery = await call('subagent_spawn', {})
+    expect(discovery.isError).toBeUndefined()
+    expect(JSON.parse(discovery.content[0].text)).toEqual({
+      clis: [
+        {
+          id: 'open-code',
+          name: 'OpenCode 2',
+          supportsMessage: false,
+          supportsResume: true,
+          restricted: true,
+          models: [{ id: 'opencode/hy4-flash-free', name: 'Hy4 flash Free', provider: 'opencode' }]
+        },
+        {
+          id: 'codex',
+          name: 'Codex',
+          supportsMessage: false,
+          supportsResume: true,
+          restricted: false,
+          models: []
+        }
+      ]
+    })
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('enforces model allowlists in subagent_spawn, SubagentService.spawn, and SubagentService.resume (REQ-6)', async () => {
+    const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>(() => ({
+      result: Promise.resolve(success),
+      cancel: async () => {}
+    }))
+
+    const configs: Record<string, { restrictModels: boolean; allowedModels: string[]; autoCheckModels: boolean }> = {
+      'open-code': {
+        restrictModels: true,
+        allowedModels: ['opencode/hy4-flash-free'],
+        autoCheckModels: false
+      },
+      codex: {
+        restrictModels: false,
+        allowedModels: [],
+        autoCheckModels: false
+      },
+      'default-only': {
+        restrictModels: true,
+        allowedModels: [],
+        autoCheckModels: false
+      }
+    }
+    const modelChecker = (cli: string, model: string | undefined) =>
+      checkModelAllowed(cli, model, configs[cli])
+
+    const service = new SubagentService(() => runRoot, start, vi.fn(), undefined, modelChecker)
+    const { call } = mcpHarness(service, {
+      enabledClis: () => ['open-code', 'codex', 'default-only'],
+      checkModelAllowed: modelChecker
+    })
+
+    // Disallowed model rejected in MCP handler before reaching service.spawn.
+    const rejected = await call('subagent_spawn', {
+      cli: 'open-code',
+      task: 'Inspect tests',
+      model: 'anthropic/claude-opus-5-5'
+    })
+    expect(rejected.isError).toBe(true)
+    expect(rejected.content[0].text).toContain('anthropic/claude-opus-5-5')
+    expect(rejected.content[0].text).toContain('opencode/hy4-flash-free')
+    expect(rejected.content[0].text).toContain('Omit "model"')
+    expect(start).not.toHaveBeenCalled()
+
+    // OpenCode #variant matches base model in allowedModels.
+    const variantOk = await call('subagent_spawn', {
+      cli: 'open-code',
+      task: 'Inspect with variant',
+      model: 'opencode/hy4-flash-free#high'
+    })
+    expect(variantOk.isError).toBeUndefined()
+    const variantAgent = JSON.parse(variantOk.content[0].text) as { id: string }
+    await call('subagent_wait', { ids: [variantAgent.id] })
+
+    // Default-only restricted CLI allows omitted and empty/whitespace model, rejects explicit models.
+    const defaultOnlyRejected = await call('subagent_spawn', {
+      cli: 'default-only',
+      task: 'Run check',
+      model: 'some-model'
+    })
+    expect(defaultOnlyRejected.isError).toBe(true)
+    expect(defaultOnlyRejected.content[0].text).toContain('default model only')
+
+    const defaultOnlyOmitted = await call('subagent_spawn', {
+      cli: 'default-only',
+      task: 'Run check'
+    })
+    expect(defaultOnlyOmitted.isError).toBeUndefined()
+
+    const defaultOnlyEmpty = await call('subagent_spawn', {
+      cli: 'default-only',
+      task: 'Run check',
+      model: '   '
+    })
+    expect(defaultOnlyEmpty.isError).toBeUndefined()
+    expect(start).toHaveBeenLastCalledWith('default-only', expect.objectContaining({ model: undefined }))
+
+    // Unrestricted CLI allows any model.
+    const unrestricted = await call('subagent_spawn', {
+      cli: 'codex',
+      task: 'Review',
+      model: 'any-model-id'
+    })
+    expect(unrestricted.isError).toBeUndefined()
+
+    // Direct SubagentService.spawn rejects disallowed model.
+    expect(() =>
+      service.spawn(owner, {
+        cli: 'open-code',
+        task: 'Direct spawn',
+        model: 'opencode/not-allowed',
+        timeoutMs: 5000
+      })
+    ).toThrow('not allowed for CLI "open-code"')
+
+    // SubagentService.resume re-checks the allowlist (rejects if user removed the model after initial spawn).
+    configs['open-code'].allowedModels = []
+    expect(() => service.resume(owner, variantAgent.id, 'Follow-up after allowlist tightened')).toThrow(
+      'default model only'
+    )
+    const resumeBlocked = await call('subagent_resume', { id: variantAgent.id, task: 'Follow-up' })
+    expect(resumeBlocked.isError).toBe(true)
+    expect(resumeBlocked.content[0].text).toContain('default model only')
   })
 })

@@ -97,9 +97,10 @@ describe('feature switches in the MCP server', () => {
     // while keeping every enabled domain visible before truncation.
     const firstSentence = instructions.slice(0, instructions.indexOf('. ') + 1)
     expect(firstSentence.length).toBeLessThanOrEqual(240)
-    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'agent_list', 'subagent_*', 'aide_guide']) {
+    for (const token of ['plan_*', 'pipeline_*', 'view_show', 'web_view', 'filetree_highlight', 'app_*', 'models_list', 'agent_list', 'subagent_*', 'aide_guide']) {
       expect(firstSentence).toContain(token)
     }
+    expect(instructions).toContain('never bypass disabled CLIs or model allowlists')
   })
 
   it('pipelines off: no pipeline_* tools and no pipeline text; plan_run says why it is unavailable, other plan tools work', async () => {
@@ -201,7 +202,7 @@ describe('feature switches in the MCP server', () => {
     const mcp = server((projectPath) => projectPath === 'a' ? { pipelines: false, plans: false, agents: false, webView: false } : ALL_FEATURES_ON)
     const a = await session(mcp, 'a')
     const b = await session(mcp, 'b')
-    expect(a.tools).toEqual(['aide_guide', 'view_show', 'filetree_highlight', 'app_list', 'app_attach', 'app_call', 'app_detach'])
+    expect(a.tools).toEqual(['aide_guide', 'view_show', 'filetree_highlight', 'app_list', 'app_attach', 'app_call', 'app_detach', 'models_list'])
     expect(b.tools.length).toBeGreaterThan(20)
     expect(b.instructions).toContain('pipeline_hello')
   })
@@ -273,6 +274,7 @@ describe('feature switches in the MCP server', () => {
     expect(coreNames).toContain('agent_list')
     expect(coreNames).toContain('subagent_spawn')
     expect(coreNames).toContain('app_list')
+    expect(coreNames).toContain('models_list')
     expect(coreNames).toContain('aide_guide')
     expect(coreNames.some((n) => n.startsWith('pipeline_') || n.startsWith('plan_') || n.startsWith('memory_'))).toBe(false)
 
@@ -295,6 +297,8 @@ describe('feature switches in the MCP server', () => {
     expect(orchFirst.length).toBeLessThanOrEqual(240)
 
     expect(coreText).toContain('view_show')
+    expect(coreText).toContain('models_list')
+    expect(coreText).toContain('never bypass disabled CLIs or model allowlists')
     expect(coreText).toContain('images')
     expect(coreText).toContain('instead of reading it into context')
     expect(coreText).not.toContain('pipeline_hello')

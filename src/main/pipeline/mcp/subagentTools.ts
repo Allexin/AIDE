@@ -5,6 +5,7 @@ import {
   type SubagentService,
   type SubagentSnapshot
 } from '../../agents/subagents'
+import type { CheckModelAllowedResult, CliModelInfo } from '../../models/modelAllowlist'
 import { orchestrators } from '../orchestrators'
 import { validatePagination } from './spill'
 import type { ToolContext, ToolDefinition } from './protocol'
@@ -23,6 +24,10 @@ export interface SubagentToolEnvironment {
   enabledClis?(): string[]
   /** Optional §4 isolation guard checked during discovery and before spawning. */
   checkCliAllowed?(projectPath: string, cli: string): { allowed: true } | { allowed: false; reason: string }
+  /** Optional per-CLI shared models view included inline in `subagent_spawn()` discovery. */
+  cliModels?(cliId: string): { restricted: boolean; models: CliModelInfo[] }
+  /** Optional per-CLI model allowlist check enforced before spawning. */
+  checkModelAllowed?(cli: string, model: string | undefined): CheckModelAllowedResult
 }
 
 export const WAIT_RESPONSE_BUDGET_CHARS = 24_000
@@ -346,11 +351,11 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
   return [
     {
       name: 'subagent_spawn',
-      description: 'Start a headless subagent in this project using a different CLI if desired. Returns an id immediately. Use permissions: "write" for implementation or commands that change state; otherwise defaults to "read-only". Give it a self-contained task, not your conversation. Call without cli and task to discover enabled and installed headless CLIs.',
+      description: 'Start a headless subagent in this project using an enabled CLI. Returns an id immediately. Use permissions: "write" for implementation or commands that change state; otherwise defaults to "read-only". Give it a self-contained task, not your conversation. Call models_list (or call subagent_spawn without cli and task) to discover enabled CLIs and their shared allowed models; omit model to use the CLI default, and never bypass disabled CLIs or model allowlists via shell.',
       inputSchema: object({
-        cli: { type: 'string', description: 'Enabled AIDE CLI id (omit cli and task to list available CLIs and capabilities).' },
+        cli: { type: 'string', description: 'Enabled AIDE CLI id (omit cli and task to list available CLIs, capabilities, and shared allowed models).' },
         task: { type: 'string', maxLength: 32000 },
-        model: { type: 'string', description: 'Optional model id for the selected CLI.' },
+        model: { type: 'string', description: 'Optional model id for the selected CLI (must be in the CLI\'s shared allowlist when restricted; omit to use the CLI default).' },
         permissions: {
           type: 'string',
           enum: ['read-only', 'write'],
@@ -365,6 +370,11 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
           const enabled = runtime.enabledClis?.()
           const clis = (enabled ? installed.filter((cli) => enabled.includes(cli.id)) : installed)
             .filter((cli) => runtime.checkCliAllowed ? runtime.checkCliAllowed(owner.projectPath, cli.id).allowed : true)
+            .map((cli) => {
+              if (!runtime.cliModels) return cli
+              const { restricted, models } = runtime.cliModels(cli.id)
+              return { ...cli, restricted, models }
+            })
           return data({ clis })
         }
         const permissions = args.permissions
@@ -380,10 +390,22 @@ export function buildSubagentTools(env: () => SubagentToolEnvironment | undefine
         if (enabled && !enabled.includes(cli)) {
           throw new Error(`CLI "${cli}" is not enabled in AIDE Settings (enabled headless CLIs: ${enabled.length ? enabled.join(', ') : 'none'}).`)
         }
+        let model: string | undefined
+        if (args.model !== undefined) {
+          if (typeof args.model !== 'string' || args.model.length > 128) {
+            throw new Error('"model" must be text of at most 128 characters.')
+          }
+          const trimmed = args.model.trim()
+          model = trimmed.length > 0 ? trimmed : undefined
+        }
+        const modelCheck = runtime.checkModelAllowed?.(cli, model)
+        if (modelCheck && !modelCheck.allowed) {
+          throw new Error(modelCheck.reason)
+        }
         return data(runtime.service.spawn(owner, {
           cli,
           task: requiredText(args.task, 'task', 32000),
-          model: args.model === undefined ? undefined : requiredText(args.model, 'model', 128),
+          model,
           permissions,
           timeoutMs: seconds(args.timeoutSec, 900, 3600) * 1000
         }))

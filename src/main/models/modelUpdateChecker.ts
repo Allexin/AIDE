@@ -271,10 +271,32 @@ export function refreshCliModels(cliId: string): Promise<RefreshCliModelsResult>
     const sharing = deps.getCliModelSharingConfig(normalizedId)
 
     if (discovery.ok) {
-      const entry = deps.saveCatalogSuccess(normalizedId, discovery.models, {
-        source: discovery.source,
-        checkedAt
-      })
+      let entry: CliModelCacheEntry | null = null
+      try {
+        entry = deps.saveCatalogSuccess(normalizedId, discovery.models, {
+          source: discovery.source,
+          checkedAt
+        })
+      } catch (err) {
+        const persistError = err instanceof Error ? err.message : String(err)
+        deps.log(
+          'cli-models-catalog-save-failed',
+          { cliId: normalizedId, phase: 'success', error: persistError },
+          'warn'
+        )
+        entry = deps.getCatalog(normalizedId)
+        const diff = computeCliModelDiff(entry, sharing.allowedModels, { cliId: normalizedId })
+        if (startGeneration === lifecycleGeneration) {
+          broadcastCliModelsStatus({ onlyIfChanged: true })
+        }
+        return {
+          ok: false,
+          cliId: normalizedId,
+          entry,
+          diff,
+          error: `Failed to save model catalog: ${persistError}`
+        }
+      }
       const diff = computeCliModelDiff(entry, sharing.allowedModels, { cliId: normalizedId })
       if (startGeneration === lifecycleGeneration) {
         broadcastCliModelsStatus({ onlyIfChanged: true })
@@ -288,8 +310,21 @@ export function refreshCliModels(cliId: string): Promise<RefreshCliModelsResult>
       }
     }
 
-    const entry = deps.saveCatalogError(normalizedId, discovery.error, { checkedAt })
-    deps.log('cli-models-refresh-failed', { cliId: normalizedId, error: entry.lastError }, 'warn')
+    let entry: CliModelCacheEntry | null = null
+    let recordedError = discovery.error.trim() || 'Unknown error'
+    try {
+      entry = deps.saveCatalogError(normalizedId, discovery.error, { checkedAt })
+      recordedError = entry.lastError ?? recordedError
+    } catch (err) {
+      const persistError = err instanceof Error ? err.message : String(err)
+      deps.log(
+        'cli-models-catalog-save-failed',
+        { cliId: normalizedId, phase: 'error', error: persistError },
+        'warn'
+      )
+      entry = deps.getCatalog(normalizedId)
+    }
+    deps.log('cli-models-refresh-failed', { cliId: normalizedId, error: recordedError }, 'warn')
     const diff = computeCliModelDiff(entry, sharing.allowedModels, { cliId: normalizedId })
     if (startGeneration === lifecycleGeneration) {
       broadcastCliModelsStatus({ onlyIfChanged: true })
@@ -299,7 +334,7 @@ export function refreshCliModels(cliId: string): Promise<RefreshCliModelsResult>
       cliId: normalizedId,
       entry,
       diff,
-      error: entry.lastError
+      error: recordedError
     }
   })().finally(() => {
     if (inFlightRefreshes.get(normalizedId) === runPromise) {
@@ -369,7 +404,18 @@ export function markCliModelsSeen(cliId: string): CliModelCacheEntry | null {
   const prevSeen = new Set(before.seenModelIds)
   const hadUnseen = before.models.some((model) => !prevSeen.has(model.id))
 
-  const updated = activeDeps.markCatalogSeen(normalizedId)
+  let updated: CliModelCacheEntry | null = null
+  try {
+    updated = activeDeps.markCatalogSeen(normalizedId)
+  } catch (err) {
+    const persistError = err instanceof Error ? err.message : String(err)
+    activeDeps.log(
+      'cli-models-catalog-save-failed',
+      { cliId: normalizedId, phase: 'mark-seen', error: persistError },
+      'warn'
+    )
+    return activeDeps.getCatalog(normalizedId)
+  }
   if (!updated) return null
 
   if (hadUnseen) {

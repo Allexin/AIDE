@@ -612,4 +612,83 @@ describe('modelUpdateChecker first-fetch seeding, error preservation, summary, m
     broadcastCliModelsStatus({ onlyIfChanged: true })
     expect(winAlive1.webContents.send).toHaveBeenCalledTimes(1)
   })
+
+  it('catches synchronous catalog persistence errors on both success and error paths and logs diagnostics warnings without rejecting background checks (f5)', async () => {
+    const logs: Array<{ kind: string; data?: Record<string, unknown>; level?: string }> = []
+    let discoveryMode: 'ok' | 'error' = 'ok'
+
+    saveCliModelCatalogSuccess('codex', [{ id: 'gpt-6.3-astra' }], {
+      source: 'cache',
+      checkedAt: 1_000
+    })
+
+    initModelUpdateChecker({
+      getRegisteredTools: () => [makeTool('codex', 'Codex')],
+      getActivatedTools: () => ['codex'],
+      getCliModelSharingConfig: () =>
+        makeSharing({
+          restrictModels: true,
+          allowedModels: ['gpt-6.3-astra'],
+          autoCheckModels: true
+        }),
+      discoverCliModels: async () =>
+        discoveryMode === 'ok'
+          ? { ok: true, models: [{ id: 'gpt-6.3-astra' }, { id: 'gpt-6.4-new' }], source: 'cache' }
+          : { ok: false, error: 'Temporary discovery timeout' },
+      saveCatalogSuccess: () => {
+        throw new Error('EPERM: operation not permitted, rename aide-cli-models.json')
+      },
+      saveCatalogError: () => {
+        throw new Error('EPERM: operation not permitted, rename aide-cli-models.json')
+      },
+      now: () => 2_000 + MODEL_UPDATE_CHECK_INTERVAL_MS,
+      log: (kind, data, level) => logs.push({ kind, data, level }),
+      initCatalogStore: () => {}
+    })
+
+    await flushMicrotasks()
+
+    // Success path: refreshCliModels and checkAutoEnabledCliModels resolve without rejecting
+    logs.length = 0
+    discoveryMode = 'ok'
+    const successResults = await checkAutoEnabledCliModels({ force: true })
+    expect(successResults).toHaveLength(1)
+    expect(successResults[0].ok).toBe(false)
+    expect(successResults[0].error).toContain('EPERM')
+    expect(successResults[0].entry?.models).toEqual([{ id: 'gpt-6.3-astra' }])
+    expect(logs).toContainEqual({
+      kind: 'cli-models-catalog-save-failed',
+      data: {
+        cliId: 'codex',
+        phase: 'success',
+        error: 'EPERM: operation not permitted, rename aide-cli-models.json'
+      },
+      level: 'warn'
+    })
+
+    // Error path: saveCatalogError throwing synchronously is caught, logged as warn, and preserves discovery error
+    logs.length = 0
+    discoveryMode = 'error'
+    const errorResults = await checkAutoEnabledCliModels({ force: true })
+    expect(errorResults).toHaveLength(1)
+    expect(errorResults[0].ok).toBe(false)
+    expect(errorResults[0].error).toBe('Temporary discovery timeout')
+    expect(logs).toContainEqual({
+      kind: 'cli-models-catalog-save-failed',
+      data: {
+        cliId: 'codex',
+        phase: 'error',
+        error: 'EPERM: operation not permitted, rename aide-cli-models.json'
+      },
+      level: 'warn'
+    })
+    expect(logs).toContainEqual({
+      kind: 'cli-models-refresh-failed',
+      data: {
+        cliId: 'codex',
+        error: 'Temporary discovery timeout'
+      },
+      level: 'warn'
+    })
+  })
 })

@@ -19,6 +19,7 @@ import { buildFileTreeTools, type FileTreeToolEnvironment } from './fileTreeTool
 import { buildAgentTools, type AgentToolEnvironment } from './agentTools'
 import { buildSubagentTools, type SubagentToolEnvironment } from './subagentTools'
 import { buildAppTools, type AppToolEnvironment } from './appTools'
+import { buildModelTools, type ModelToolEnvironment } from './modelTools'
 import { ALL_FEATURES_ON, PLAN_RUN_OFF_TEXT, featureOffText, toolFeature, type FeatureSet } from '../../../shared/features'
 
 /**
@@ -74,6 +75,8 @@ export interface ToolEnvironment {
   subagents?: SubagentToolEnvironment
   /** External app access points (`app_list`, `app_attach`, `app_call`, `app_detach`). */
   apps?: AppToolEnvironment
+  /** Shared CLI model catalog (`models_list`). */
+  models?: ModelToolEnvironment
 }
 
 export const ORCHESTRATOR_RULES = [
@@ -152,9 +155,10 @@ export function serverInstructions(
     ...(includeOrch && features.pipelines ? ['pipelines (pipeline_*, memory_*)'] : []),
     ...(includeCore ? [
       'viewer (view_show)',
-      ...(features.webView ? ['web view (web_view)'] : []),
-      'file tree (filetree_highlight)',
+      ...(features.webView ? ['web (web_view)'] : []),
+      'tree (filetree_highlight)',
       'apps (app_*)',
+      'models (models_list)',
       ...(features.agents ? ['agents (agent_list, agent_send)', 'subagents (subagent_*)'] : []),
       'guides (aide_guide)'
     ] : [])
@@ -171,7 +175,8 @@ export function serverInstructions(
       'File viewer (view_show): whenever the user asks to see, inspect, or review any project file — including existing images, textures, HTML pages, Markdown, or files you wrote — show it with view_show instead of reading it into context; AIDE marks changes since the last show and returns user comments as a message.',
       ...(features.webView ? ['Web view (web_view): open or close AIDE\'s built-in browser panel/window for local web apps or web pages (full web context with WebSockets, localStorage, WebAudio, autoplay, and media permissions).'] : []),
       'File tree (filetree_highlight): visually highlight one or more files or folders in the same directory inside AIDE\'s file tree (expands parents and scrolls into view without opening them).',
-      'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.'
+      'External apps (app_list, app_attach, app_call, app_detach): discover local apps exposing an AIDE access point, attach to get their actions and bidirectional input channel, and invoke their actions on demand.',
+      'Models (models_list): list enabled headless CLIs and their user-shared allowed models from cached config (no live CLI queries); never bypass disabled CLIs or model allowlists by invoking another AI CLI via shell.'
     ] : [])
   ].join(' ')
 
@@ -208,7 +213,8 @@ export function codexDiscoveryCue(features: FeatureSet = ALL_FEATURES_ON): strin
     ...(features.webView ? ['`web_view`'] : []),
     '`filetree_highlight`',
     ...(features.agents ? ['`agent_list`', '`subagent_spawn`'] : []),
-    '`app_list`'
+    '`app_list`',
+    '`models_list`'
   ]
   const orchExamples = [
     ...(features.pipelines ? ['`pipeline_hello`'] : []),
@@ -955,7 +961,8 @@ export function buildPipelineTools(env: () => ToolEnvironment): ToolDefinition[]
     ...buildFileTreeTools(() => env().fileTree ?? {}),
     ...buildAgentTools(() => env().agents ?? {}),
     ...buildSubagentTools(() => env().subagents),
-    ...buildAppTools(() => env().apps ?? {})
+    ...buildAppTools(() => env().apps ?? {}),
+    ...buildModelTools(() => env().models)
   )
   // Feature switches: the tools of a feature that is off are not offered, and plan_run says
   // up front that it cannot run while pipelines are off.

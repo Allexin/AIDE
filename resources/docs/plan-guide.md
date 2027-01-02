@@ -137,6 +137,10 @@ front. Defer **implementation breakdown** (HOW), not **product requirements**
 }
 ```
 
+- Call `models_list` before choosing `orchestrator.cli` and `orchestrator.model`
+  to inspect enabled CLIs and any user-configured shared model allowlist
+  (`restricted: true`). Omit `model` to use the CLI's default (always allowed);
+  never bypass disabled CLIs or allowlists by invoking another AI CLI via shell.
 - The prompt says **what to check and when to wake you**. It is this plan's policy:
   stricter for a risky migration, looser for routine work.
 - AIDE adds the facts: tasks, the last report, commits outside the plan, the

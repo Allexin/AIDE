@@ -315,7 +315,16 @@ retries and continuations). The run view in AIDE shows it on the step's
 **Input** tab — the first place to look when an agent did something odd.
 
 **Model and effort** (`model`, `effort` on a step, or in `defaults`; `effort` and
-`model` also on a commit `reviewer`). Effort levels: Claude Code and Antigravity
+`model` also on a commit `reviewer`). Before picking `cli` or `model`, call
+`models_list` (with optional `cli` or `query` filters) to inspect the enabled
+headless CLIs and any user-configured shared model allowlists (`restricted: true`).
+Omitting `model` always uses the CLI's default and is always permitted; when a
+CLI is restricted, specifying a model outside its allowlist is rejected (for
+`open-code`, `provider/model#variant` is allowed when either the full string or
+its base `provider/model` is allowed). Never bypass disabled CLIs or model
+allowlists by invoking another AI CLI directly via shell.
+
+Effort levels: Claude Code and Antigravity
 (`antigravity`) `low`, `medium`, `high`, `xhigh`, `max`; Codex `low` … `ultra`
 (the exact set depends on the model); OpenCode 2 (`open-code`) takes the model's
 variant name (`model#variant`),
