@@ -13,6 +13,7 @@ import type { MachineDefinition, NodeVisit, RunState } from '../engine/types'
 import type { HeadlessResult } from '../headless/types'
 import type { CuratorOutput } from '../../../shared/pipelineMemory'
 import { MemoryStore } from './memoryStore'
+import { checkModelAllowed, type CliModelSharingConfig } from '../../models/modelAllowlist'
 import {
   CURATOR_OUTPUT_SCHEMA,
   MAX_CURATOR_TIMEOUT_MS,
@@ -1860,5 +1861,135 @@ describe('PipelineManager async Curator integration', () => {
       expect.objectContaining({ runId, projectPath: dir, message: 'broken curator config provider' }),
       'warn'
     )
+  })
+
+  it('enforces model allowlists on Curator resolved CLI and configured model (REQ-7)', async () => {
+    const configs: Record<string, CliModelSharingConfig> = {
+      codex: { restrictModels: true, allowedModels: ['gpt-5'], autoCheckModels: false },
+      'claude-code': { restrictModels: true, allowedModels: [], autoCheckModels: false },
+      'open-code': { restrictModels: true, allowedModels: ['opencode/hy4-flash-free'], autoCheckModels: false },
+      devin: { restrictModels: false, allowedModels: [], autoCheckModels: false }
+    }
+
+    const logSpy = vi.spyOn(diagnostics, 'logEvent')
+    try {
+      // 1. Disallowed explicit model on resolved CLI (inherited from machine.defaults.cli = 'codex') blocks Curator before startAgent.
+      const dir1 = makeDir('curator-model-disallowed')
+      const memDir1 = join(dir1, '.aide', 'memory')
+      const runId1 = 'run-disallowed'
+      createStoredRun(
+        dir1,
+        runId1,
+        optInMachine({ defaults: { cli: 'codex' } }),
+        { status: 'failed', result: 'failure', history: [makeVisit('implement', 1, 'fail')] }
+      )
+      const startSpy1 = vi.fn()
+      const curator1 = new PipelineCurator({
+        runStore: (p) => new RunStore(join(p, '.aide', 'runs')),
+        memoryStore: (p) => new MemoryStore(p, memDir1),
+        memoryDir: () => memDir1,
+        startAgent: startSpy1,
+        checkHeadlessCli: () => null,
+        checkHeadlessModel: (cli, model) => {
+          const res = checkModelAllowed(cli, model, configs[cli])
+          return res.allowed ? null : res.reason
+        },
+        resolveConfig: () => ({ enabled: true, model: 'o3-disallowed', timeoutMs: MIN_CURATOR_TIMEOUT_MS })
+      })
+      curator1.enqueue(dir1, runId1)
+      await curator1.waitForIdle()
+      expect(startSpy1).not.toHaveBeenCalled()
+      expect(logSpy).toHaveBeenCalledWith(
+        'pipeline-curator-error',
+        expect.objectContaining({
+          runId: runId1,
+          cli: 'codex',
+          model: 'o3-disallowed',
+          message: expect.stringContaining('Model "o3-disallowed" is not allowed for CLI "codex"')
+        }),
+        'warn'
+      )
+
+      // 2. Default-only CLI rejects explicit model, but allows omitted model.
+      const dir2 = makeDir('curator-model-default-only')
+      const memDir2 = join(dir2, '.aide', 'memory')
+      createStoredRun(
+        dir2,
+        'run-default-only-bad',
+        optInMachine({ defaults: { cli: 'claude-code' } }),
+        { status: 'failed', result: 'failure', history: [makeVisit('implement', 1, 'fail')] }
+      )
+      const startSpy2 = vi.fn()
+      const curator2 = new PipelineCurator({
+        runStore: (p) => new RunStore(join(p, '.aide', 'runs')),
+        memoryStore: (p) => new MemoryStore(p, memDir2),
+        memoryDir: () => memDir2,
+        startAgent: startSpy2,
+        checkHeadlessCli: () => null,
+        checkHeadlessModel: (cli, model) => {
+          const res = checkModelAllowed(cli, model, configs[cli])
+          return res.allowed ? null : res.reason
+        },
+        resolveConfig: () => ({ enabled: true, cli: 'claude-code', model: 'sonnet', timeoutMs: MIN_CURATOR_TIMEOUT_MS })
+      })
+      curator2.enqueue(dir2, 'run-default-only-bad')
+      await curator2.waitForIdle()
+      expect(startSpy2).not.toHaveBeenCalled()
+
+      // 3. Allowed cases wired through PipelineManager: omitted model on default-only CLI, OpenCode #variant, and unrestricted CLI all invoke Curator.
+      const cases: Array<{ name: string; cli: string; model?: string }> = [
+        { name: 'default-only-omitted', cli: 'claude-code', model: undefined },
+        { name: 'opencode-variant', cli: 'open-code', model: 'opencode/hy4-flash-free#high' },
+        { name: 'unrestricted', cli: 'devin', model: 'any-model' }
+      ]
+      for (const tc of cases) {
+        const failMachine = optInMachine({
+          defaults: { cli: 'codex' },
+          steps: [
+            {
+              type: 'loop',
+              id: 'build',
+              maxIterations: 1,
+              onLimit: 'fail',
+              steps: [
+                { type: 'agent', id: 'implement', summary: 'Implements', role: 'roles/implementer.md', output: 'implementerReport' },
+                { type: 'check', id: 'checks', command: 'npm test' }
+              ]
+            }
+          ]
+        })
+        const dir = setupProject(`mgr-curator-model-${tc.name}`, failMachine)
+        const userMemDir = join(dir, '.aide', 'users', 'alice', 'memory')
+        const curatorRequests: AgentRequest[] = []
+        const baseEnv = makeEnv(userMemDir, (req) => {
+          if (req.label.endsWith(':curator')) {
+            curatorRequests.push(req)
+            const out: CuratorOutput = {
+              outcome: 'NOOP',
+              lesson: { title: '', rule: '', steps: [], linkedFiles: [], reason: '' },
+              pipelineIssue: { summary: '', suggestion: '', evidence: '' }
+            }
+            return { structured: out }
+          }
+          return { structured: { status: 'done', summary: 'impl', docsChanged: [], pipelineIssues: [] } }
+        }, () => 1)
+        const manager = new PipelineManager({
+          ...baseEnv,
+          headlessClis: () => ['codex', 'claude-code', 'open-code', 'devin'],
+          checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli]),
+          curatorConfig: () => ({ enabled: true, cli: tc.cli, ...(tc.model ? { model: tc.model } : {}) })
+        })
+        const failed = deferred<void>()
+        manager.on('event', (_p, _r, type) => { if (type === 'run_failed') failed.resolve() })
+        await manager.start(dir, 'code-feature', { taskSpec: tc.name })
+        await failed.promise
+        await manager.curator.waitForIdle()
+        expect(curatorRequests).toHaveLength(1)
+        expect(curatorRequests[0].cli).toBe(tc.cli)
+        expect(curatorRequests[0].model).toBe(tc.model)
+      }
+    } finally {
+      logSpy.mockRestore()
+    }
   })
 })

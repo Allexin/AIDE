@@ -15,6 +15,7 @@ import { buildRemotePlanView } from '../../remote/planView'
 import { decisionSchema, DEFAULT_PERSISTENT_ORCHESTRATOR_CLIS, defaultSupportsPersistentCli, escalationSchema, ORCHESTRATOR_ROLE, orchestratorConfigHash, PERSISTENT_ORCHESTRATOR_ROLE, planGoalHash, PlanService, planSpecHash, readAccountSnapshot, SHIFT_NOTE_MAX_CHARS, type AccountSnapshot, type PlanEnvironment } from './planService'
 import type { GitSetup } from '../gitConfig'
 import type { AutopilotState, JournalEntry, OrchestratorDecision, PlanFile } from '../../../shared/plan'
+import { checkModelAllowed, type CliModelSharingConfig } from '../../models/modelAllowlist'
 
 const root = mkdtempSync(join(tmpdir(), 'aide-plan-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -78,6 +79,8 @@ interface FixtureOptions {
   runRefusal?: PlanEnvironment['runRefusal']
   supportsPersistentCli?: PlanEnvironment['supportsPersistentCli']
   accountSnapshot?: PlanEnvironment['accountSnapshot']
+  headlessClis?: string[]
+  checkModelAllowed?: ManagerEnvironment['checkModelAllowed']
 }
 
 function fixture(options: FixtureOptions = {}): Fixture {
@@ -102,7 +105,8 @@ function fixture(options: FixtureOptions = {}): Fixture {
   const env: ManagerEnvironment = {
     runsRoot: (p) => join(p, '.aide', 'runs'),
     libraryDirs: (p) => [{ dir: join(p, 'aide', 'pipelines'), source: 'shared' }],
-    headlessClis: () => ['claude-code'],
+    headlessClis: () => options.headlessClis ?? ['claude-code'],
+    ...(options.checkModelAllowed ? { checkModelAllowed: options.checkModelAllowed } : {}),
     ...(options.gitSetup ? { gitSetup: async (p: string) => options.gitSetup!(p) } : {}),
     deps: () => ({
       startAgent: (request) => {
@@ -3826,5 +3830,173 @@ describe('rolling-horizon milestones', () => {
     expect(finishAttn?.reason).toContain('Every task of the plan is done or dropped.')
     expect(finishAttn?.reason).toContain('6 open follow-ups remain untriaged.')
     expect(finishAttn?.reason).toContain('Verify end-to-end coverage against docs/car-spec.md')
+  })
+})
+
+describe('PlanService orchestrator model allowlist enforcement (REQ-7)', () => {
+  it('enforces allowlists in create(), edit(), and run() across allowed, disallowed, default-only, unrestricted, omitted, and OpenCode #variant models', async () => {
+    const configs: Record<string, CliModelSharingConfig> = {
+      'claude-code': { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false },
+      codex: { restrictModels: true, allowedModels: [], autoCheckModels: false },
+      'open-code': { restrictModels: true, allowedModels: ['opencode/hy4-flash-free'], autoCheckModels: false },
+      devin: { restrictModels: false, allowedModels: [], autoCheckModels: false }
+    }
+    const fx = fixture({
+      headlessClis: ['claude-code', 'codex', 'open-code', 'devin'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli])
+    })
+
+    // create() rejects disallowed model and default-only explicit model without writing plan to disk.
+    expect(() => fx.plans.create(fx.dir, {
+      id: 'bad-create',
+      title: 'Bad',
+      orchestrator: { cli: 'claude-code', model: 'opus', prompt: 'check' },
+      tasks: [{ id: 't1', title: 'T1', machine: 'feature' }]
+    })).toThrow(/Model "opus" is not allowed for CLI "claude-code"/)
+    expect(existsSync(join(fx.dir, 'aide', 'plans', 'bad-create.json'))).toBe(false)
+
+    expect(() => fx.plans.create(fx.dir, {
+      id: 'bad-default-only',
+      title: 'Bad default only',
+      orchestrator: { cli: 'codex', model: 'gpt-5', prompt: 'check' },
+      tasks: [{ id: 't1', title: 'T1', machine: 'feature' }]
+    })).toThrow(/restricted to its default model only/)
+
+    // create() allows: allowed model, omitted model on default-only CLI, OpenCode #variant, and unrestricted CLI.
+    expect(fx.plans.create(fx.dir, {
+      id: 'ok-default-only',
+      title: 'Default only',
+      orchestrator: { cli: 'codex', prompt: 'check' },
+      tasks: [{ id: 't1', title: 'T1', machine: 'feature' }]
+    }).id).toBe('ok-default-only')
+
+    expect(fx.plans.create(fx.dir, {
+      id: 'ok-variant',
+      title: 'OpenCode variant',
+      orchestrator: { cli: 'open-code', model: 'opencode/hy4-flash-free#high', prompt: 'check' },
+      tasks: [{ id: 't1', title: 'T1', machine: 'feature' }]
+    }).id).toBe('ok-variant')
+
+    expect(fx.plans.create(fx.dir, {
+      id: 'ok-unrestricted',
+      title: 'Unrestricted',
+      orchestrator: { cli: 'devin', model: 'any-model', prompt: 'check' },
+      tasks: [{ id: 't1', title: 'T1', machine: 'feature' }]
+    }).id).toBe('ok-unrestricted')
+
+    approvedPlan(fx, { orchestrator: { cli: 'claude-code', model: 'sonnet', prompt: 'check' } })
+
+    // edit() rejects disallowed model and leaves plan untouched on disk.
+    const revBefore = fx.file().revision
+    expect(() => fx.plans.edit(fx.dir, 'p', revBefore, [{
+      op: 'set',
+      orchestrator: { cli: 'claude-code', model: 'opus', prompt: 'check' }
+    }])).toThrow(/Model "opus" is not allowed for CLI "claude-code"/)
+    expect(fx.file().revision).toBe(revBefore)
+    expect(fx.file().orchestrator?.model).toBe('sonnet')
+
+    // edit() accepts OpenCode #variant and omitted model.
+    const edited = fx.plans.edit(fx.dir, 'p', revBefore, [{
+      op: 'set',
+      orchestrator: { cli: 'open-code', model: 'opencode/hy4-flash-free#low', prompt: 'check' }
+    }])
+    expect(edited.revision).toBe(revBefore + 1)
+
+    // run() rejects if allowlist is tightened after creation/edit (clear English error, no CLI call).
+    configs['open-code'] = { restrictModels: true, allowedModels: [], autoCheckModels: false }
+    await expect(fx.plans.run(fx.dir)).rejects.toThrow(/restricted to its default model only/)
+    expect(fx.orchestratorPrompts).toHaveLength(0)
+  })
+
+  it('holds in decide() and forwards in answerEscalation() when the allowlist is tightened mid-plan', async () => {
+    const configs: Record<string, CliModelSharingConfig> = {
+      'claude-code': { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false }
+    }
+    const fx = fixture({
+      headlessClis: ['claude-code'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli])
+    })
+
+    // 1. Mid-plan tightening between task 1 and task 2 -> decide() holds with orchestrator_failed without calling CLI.
+    approvedPlan(fx, {
+      orchestrator: { cli: 'claude-code', model: 'sonnet', prompt: 'check' },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+    fx.implement = () => {
+      // Tighten allowlist while task 1 is executing so the next decide() sees a disallowed model.
+      configs['claude-code'] = { restrictModels: true, allowedModels: [], autoCheckModels: false }
+      return { structured: { status: 'done', summary: 'did one', docsChanged: [], pipelineIssues: [] } }
+    }
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+    expect(attentionOf(fx)?.reason).toContain('Model "sonnet" is not allowed for CLI "claude-code"')
+    // Only the initial decision for task 1 invoked the CLI; task 2's decision was blocked before startAgent.
+    expect(fx.orchestratorPrompts).toHaveLength(1)
+
+    // 2. Mid-run tightening before an escalation -> answerEscalation() forwards the escalation without calling CLI.
+    configs['claude-code'] = { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false }
+    const fx2 = fixture({
+      headlessClis: ['claude-code'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli])
+    })
+    approvedPlan(fx2, {
+      orchestrator: { cli: 'claude-code', model: 'sonnet', prompt: 'check', escalations: ['step'] },
+      tasks: [{ id: 'one', title: 'First', machine: 'guarded' }]
+    })
+    fx2.implement = () => {
+      configs['claude-code'] = { restrictModels: true, allowedModels: [], autoCheckModels: false }
+      return { structured: { status: 'plan_wrong', summary: 'need decision', docsChanged: [], pipelineIssues: [] } }
+    }
+    await fx2.plans.run(fx2.dir)
+    await until(() => {
+      const esc = fx2.manager.activeRun(fx2.dir)?.state.escalations[0]
+      return esc?.orchestrator?.status === 'failed'
+    })
+    const esc = fx2.manager.activeRun(fx2.dir)!.state.escalations[0]
+    expect(esc.orchestrator?.status).toBe('failed')
+    expect(esc.orchestrator?.reason).toContain('Model "sonnet" is not allowed for CLI "claude-code"')
+    // Escalation was forwarded to the Strategist event feed and no second CLI call was made.
+    const forwarded = pipelineEvents.since(fx2.dir, null, 0).filter((e) => e.type === 'escalation' && e.data.quiet !== true)
+    expect(forwarded.length).toBeGreaterThanOrEqual(1)
+    expect(fx2.orchestratorPrompts).toHaveLength(1)
+    await fx2.manager.abandon(fx2.dir, 'cleanup')
+  })
+
+  it('aborts startFreshFallbackShift() when the allowlist disallows the reloaded orchestrator model', async () => {
+    const configs: Record<string, CliModelSharingConfig> = {
+      'claude-code': { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false }
+    }
+    const fx = fixture({
+      headlessClis: ['claude-code'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli])
+    })
+    approvedPlan(fx, {
+      orchestrator: { cli: 'claude-code', model: 'sonnet', prompt: 'check', persistent: true },
+      tasks: [
+        { id: 'one', title: 'First', machine: 'feature' },
+        { id: 'two', title: 'Second', machine: 'feature', after: ['one'] }
+      ]
+    })
+
+    let orchCalls = 0
+    fx.decide = (req) => {
+      orchCalls += 1
+      if (orchCalls === 1) {
+        return { structured: { verdict: 'next', reason: 'ok', proposal: '', handoff: '', params: { taskSpec: 'one', scope: null }, shiftNote: 'shift 1' } }
+      }
+      // On turn 2 (resumed session), tighten the allowlist and fail the resumed call so startFreshFallbackShift() triggers.
+      expect(req.resumeSessionId).toBeDefined()
+      configs['claude-code'] = { restrictModels: true, allowedModels: [], autoCheckModels: false }
+      return { ok: false, error: { code: 'failed', message: 'session expired' } }
+    }
+
+    await fx.plans.run(fx.dir)
+    await until(() => attentionOf(fx)?.kind === 'orchestrator_failed')
+    expect(attentionOf(fx)?.reason).toContain('Model "sonnet" is not allowed for CLI "claude-code"')
+    // Only turn 1 + failed resumed turn 2 ran; the fresh fallback shift aborted before spawning a 3rd CLI call.
+    expect(fx.orchestratorPrompts).toHaveLength(2)
   })
 })

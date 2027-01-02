@@ -16,6 +16,7 @@ import { ShadowStore } from './shadow'
 import { orchestrators } from './orchestrators'
 import { pipelineEvents } from './events'
 import { ENGINE_VERSION } from './engine/compat'
+import { checkModelAllowed, type CliModelSharingConfig } from '../models/modelAllowlist'
 
 const root = mkdtempSync(join(tmpdir(), 'aide-manager-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -954,5 +955,107 @@ describe('project lessons snapshot lifecycle (§2.1, §2.2)', () => {
     } finally {
       spy.mockRestore()
     }
+  })
+})
+
+describe('PipelineManager model allowlist enforcement (REQ-7)', () => {
+  it('enforces checkModelAllowed across validate, listMachines, start, reload, machineProblem, and checkHeadlessModel', async () => {
+    const configs: Record<string, CliModelSharingConfig> = {
+      'claude-code': { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false },
+      codex: { restrictModels: true, allowedModels: [], autoCheckModels: false },
+      'open-code': { restrictModels: true, allowedModels: ['opencode/hy4-flash-free'], autoCheckModels: false },
+      devin: { restrictModels: false, allowedModels: [], autoCheckModels: false }
+    }
+
+    const base = guideExample()
+    const badMachine: MachineDefinition = {
+      ...base,
+      defaults: { ...base.defaults, cli: 'claude-code', model: 'opus' }
+    }
+    const dir = project('model-allowlist', badMachine)
+    const baseEnv = environment(happy)
+    const manager = new PipelineManager({
+      ...baseEnv,
+      headlessClis: () => ['claude-code', 'codex', 'open-code', 'devin'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli])
+    })
+    const server = new McpServer(
+      { name: 'aide', version: 't', instructions: '' },
+      () => buildPipelineTools(() => ({ aideVersion: 't', launcherPath: 'l', manager }))
+    )
+
+    // checkHeadlessModel directly handles allowed, disallowed, default-only, unrestricted, omitted, and OpenCode #variant.
+    expect(manager.checkHeadlessModel('claude-code', 'sonnet')).toBeNull()
+    expect(manager.checkHeadlessModel('claude-code', undefined)).toBeNull()
+    expect(manager.checkHeadlessModel('claude-code', '   ')).toBeNull()
+    expect(manager.checkHeadlessModel('claude-code', 'opus')).toContain('Model "opus" is not allowed for CLI "claude-code"')
+    expect(manager.checkHeadlessModel('codex', 'gpt-5')).toContain('restricted to its default model only')
+    expect(manager.checkHeadlessModel('codex', undefined)).toBeNull()
+    expect(manager.checkHeadlessModel('open-code', 'opencode/hy4-flash-free#high')).toBeNull()
+    expect(manager.checkHeadlessModel('open-code', 'anthropic/claude-opus-5-5#high')).toContain('not allowed for CLI "open-code"')
+    expect(manager.checkHeadlessModel('devin', 'any-model')).toBeNull()
+
+    // pipeline_list, pipeline_validate, machineProblem, and pipeline_start all reject the disallowed defaults.model.
+    const listed = await call(server, dir, 'pipeline_list')
+    expect(listed.data?.machines).toEqual([expect.objectContaining({
+      id: 'code-feature',
+      valid: false,
+      errors: expect.arrayContaining([expect.stringContaining('Model "opus" is not allowed for CLI "claude-code"')])
+    })])
+
+    const validated = await call(server, dir, 'pipeline_validate')
+    expect(validated.data).toMatchObject({
+      valid: false,
+      machines: [expect.objectContaining({
+        id: 'code-feature',
+        errors: expect.arrayContaining([expect.stringContaining('Model "opus" is not allowed for CLI "claude-code"')])
+      })]
+    })
+
+    expect(manager.machineProblem(dir, 'code-feature')).toContain('Model "opus" is not allowed for CLI "claude-code"')
+
+    const started = await call(server, dir, 'pipeline_start', { machine: 'code-feature', params: { taskSpec: 'X', acceptance: [] } })
+    expect(started.isError).toBe(true)
+    expect(started.text).toContain('Model "opus" is not allowed for CLI "claude-code"')
+    expect(manager.activeRun(dir)).toBeNull()
+
+    // Updating the machine to an allowed model + OpenCode #variant passes validate, machineProblem, and start.
+    const goodMachine: MachineDefinition = {
+      ...base,
+      defaults: { ...base.defaults, cli: 'claude-code', model: 'sonnet' },
+      steps: base.steps.map((s) =>
+        s.type === 'loop'
+          ? {
+              ...s,
+              steps: s.steps.map((inner) =>
+                inner.type === 'agent' && inner.id === 'review'
+                  ? { ...inner, cli: 'open-code', model: 'opencode/hy4-flash-free#high' }
+                  : inner
+              )
+            }
+          : s
+      )
+    }
+    writeFileSync(join(dir, 'aide', 'pipelines', 'code-feature.json'), JSON.stringify(goodMachine, null, 2))
+    expect(manager.machineProblem(dir, 'code-feature')).toBeNull()
+
+    // Pause a started run (via plan_wrong escalation) and verify reload() rejects introducing a disallowed model.
+    const escalateManager = new PipelineManager({
+      ...environment((label) =>
+        label.endsWith(':implement')
+          ? { structured: { status: 'plan_wrong', summary: 'pause here', docsChanged: [], pipelineIssues: [] } }
+          : happy(label)
+      ),
+      headlessClis: () => ['claude-code', 'codex', 'open-code', 'devin'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, configs[cli])
+    })
+    await escalateManager.start(dir, 'code-feature', { taskSpec: 'X', acceptance: [] })
+    await until(() => escalateManager.activeRun(dir)?.state.status === 'waiting')
+
+    writeFileSync(join(dir, 'aide', 'pipelines', 'code-feature.json'), JSON.stringify(badMachine, null, 2))
+    const reloadProblems = escalateManager.reload(dir)
+    expect(reloadProblems.join('\n')).toContain('Model "opus" is not allowed for CLI "claude-code"')
+
+    await escalateManager.abandon(dir, 'cleanup')
   })
 })

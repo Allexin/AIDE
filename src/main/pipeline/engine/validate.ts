@@ -1,4 +1,5 @@
 import { STEP_TYPES, walkSteps, type AgentStep, type MachineDefinition, type Step } from '../../../shared/pipelineMachine'
+import type { CheckModelAllowedResult } from '../../models/modelAllowlist'
 import { commandRefs, parseCondition, templateRefs } from './expressions'
 import { FILE_REFS } from './inputs'
 import { resolveSchema, strictSchemaProblems } from './schema'
@@ -15,8 +16,22 @@ export interface ValidationEnvironment {
   headlessClis: string[]
   /** Subset of `headlessClis` currently enabled in AIDE Settings; when set, disabled CLIs fail validation. */
   enabledHeadlessClis?: string[]
+  /** Whether `model` is allowed for `cli` under user-configured allowlists. */
+  checkModelAllowed?(cli: string, model: string | undefined): CheckModelAllowedResult
   /** Whether a role file exists (path relative to the machine's directory). */
   roleExists(rolePath: string): boolean
+}
+
+function checkModel(
+  cli: string | undefined,
+  model: string | undefined,
+  label: string,
+  env: ValidationEnvironment,
+  err: (m: string) => void
+): void {
+  if (!env.checkModelAllowed || !cli || !model?.trim()) return
+  const result = env.checkModelAllowed(cli, model)
+  if (!result.allowed) err(`${label}: ${result.reason}`)
 }
 
 function checkHeadlessCli(cli: string, label: string, env: ValidationEnvironment, err: (m: string) => void): void {
@@ -108,7 +123,10 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
   for (const id of new Set(tree.duplicates)) err(`Step id "${id}" is used more than once.`)
 
   const defaultCli = machine.defaults?.cli
+  const defaultModel = machine.defaults?.model
   if (machine.defaults?.effort !== undefined && defaultCli) checkEffort(machine.defaults.effort, defaultCli, '"defaults"', err)
+  const defaultModelChecked = Boolean(defaultCli && defaultModel?.trim())
+  if (defaultModelChecked) checkModel(defaultCli, defaultModel, '"defaults"', env, err)
   const nodeOf = (step: Step): TreeNode | undefined => step.type === 'agent' || step.type === 'check' || step.type === 'gate' || step.type === 'repeat' ? tree.leaves.get(step.id) : tree.blocks.get(step.id)
 
   walkSteps(machine.steps, (step) => {
@@ -136,7 +154,7 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
 
     switch (step.type) {
       case 'agent':
-        validateAgent(step, tree, node, machine, env, defaultCli, err, warnings)
+        validateAgent(step, tree, node, machine, env, defaultCli, defaultModelChecked, err, warnings)
         checkRepeat(step.repeatIf, step.repeatLoop)
         if (step.escalateIf !== undefined) checkCondition(step.escalateIf, `${label} "escalateIf"`)
         checkTarget(step.escalateTo, `${label} "escalateTo"`)
@@ -196,6 +214,9 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
           if (!cli) err(`${label}: the reviewer has no "cli" and the machine has no default.`)
           else checkHeadlessCli(cli, label, env, err)
           checkEffort(step.reviewer?.effort ?? machine.defaults?.effort, cli, `${label} reviewer`, err)
+          const reviewerModel = step.reviewer?.model ?? defaultModel
+          const inheritedReviewerDefaults = defaultModelChecked && step.reviewer?.model === undefined && (step.reviewer?.cli === undefined || step.reviewer?.cli === defaultCli)
+          if (!inheritedReviewerDefaults) checkModel(cli, reviewerModel, `${label} reviewer`, env, err)
         }
         break
       }
@@ -205,7 +226,7 @@ export function validateMachine(machine: MachineDefinition, env: ValidationEnvir
   return { errors, warnings }
 }
 
-function validateAgent(step: AgentStep, tree: MachineTree, node: TreeNode, machine: MachineDefinition, env: ValidationEnvironment, defaultCli: string | undefined, err: (m: string) => void, warnings: string[]): void {
+function validateAgent(step: AgentStep, tree: MachineTree, node: TreeNode, machine: MachineDefinition, env: ValidationEnvironment, defaultCli: string | undefined, defaultModelChecked: boolean, err: (m: string) => void, warnings: string[]): void {
   const label = `Step "${step.id}"`
   if (!step.summary?.trim()) err(`${label}: "summary" is required — the other agents are told what it does.`)
   if (!step.role?.trim()) err(`${label}: "role" is required.`)
@@ -213,6 +234,9 @@ function validateAgent(step: AgentStep, tree: MachineTree, node: TreeNode, machi
   const cli = step.cli ?? defaultCli
   if (!cli) err(`${label}: no "cli" and the machine has no default.`)
   else checkHeadlessCli(cli, label, env, err)
+  const model = step.model ?? machine.defaults?.model
+  const inheritedDefaultPair = defaultModelChecked && step.model === undefined && (step.cli === undefined || step.cli === defaultCli)
+  if (!inheritedDefaultPair) checkModel(cli, model, label, env, err)
   if (step.permissions && step.permissions !== 'read-only' && step.permissions !== 'write') err(`${label}: "permissions" must be "read-only" or "write".`)
   if (step.lessons !== undefined && typeof step.lessons !== 'boolean') err(`${label}: "lessons" must be a boolean.`)
   checkEffort(step.effort ?? machine.defaults?.effort, cli, label, err)

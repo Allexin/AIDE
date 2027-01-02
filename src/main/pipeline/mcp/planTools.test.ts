@@ -253,4 +253,39 @@ describe('plan MCP tool pure JSON contracts (§4.2 & §5)', () => {
       activateError: 'The autopilot of plan "p1" is working; plan_pause it first.'
     })
   })
+
+  it('plan_create, plan_edit, and plan_run surface orchestrator model allowlist errors as isError results (REQ-7)', async () => {
+    const modelErr = 'Model "opus" is not allowed for CLI "claude-code". Allowed models: sonnet. Omit "model" to use the CLI default.'
+    const tools = buildPlanTools(() => ({
+      plans: {
+        create: () => { throw new Error(modelErr) },
+        edit: () => { throw new Error(modelErr) },
+        run: async () => { throw new Error(modelErr) },
+        snapshot: () => ({ activeId: 'p1' })
+      } as never,
+      waitAfter: dummyWait,
+      lastEvent: () => 0
+    }))
+    const byName = (name: string) => tools.find((t) => t.name === name)!
+
+    const createRes = await byName('plan_create').handler({
+      id: 'p1',
+      title: 'P1',
+      orchestrator: { cli: 'claude-code', model: 'opus', prompt: 'check' },
+      tasks: []
+    }, ctx)
+    expect(createRes.isError).toBe(true)
+    expect(createRes.text).toContain(modelErr)
+
+    const editRes = await byName('plan_edit').handler({
+      baseRevision: 1,
+      ops: [{ op: 'set', orchestrator: { cli: 'claude-code', model: 'opus', prompt: 'check' } }]
+    }, ctx)
+    expect(editRes.isError).toBe(true)
+    expect(editRes.text).toContain(modelErr)
+
+    const runRes = await byName('plan_run').handler({ planId: 'p1' }, ctx)
+    expect(runRes.isError).toBe(true)
+    expect(runRes.text).toContain(modelErr)
+  })
 })

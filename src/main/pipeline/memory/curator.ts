@@ -166,6 +166,7 @@ export interface CuratorHost {
   memoryDir(projectPath: string): string
   startAgent(projectPath: string, request: AgentRequest): HeadlessRun
   checkHeadlessCli(cli: string): string | null
+  checkHeadlessModel?(cli: string, model: string | undefined): string | null
   resolveConfig?(projectPath: string): ResolvedCuratorConfig
   planOrchestratorCli?(projectPath: string, planId?: string): string | undefined
   onMemoryChanged?(projectPath: string): void
@@ -1058,6 +1059,19 @@ export class PipelineCurator {
         machineId: machine.id,
         projectPath,
         message: cliResolution.error
+      }, 'warn')
+      return { status: 'error' }
+    }
+
+    const modelProblem = this.host.checkHeadlessModel?.(cliResolution.cli, config.model) ?? null
+    if (modelProblem) {
+      logEvent('pipeline-curator-error', {
+        runId,
+        machineId: machine.id,
+        projectPath,
+        cli: cliResolution.cli,
+        model: config.model,
+        message: modelProblem
       }, 'warn')
       return { status: 'error' }
     }

@@ -6,6 +6,7 @@ import { strictSchemaProblems, validateAgainstSchema, BUILTIN_SCHEMAS } from './
 import { machineUsesLessons, stepLessonsEnabled } from '../../../shared/pipelineMachine'
 import type { MachineDefinition, Step } from './types'
 import { ENGINE_VERSION } from './compat'
+import { checkModelAllowed, type CliModelSharingConfig } from '../../models/modelAllowlist'
 
 const env = { headlessClis: ['claude-code', 'codex'], roleExists: (p: string) => !p.includes('missing') }
 
@@ -212,6 +213,109 @@ describe('validateMachine', () => {
     expect(errs).toContain('"lessons" must be a boolean.')
     expect(errs).toContain('"defaults.lessons" must be a boolean.')
     expect(errs).toContain('Step "a": "lessons" must be a boolean.')
+  })
+
+  it('enforces model allowlists on defaults, agent steps, commit.prep, and commit.reviewer with inheritance deduplication and OpenCode #variant support (REQ-7)', () => {
+    const configs: Record<string, CliModelSharingConfig> = {
+      'claude-code': { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false },
+      codex: { restrictModels: true, allowedModels: ['gpt-5'], autoCheckModels: false },
+      'open-code': { restrictModels: true, allowedModels: ['opencode/hy4-flash-free'], autoCheckModels: false },
+      'cursor-agent': { restrictModels: true, allowedModels: [], autoCheckModels: false },
+      devin: { restrictModels: false, allowedModels: [], autoCheckModels: false }
+    }
+    const modelEnv = {
+      ...env,
+      headlessClis: ['claude-code', 'codex', 'open-code', 'cursor-agent', 'devin'],
+      checkModelAllowed: (cli: string, model: string | undefined) => checkModelAllowed(cli, model, configs[cli])
+    }
+
+    // Allowed explicit models, unrestricted CLI, and OpenCode #variant all pass (with defaults.model).
+    const validCommit = {
+      type: 'commit',
+      id: 'c',
+      review: 'agent',
+      prep: agent('prep', { cli: 'open-code', model: 'opencode/hy4-flash-free#high', output: 'commitPrep' }),
+      reviewer: { role: 'roles/r.md', cli: 'devin', model: 'anything-goes' }
+    } as Step
+    const validMachine = machine([
+      agent('a'),
+      agent('b', { cli: 'codex', model: 'gpt-5' }),
+      agent('d_variant', { cli: 'open-code', model: 'opencode/hy4-flash-free#low' }),
+      validCommit
+    ], { defaults: { cli: 'claude-code', model: 'sonnet' } })
+    expect(validateMachine(validMachine, modelEnv).errors).toEqual([])
+
+    // Omitted model (default) passes on restricted and default-only CLIs alike.
+    const defaultOnlyValid = machine([
+      agent('a', { cli: 'claude-code' }),
+      agent('b', { cli: 'cursor-agent' }),
+      agent('c', { cli: 'open-code' })
+    ], { defaults: { cli: 'cursor-agent' } })
+    expect(validateMachine(defaultOnlyValid, modelEnv).errors).toEqual([])
+
+    // Disallowed defaults.model is reported ONCE at "defaults" and NOT duplicated on steps inheriting both defaults.cli and defaults.model.
+    const inheritedCommit = {
+      type: 'commit',
+      id: 'c',
+      review: 'agent',
+      prep: agent('prep', { output: 'commitPrep' }),
+      reviewer: { role: 'roles/r.md' }
+    } as Step
+    const dedupErrors = validateMachine(
+      machine([agent('a'), agent('b'), inheritedCommit], { defaults: { cli: 'claude-code', model: 'opus' } }),
+      modelEnv
+    ).errors
+    expect(dedupErrors).toHaveLength(1)
+    expect(dedupErrors[0]).toContain('"defaults": Model "opus" is not allowed for CLI "claude-code"')
+
+    // Cross-CLI inheritance: defaults.model is valid on defaults.cli ('codex'), but steps/prep/reviewer overriding cli to 'claude-code' inherit 'gpt-5' and fail!
+    const crossCliCommit = {
+      type: 'commit',
+      id: 'c',
+      review: 'agent',
+      prep: agent('prep', { cli: 'claude-code', output: 'commitPrep' }),
+      reviewer: { role: 'roles/r.md', cli: 'claude-code' }
+    } as Step
+    const crossCliErrors = validateMachine(
+      machine([agent('a', { cli: 'claude-code' }), crossCliCommit], { defaults: { cli: 'codex', model: 'gpt-5' } }),
+      modelEnv
+    ).errors
+    expect(crossCliErrors).toHaveLength(3)
+    expect(crossCliErrors.join('\n')).toContain('Step "a": Model "gpt-5" is not allowed for CLI "claude-code"')
+    expect(crossCliErrors.join('\n')).toContain('Step "prep": Model "gpt-5" is not allowed for CLI "claude-code"')
+    expect(crossCliErrors.join('\n')).toContain('Step "c" reviewer: Model "gpt-5" is not allowed for CLI "claude-code"')
+
+    // Explicit step.model is reported on the step even when defaults also has a disallowed model;
+    // default-only CLI rejects explicit models; OpenCode disallowed base model with #variant is rejected.
+    const explicitErrors = validateMachine(
+      machine([
+        agent('explicit_same', { model: 'opus' }),
+        agent('default_only_bad', { cli: 'cursor-agent', model: 'grok-4' }),
+        agent('opencode_bad_variant', { cli: 'open-code', model: 'anthropic/claude-opus-5-5#high' }),
+        {
+          type: 'commit',
+          id: 'algo_commit',
+          review: 'algorithmic',
+          prep: agent('prep', { output: 'commitPrep' }),
+          reviewer: { role: 'roles/r.md', cli: 'claude-code', model: 'opus' }
+        } as Step
+      ], { defaults: { cli: 'claude-code', model: 'opus' } }),
+      modelEnv
+    ).errors
+    expect(explicitErrors.join('\n')).toContain('"defaults": Model "opus" is not allowed for CLI "claude-code"')
+    expect(explicitErrors.join('\n')).toContain('Step "explicit_same": Model "opus" is not allowed for CLI "claude-code"')
+    expect(explicitErrors.join('\n')).toContain('Step "default_only_bad": Model "grok-4" is not allowed for CLI "cursor-agent". This CLI is restricted to its default model only')
+    expect(explicitErrors.join('\n')).toContain('Step "opencode_bad_variant": Model "anthropic/claude-opus-5-5#high" is not allowed for CLI "open-code"')
+    // Algorithmic commit does not validate unused reviewer field.
+    expect(explicitErrors.join('\n')).not.toContain('Step "algo_commit" reviewer')
+
+    // defaults.model without defaults.cli is checked against each step's cli.
+    const noDefaultCliErrors = validateMachine(
+      machine([agent('a', { cli: 'claude-code' })], { defaults: { model: 'opus' } }),
+      modelEnv
+    ).errors
+    expect(noDefaultCliErrors).toHaveLength(1)
+    expect(noDefaultCliErrors[0]).toContain('Step "a": Model "opus" is not allowed for CLI "claude-code"')
   })
 })
 

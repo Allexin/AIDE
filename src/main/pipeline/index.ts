@@ -94,6 +94,7 @@ export interface LivePipelineDepsOverrides {
   resolveTmpDir?: (projectPath: string, isolation: ProjectIsolationContext) => string
   getTool?: typeof getToolById
   isEnabled?: (cli: string) => boolean
+  getSharingConfig?: typeof getCliModelSharingConfig
   startHeadlessRun?: typeof startHeadless
   openResultChannel?: typeof pipelineServer.openResultChannel
   workingDiffFn?: typeof workingDiff
@@ -119,6 +120,7 @@ export function createLivePipelineDeps(
   const resolveTmp = overrides.resolveTmpDir ?? resolveProjectTmpDir
   const getTool = overrides.getTool ?? getToolById
   const enabledCheck = overrides.isEnabled ?? isCliEnabled
+  const getSharing = overrides.getSharingConfig ?? getCliModelSharingConfig
   const startHeadlessFn = overrides.startHeadlessRun ?? startHeadless
   const openChannel = overrides.openResultChannel ?? ((cwd, schema) => pipelineServer.openResultChannel(cwd, schema))
   const workingDiffFn = overrides.workingDiffFn ?? workingDiff
@@ -140,6 +142,8 @@ export function createLivePipelineDeps(
       const isoCheck = assertToolAllowedInProject(tool, isolation.isolated)
       if (!isoCheck.allowed) return failedRun('not_installed', isoCheck.reason)
       if (!enabledCheck(cli)) return failedRun('not_installed', `CLI "${cli}" is disabled in AIDE Settings`)
+      const modelCheck = checkModelAllowed(cli, options.model, getSharing(cli))
+      if (!modelCheck.allowed) return failedRun('failed', modelCheck.reason)
       // CLIs without a structured-output mode take the answer as a tool call (see ResultTool).
       const channel = tool.headless?.resultTool && options.outputSchema ? openChannel(options.cwd, options.outputSchema) : null
       if (!channel) return startHeadlessFn(tool, { ...options, isolation })
@@ -188,6 +192,7 @@ export const pipelineManager = new PipelineManager({
   ],
   headlessClis: () => getRegisteredTools().filter((tool) => tool.headless).map((tool) => tool.id),
   enabledHeadlessClis: () => activeHeadlessTools().map((tool) => tool.id),
+  checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, getCliModelSharingConfig(cli)),
   deps: (projectPath) => createLivePipelineDeps(projectPath),
   gitSetup: (projectPath) => resolveGitSetup(projectPath),
   startRefusal: (projectPath) =>

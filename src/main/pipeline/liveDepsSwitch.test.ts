@@ -472,4 +472,78 @@ describe('createLivePipelineDeps().runCheck isolation env', () => {
     expect(defaultOk.ok).toBe(true)
     expect(startHeadlessRun).toHaveBeenCalledTimes(2)
   })
+
+  it('createLivePipelineDeps().startAgent enforces model allowlists as runtime defense-in-depth (REQ-7)', async () => {
+    const projectPath = makeTempDir('aide-pipeline-deps-model-')
+    const stdCtx = resolveProjectIsolationContext(projectPath, { isolated: false })
+    const makeTool = (id: string) => ({
+      id,
+      name: id,
+      supportsIsolation: true,
+      headless: { run: vi.fn() }
+    }) as unknown as CliTool
+    const tools: Record<string, CliTool> = {
+      'open-code': makeTool('open-code'),
+      codex: makeTool('codex'),
+      devin: makeTool('devin')
+    }
+    const startHeadlessRun = vi.fn<() => HeadlessRun>(() => ({
+      result: Promise.resolve({
+        ok: true,
+        sessionId: 's1',
+        structured: null,
+        finalText: 'ok',
+        costUsd: null,
+        warnings: [],
+        error: null
+      }),
+      cancel: async () => {}
+    }))
+
+    const deps = createLivePipelineDeps(projectPath, {
+      resolveIsolation: () => stdCtx,
+      getTool: (id) => tools[id],
+      isEnabled: () => true,
+      getSharingConfig: (cli) => {
+        if (cli === 'open-code') return { restrictModels: true, allowedModels: ['opencode/hy4-flash-free'], autoCheckModels: false }
+        if (cli === 'codex') return { restrictModels: true, allowedModels: [], autoCheckModels: false }
+        return { restrictModels: false, allowedModels: [], autoCheckModels: false }
+      },
+      startHeadlessRun
+    })
+
+    const baseReq = {
+      cwd: projectPath,
+      runDir: projectPath,
+      label: 'step:test',
+      prompt: 'hi',
+      permissions: 'read-only' as const
+    }
+
+    // Disallowed model on restricted CLI fails without calling startHeadlessRun.
+    const rejected = await deps.startAgent({ ...baseReq, cli: 'open-code', model: 'anthropic/claude-opus-5-5' }).result
+    expect(rejected.ok).toBe(false)
+    expect(rejected.error?.code).toBe('failed')
+    expect(rejected.error?.message).toContain('anthropic/claude-opus-5-5')
+
+    // Default-only CLI rejects explicit model, allows omitted model.
+    const defaultOnlyRejected = await deps.startAgent({ ...baseReq, cli: 'codex', model: 'gpt-5' }).result
+    expect(defaultOnlyRejected.ok).toBe(false)
+    expect(defaultOnlyRejected.error?.code).toBe('failed')
+    expect(defaultOnlyRejected.error?.message).toContain('restricted to its default model only')
+    expect(startHeadlessRun).not.toHaveBeenCalled()
+
+    const defaultOnlyAllowed = await deps.startAgent({ ...baseReq, cli: 'codex', model: undefined }).result
+    expect(defaultOnlyAllowed.ok).toBe(true)
+
+    // OpenCode #variant matches base model in allowlist.
+    const variantAllowed = await deps.startAgent({ ...baseReq, cli: 'open-code', model: 'opencode/hy4-flash-free#high' }).result
+    expect(variantAllowed.ok).toBe(true)
+
+    // Unrestricted CLI allows any explicit model.
+    const unrestrictedAllowed = await deps.startAgent({ ...baseReq, cli: 'devin', model: 'anything' }).result
+    expect(unrestrictedAllowed.ok).toBe(true)
+
+    expect(startHeadlessRun).toHaveBeenCalledTimes(3)
+  })
 })

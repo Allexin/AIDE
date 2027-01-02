@@ -12,6 +12,7 @@ import { ENGINE_VERSION } from './engine/compat'
 import type { MachineDefinition } from './engine/types'
 import type { ProcessHandle, runShellCommand } from './processRunner'
 import { MAX_SMOKE_CHECK_BUFFER_BYTES, smokeTestMachine } from './smoke'
+import { checkModelAllowed } from '../models/modelAllowlist'
 
 const root = mkdtempSync(join(tmpdir(), 'aide-smoke-test-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -74,6 +75,42 @@ describe('smokeTestMachine', () => {
     expect(result.ok).toBe(false)
     expect(result.validation.ok).toBe(false)
     expect(result.validation.errors.length).toBeGreaterThan(0)
+    expect(result.clis).toEqual([])
+    expect(result.checks).toEqual([])
+    expect(existsSync(sentinel)).toBe(false)
+  })
+
+  it('fails closed when a machine uses a model disallowed by the CLI allowlist (REQ-7)', async () => {
+    const sentinel = join(root, 'model-allowlist-smoke-sentinel.txt')
+    const dir = join(root, 'model-disallowed-smoke')
+    mkdirSync(join(dir, 'aide', 'pipelines', 'roles'), { recursive: true })
+    writeFileSync(join(dir, 'aide', 'pipelines', 'roles', 'impl.md'), 'role')
+    const machine: MachineDefinition = {
+      id: 'disallowed-model',
+      name: 'Disallowed model',
+      description: 'desc',
+      engineVersion: ENGINE_VERSION,
+      defaults: { cli: 'claude-code', model: 'opus' },
+      steps: [
+        { id: 'impl', type: 'agent', summary: 'Implements', role: 'roles/impl.md', output: 'implementerReport' },
+        { id: 'c1', type: 'check', command: nodeCmd(`require('fs').writeFileSync(${JSON.stringify(sentinel)}, 'ran')`) }
+      ]
+    }
+    writeFileSync(join(dir, 'aide', 'pipelines', 'disallowed-model.json'), JSON.stringify(machine, null, 2))
+    const manager = new PipelineManager({
+      runsRoot: (p) => join(p, '.aide', 'runs'),
+      libraryDirs: (p) => [{ dir: join(p, 'aide', 'pipelines'), source: 'shared' }],
+      headlessClis: () => ['claude-code'],
+      checkModelAllowed: (cli, model) => checkModelAllowed(cli, model, { restrictModels: true, allowedModels: ['sonnet'], autoCheckModels: false }),
+      deps: () => {
+        throw new Error('deps should not be called by smokeTestMachine')
+      }
+    })
+
+    const result = await smokeTestMachine(manager, dir, 'disallowed-model', true)
+    expect(result.ok).toBe(false)
+    expect(result.validation.ok).toBe(false)
+    expect(result.validation.errors.join('\n')).toContain('Model "opus" is not allowed for CLI "claude-code"')
     expect(result.clis).toEqual([])
     expect(result.checks).toEqual([])
     expect(existsSync(sentinel)).toBe(false)

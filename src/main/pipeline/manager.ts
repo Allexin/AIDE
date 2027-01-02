@@ -2,6 +2,7 @@ import { EventEmitter } from 'events'
 import { existsSync, readFileSync } from 'fs'
 import { dirname, join } from 'path'
 import type { HistoryEntry } from '../pty/cliTools/types'
+import type { CheckModelAllowedResult } from '../models/modelAllowlist'
 import { logEvent } from '../diagnostics'
 import { PipelineRun, compactEscalation, type EngineDeps, type RunReport } from './engine/runner'
 import { RunStore, newRunId } from './engine/runStore'
@@ -40,6 +41,8 @@ export interface ManagerEnvironment {
   headlessClis(): string[]
   /** Subset of `headlessClis` currently enabled in AIDE Settings. */
   enabledHeadlessClis?(): string[]
+  /** Whether `model` is allowed for headless CLI `cli` under user-configured allowlists. */
+  checkModelAllowed?(cli: string, model: string | undefined): CheckModelAllowedResult
   /** Engine dependencies except `emit`, `onStateChange`, `onTranscript`, `readRole`, which the manager supplies. */
   deps(projectPath: string): Pick<EngineDeps, 'startAgent' | 'runCheck' | 'git' | 'accountPool'> & { shadow?: ShadowStore }
   /**
@@ -129,6 +132,7 @@ export class PipelineManager extends EventEmitter {
       memoryDir: (projectPath) => this.memoryDirPath(projectPath),
       startAgent: (projectPath, request) => this.startAgent(projectPath, request),
       checkHeadlessCli: (cli) => this.checkHeadlessCli(cli),
+      checkHeadlessModel: (cli, model) => this.checkHeadlessModel(cli, model),
       resolveConfig: (projectPath) => resolveCuratorConfig(projectPath, dirname(this.memoryDirPath(projectPath)), this.env.curatorConfig?.(projectPath)),
       planOrchestratorCli: (projectPath, planId) => this.resolvePlanOrchestratorCli(projectPath, planId),
       onMemoryChanged: (projectPath) => { this.emit('memory-changed', projectPath) }
@@ -228,10 +232,18 @@ export class PipelineManager extends EventEmitter {
     return null
   }
 
+  /** Why `model` cannot be used with headless CLI `cli`, or null. */
+  checkHeadlessModel(cli: string, model: string | undefined): string | null {
+    if (!model?.trim() || !this.env.checkModelAllowed) return null
+    const result = this.env.checkModelAllowed(cli, model)
+    return result.allowed ? null : result.reason
+  }
+
   validate(entry: LibraryEntry): ValidationResult {
     return validateMachine(entry.machine, {
       headlessClis: this.env.headlessClis(),
       enabledHeadlessClis: this.env.enabledHeadlessClis?.(),
+      ...(this.env.checkModelAllowed ? { checkModelAllowed: (cli, model) => this.env.checkModelAllowed!(cli, model) } : {}),
       roleExists: (role) => roleExists(entry.machineDir, role)
     })
   }

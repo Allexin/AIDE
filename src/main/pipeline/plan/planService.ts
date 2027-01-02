@@ -597,6 +597,8 @@ export class PlanService extends EventEmitter {
     if (plan.orchestrator?.cli) {
       const cliErr = this.manager.checkHeadlessCli(plan.orchestrator.cli)
       if (cliErr) throw new Error(cliErr)
+      const modelErr = this.manager.checkHeadlessModel(plan.orchestrator.cli, plan.orchestrator.model)
+      if (modelErr) throw new Error(modelErr)
     }
     const store = this.store(projectPath)
     if (store.exists(plan.id)) throw new Error(`Plan "${plan.id}" already exists; change it with plan_edit.`)
@@ -626,6 +628,8 @@ export class PlanService extends EventEmitter {
     if (ops.some((op) => op.op === 'set' && op.orchestrator !== undefined) && edited.orchestrator?.cli) {
       const cliErr = this.manager.checkHeadlessCli(edited.orchestrator.cli)
       if (cliErr) throw new Error(cliErr)
+      const modelErr = this.manager.checkHeadlessModel(edited.orchestrator.cli, edited.orchestrator.model)
+      if (modelErr) throw new Error(modelErr)
     }
     edited.revision = plan.revision + 1
     store.write(edited)
@@ -740,6 +744,8 @@ export class PlanService extends EventEmitter {
     let plan = store.read(id)
     if (plan.state !== 'approved' && plan.state !== 'draft') throw new Error(`Plan "${id}" is ${plan.state}, not approved.`)
     if (!plan.orchestrator) throw new Error(`Plan "${id}" has no orchestrator prompt; add one with plan_edit (op "set").`)
+    const modelErr = this.manager.checkHeadlessModel(plan.orchestrator.cli, plan.orchestrator.model)
+    if (modelErr) throw new Error(modelErr)
     const activeOp = this.activeOp.get(projectPath)
     if (activeOp) {
       throw new Error(activeOp.cancelled
@@ -972,6 +978,8 @@ export class PlanService extends EventEmitter {
       if (problem) { this.releaseOp(projectPath, slot, true); this.hold(projectPath, id, 'no_machine', `Task "${next.id}": ${problem}`, { task: next.id }); return }
       const orchestrator = plan.orchestrator
       if (!orchestrator) { this.releaseOp(projectPath, slot, true); this.hold(projectPath, id, 'orchestrator_failed', 'The plan has no orchestrator prompt.'); return }
+      const modelErr = this.manager.checkHeadlessModel(orchestrator.cli, orchestrator.model)
+      if (modelErr) { this.releaseOp(projectPath, slot, true); this.hold(projectPath, id, 'orchestrator_failed', modelErr, { task: next.id }); return }
 
       const startedAt = new Date().toISOString()
       const decision = await this.callOrchestrator(projectPath, plan, next, orchestrator, slot)
@@ -1471,6 +1479,8 @@ export class PlanService extends EventEmitter {
         const cliErr = this.manager.checkHeadlessCli(currentConfig.cli)
         if (cliErr) return { abort: cliErr }
       }
+      const modelErr = this.manager.checkHeadlessModel(currentConfig.cli, currentConfig.model)
+      if (modelErr) return { abort: modelErr }
 
       const prevCli = activeConfig.cli
       const freshAccount = knownAccount !== undefined && currentConfig.cli === prevCli
@@ -1837,6 +1847,11 @@ export class PlanService extends EventEmitter {
       const plan = store.read(link.plan)
       const task = plan.tasks.find((t) => t.id === link.task)
       if (!task) throw new Error(`Plan "${plan.id}" has no task "${link.task}" any more.`)
+      const modelErr = this.manager.checkHeadlessModel(config.cli, config.model)
+      if (modelErr) {
+        forward({ status: 'failed', reason: modelErr }, `${escalation.kind} escalation at ${escalation.node}: the Orchestrator could not answer it (${clip(modelErr, 120)})`)
+        return
+      }
       number = this.nextDecisionNumber(store, plan.id)
       this.manager.setOrchestratorHandling(projectPath, runId, escalationId, { status: 'deciding', decision: number })
       const currentAuto = this.saveAutopilot(store, { ...(store.readAutopilot(plan.id) ?? emptyAutopilot(plan.id)), answering: { decision: number, node: escalation.node, kind: escalation.kind } })
