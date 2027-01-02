@@ -15,6 +15,7 @@ import {
   buildSharedModelRows,
   formatModelLastChecked,
   groupModelRowsByProvider,
+  mergeCliModelsStateSnapshot,
   toggleAllowedModelSelection
 } from '../components/layout/cliModelsStatusLogic'
 import { loadSettingsAccountIdentifiers, type SettingsAccountTool } from '../../../shared/settingsAccounts'
@@ -1254,23 +1255,22 @@ export default function SettingsApp(): React.ReactElement {
     })
   }, [])
 
+  const mergeCliModelsState = useCallback(
+    (prev: CliModelsState | null, next: CliModelsState): CliModelsState =>
+      mergeCliModelsStateSnapshot(
+        prev,
+        next,
+        cliModelsUpdateSeqRef.current,
+        cliModelsCompletedSeqRef.current
+      ),
+    []
+  )
+
   const refreshCliModelsState = useCallback(async (): Promise<void> => {
     try {
       const state = await window.settingsApi.getCliModelsState()
       if (mountedRef.current) {
-        setCliModelsState((prev) => {
-          if (!prev) return state
-          return {
-            ...state,
-            clis: state.clis.map((nextEntry) => {
-              const latestSeq = cliModelsUpdateSeqRef.current[nextEntry.cliId] ?? 0
-              const doneSeq = cliModelsCompletedSeqRef.current[nextEntry.cliId] ?? 0
-              if (latestSeq <= doneSeq) return nextEntry
-              const prevEntry = prev.clis.find((c) => c.cliId === nextEntry.cliId)
-              return prevEntry ? { ...nextEntry, config: prevEntry.config } : nextEntry
-            })
-          }
-        })
+        setCliModelsState((prev) => mergeCliModelsState(prev, state))
       }
     } catch {
       // Preserve last known state on transient IPC failure
@@ -1279,7 +1279,7 @@ export default function SettingsApp(): React.ReactElement {
         setCliModelsLoaded(true)
       }
     }
-  }, [])
+  }, [mergeCliModelsState])
 
   useEffect(() => {
     mountedRef.current = true
@@ -1432,8 +1432,12 @@ export default function SettingsApp(): React.ReactElement {
         .then(async () => {
           try {
             const nextState = await window.settingsApi.updateCliModelSharing(toolId, patch)
+            cliModelsCompletedSeqRef.current[toolId] = Math.max(
+              cliModelsCompletedSeqRef.current[toolId] ?? 0,
+              seq
+            )
             if (mountedRef.current && cliModelsUpdateSeqRef.current[toolId] === seq) {
-              setCliModelsState(nextState)
+              setCliModelsState((prev) => mergeCliModelsState(prev, nextState))
             }
           } catch (err) {
             if (mountedRef.current && cliModelsUpdateSeqRef.current[toolId] === seq) {
@@ -1452,7 +1456,7 @@ export default function SettingsApp(): React.ReactElement {
         })
       cliModelsUpdateQueuesRef.current.set(toolId, nextQueue)
     },
-    [refreshCliModelsState]
+    [mergeCliModelsState, refreshCliModelsState]
   )
 
   const handleRefreshCliModels = useCallback(async (toolId: string): Promise<void> => {
@@ -1461,7 +1465,7 @@ export default function SettingsApp(): React.ReactElement {
     try {
       const { result, state } = await window.settingsApi.refreshCliModels(toolId)
       if (!mountedRef.current) return
-      setCliModelsState(state)
+      setCliModelsState((prev) => mergeCliModelsState(prev, state))
       if (!result.ok && result.error) {
         const entryError = state.clis.find((c) => c.cliId === toolId)?.lastError
         if (!entryError) {
@@ -1479,7 +1483,7 @@ export default function SettingsApp(): React.ReactElement {
         setRefreshingCliIds((prev) => ({ ...prev, [toolId]: false }))
       }
     }
-  }, [])
+  }, [mergeCliModelsState])
 
   const handleMarkCliModelsSeen = useCallback(async (toolId: string): Promise<void> => {
     setUpdatingCliIds((prev) => ({ ...prev, [toolId]: true }))
@@ -1487,7 +1491,7 @@ export default function SettingsApp(): React.ReactElement {
     try {
       const state = await window.settingsApi.markCliModelsSeen(toolId)
       if (mountedRef.current) {
-        setCliModelsState(state)
+        setCliModelsState((prev) => mergeCliModelsState(prev, state))
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -1501,7 +1505,7 @@ export default function SettingsApp(): React.ReactElement {
         setUpdatingCliIds((prev) => ({ ...prev, [toolId]: false }))
       }
     }
-  }, [])
+  }, [mergeCliModelsState])
 
   const handleSwitchProjectIsolation = async (): Promise<void> => {
     if (!projectIsolation || switchingIsolation) return

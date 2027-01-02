@@ -161,7 +161,7 @@ vi.mock('../menu', () => ({
 }))
 
 import { CLAUDE_CODE_MODEL_ALIASES } from '../models/cliModelDiscovery'
-import { buildCliModelsState } from './cliModelsIpc'
+import { buildCliModelsState, createCliModelsIpcHandlers } from './cliModelsIpc'
 import { setupIpcHandlers } from './index'
 
 function makeWindowWithSender(): { win: BrowserWindow; sender: WebContents } {
@@ -493,5 +493,192 @@ describe('cli-models IPC handlers & settings:open-cli-models', () => {
       lastCheckedAt: 42,
       lastError: null
     })
+  })
+
+  it('keeps custom pinned claude-code slugs available with missingAllowedModels: [] and hasAlerts: false after Refresh', async () => {
+    hoisted.tools.set('claude-code', makeTool('claude-code', 'Claude Code'))
+    hoisted.activatedTools = ['claude-code']
+    hoisted.sharingConfigs.set('claude-code', {
+      restrictModels: true,
+      allowedModels: ['opus', 'claude-sonnet-4-5-20250929'],
+      autoCheckModels: false
+    })
+
+    const refreshedEntry: CliModelCacheEntry = {
+      models: [...CLAUDE_CODE_MODEL_ALIASES],
+      seenModelIds: CLAUDE_CODE_MODEL_ALIASES.map((m) => m.id),
+      lastCheckedAt: 1_700_000_005_000,
+      lastError: null,
+      source: 'aliases'
+    }
+    const refreshResult: RefreshCliModelsResult = {
+      ok: true,
+      cliId: 'claude-code',
+      entry: refreshedEntry,
+      diff: { missingAllowedModels: [], newModelIds: [] },
+      error: null
+    }
+    hoisted.refreshCliModelsMock.mockImplementation(async (toolId: string) => {
+      hoisted.catalogs.set(toolId, refreshedEntry)
+      return refreshResult
+    })
+
+    setupIpcHandlers(new Map())
+    const refreshHandler = hoisted.invokeHandlers.get('cli-models:refresh')!
+    const response = (await refreshHandler({} as IpcMainInvokeEvent, 'claude-code')) as {
+      result: RefreshCliModelsResult
+      state: CliModelsState
+    }
+
+    expect(response.result.ok).toBe(true)
+    expect(response.result.diff.missingAllowedModels).toEqual([])
+    expect(response.state.clis).toHaveLength(1)
+    expect(response.state.clis[0]).toMatchObject({
+      cliId: 'claude-code',
+      source: 'aliases',
+      lastCheckedAt: 1_700_000_005_000,
+      missingAllowedModels: [],
+      newModelIds: []
+    })
+    expect(response.state.summary.hasAlerts).toBe(false)
+  })
+})
+
+describe('createCliModelsIpcHandlers runtime argument validation', () => {
+  function makeValidatedDeps() {
+    const updateSharing = vi.fn((_toolId: string, patch: Partial<CliModelSharingConfig>) => ({
+      restrictModels: Boolean(patch.restrictModels),
+      allowedModels: patch.allowedModels ?? [],
+      autoCheckModels: Boolean(patch.autoCheckModels)
+    }))
+    const broadcastStatus = vi.fn(() => emptySummary())
+    const refresh = vi.fn(
+      async (cliId: string): Promise<RefreshCliModelsResult> => ({
+        ok: true,
+        cliId,
+        entry: null,
+        diff: { missingAllowedModels: [], newModelIds: [] },
+        error: null
+      })
+    )
+    const markSeen = vi.fn(() => null)
+    const handlers = createCliModelsIpcHandlers({
+      getRegisteredTools: () => [
+        { id: 'codex', name: 'Codex', headless: {} },
+        { id: 'qwen-code', name: 'Qwen Code' } // non-headless
+      ],
+      getActivatedTools: () => ['codex', 'qwen-code'],
+      getDefaultToolId: () => 'codex',
+      getCliModelSharingConfig: () => ({
+        restrictModels: false,
+        allowedModels: [],
+        autoCheckModels: false
+      }),
+      updateCliModelSharingConfig: updateSharing,
+      getCliModelCatalog: () => null,
+      getCliModelsSummary: () => emptySummary(),
+      broadcastCliModelsStatus: broadcastStatus,
+      refreshCliModels: refresh,
+      markCliModelsSeen: markSeen
+    })
+
+    return { handlers, updateSharing, broadcastStatus, refresh, markSeen }
+  }
+
+  it('rejects non-string, blank, unknown, and non-headless toolId in updateConfig without mutating config', () => {
+    const { handlers, updateSharing, broadcastStatus } = makeValidatedDeps()
+
+    const invalidToolIds: unknown[] = [null, undefined, 123, {}, ['codex'], '', '   ', 'unknown-cli', 'qwen-code']
+    for (const badId of invalidToolIds) {
+      expect(() =>
+        handlers.updateConfig(badId as string, { restrictModels: true })
+      ).toThrow(/CLI tool id/i)
+    }
+
+    expect(updateSharing).not.toHaveBeenCalled()
+    expect(broadcastStatus).not.toHaveBeenCalled()
+  })
+
+  it('rejects malformed non-plain-object patch in updateConfig without mutating config', () => {
+    const { handlers, updateSharing, broadcastStatus } = makeValidatedDeps()
+
+    const invalidPatches: unknown[] = [null, undefined, 'restrictModels', 42, true, ['gpt-5'], new Date()]
+    for (const badPatch of invalidPatches) {
+      expect(() =>
+        handlers.updateConfig('codex', badPatch as Partial<CliModelSharingConfig>)
+      ).toThrow(/plain object/i)
+    }
+
+    expect(updateSharing).not.toHaveBeenCalled()
+    expect(broadcastStatus).not.toHaveBeenCalled()
+  })
+
+  it('returns structured error without invoking refreshCliModels for invalid toolId in refresh', async () => {
+    const { handlers, refresh } = makeValidatedDeps()
+
+    const nonStringRes = await handlers.refresh(123 as unknown as string)
+    expect(nonStringRes.result).toEqual({
+      ok: false,
+      cliId: '',
+      entry: null,
+      diff: { missingAllowedModels: [], newModelIds: [] },
+      error: expect.stringMatching(/non-empty string/i)
+    })
+    expect(nonStringRes.state.clis.map((c) => c.cliId)).toEqual(['codex'])
+
+    const blankRes = await handlers.refresh('   ')
+    expect(blankRes.result).toEqual({
+      ok: false,
+      cliId: '',
+      entry: null,
+      diff: { missingAllowedModels: [], newModelIds: [] },
+      error: expect.stringMatching(/non-empty string/i)
+    })
+
+    const unknownRes = await handlers.refresh('not-a-cli')
+    expect(unknownRes.result).toEqual({
+      ok: false,
+      cliId: 'not-a-cli',
+      entry: null,
+      diff: { missingAllowedModels: [], newModelIds: [] },
+      error: expect.stringMatching(/Unknown or non-headless/i)
+    })
+
+    const nonHeadlessRes = await handlers.refresh('qwen-code')
+    expect(nonHeadlessRes.result).toEqual({
+      ok: false,
+      cliId: 'qwen-code',
+      entry: null,
+      diff: { missingAllowedModels: [], newModelIds: [] },
+      error: expect.stringMatching(/Unknown or non-headless/i)
+    })
+
+    expect(refresh).not.toHaveBeenCalled()
+  })
+
+  it('rejects non-string, blank, unknown, and non-headless toolId in markSeen without mutating catalog', () => {
+    const { handlers, markSeen } = makeValidatedDeps()
+
+    const invalidToolIds: unknown[] = [null, undefined, 0, {}, '', '   ', 'unknown-cli', 'qwen-code']
+    for (const badId of invalidToolIds) {
+      expect(() => handlers.markSeen(badId as string)).toThrow(/CLI tool id/i)
+    }
+
+    expect(markSeen).not.toHaveBeenCalled()
+  })
+
+  it('trims valid headless toolId before forwarding to updateConfig, refresh, and markSeen', async () => {
+    const { handlers, updateSharing, broadcastStatus, refresh, markSeen } = makeValidatedDeps()
+
+    handlers.updateConfig('  codex  ', { restrictModels: true })
+    expect(updateSharing).toHaveBeenCalledWith('codex', { restrictModels: true })
+    expect(broadcastStatus).toHaveBeenCalledWith({ onlyIfChanged: false })
+
+    const refreshRes = await handlers.refresh('  codex  ')
+    expect(refresh).toHaveBeenCalledWith('codex')
+    expect(refreshRes.result.ok).toBe(true)
+
+    handlers.markSeen('  codex  ')
+    expect(markSeen).toHaveBeenCalledWith('codex')
   })
 })

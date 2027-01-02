@@ -290,8 +290,9 @@ export function markCliModelCatalogSeen(cliId: string): CliModelCacheEntry | nul
 /**
  * Computes diff between the cached catalog for a CLI and the user's `allowedModels`:
  * - `missingAllowedModels`: IDs in `allowedModels` absent from the latest **successful
- *   non-empty** catalog fetch. Returns `[]` if there is no cache entry, if the latest
- *   fetch recorded an error (`lastError !== null`), or if `models` is empty.
+ *   non-empty** authoritative catalog fetch. Returns `[]` if there is no cache entry, if
+ *   the latest fetch recorded an error (`lastError !== null`), if `models` is empty, or if
+ *   `source === 'aliases'` (non-authoritative built-in alias list such as `claude-code`).
  * - `newModelIds`: IDs in the cached catalog absent from `seenModelIds`.
  */
 export function computeCliModelDiff(
@@ -316,7 +317,8 @@ export function computeCliModelDiff(
   }
 
   const missingAllowedModels: string[] = []
-  const canCheckMissing = entry.lastError === null && entry.models.length > 0
+  const canCheckMissing =
+    entry.lastError === null && entry.models.length > 0 && entry.source !== 'aliases'
   if (canCheckMissing) {
     const cliId = opts?.cliId
     const emittedMissing = new Set<string>()

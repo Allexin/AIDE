@@ -104,24 +104,86 @@ export function buildCliModelsState(deps?: CliModelsIpcDeps): CliModelsState {
   }
 }
 
+function validateRegisteredHeadlessToolId(
+  toolId: unknown,
+  deps?: CliModelsIpcDeps
+): { ok: true; cliId: string } | { ok: false; cliId: string; error: string } {
+  if (typeof toolId !== 'string') {
+    return {
+      ok: false,
+      cliId: '',
+      error: 'Invalid CLI tool id: expected a non-empty string'
+    }
+  }
+  const normalizedId = toolId.trim()
+  if (!normalizedId) {
+    return {
+      ok: false,
+      cliId: '',
+      error: 'Invalid CLI tool id: expected a non-empty string'
+    }
+  }
+  const registered = (deps?.getRegisteredTools ?? getRegisteredTools)()
+  if (!registered.some((t) => Boolean(t.headless) && t.id === normalizedId)) {
+    return {
+      ok: false,
+      cliId: normalizedId,
+      error: `Unknown or non-headless CLI tool id: "${normalizedId}"`
+    }
+  }
+  return { ok: true, cliId: normalizedId }
+}
+
+function isPlainObject(value: unknown): value is Partial<CliModelSharingConfig> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
 export function createCliModelsIpcHandlers(deps?: CliModelsIpcDeps): CliModelsIpcHandlers {
   return {
     getState: () => buildCliModelsState(deps),
     updateConfig: (toolId, patch) => {
+      const validated = validateRegisteredHeadlessToolId(toolId, deps)
+      if (!validated.ok) {
+        throw new Error(validated.error)
+      }
+      if (!isPlainObject(patch)) {
+        throw new Error('Invalid CLI model sharing config patch: expected a plain object')
+      }
       const updateConfig = deps?.updateCliModelSharingConfig ?? updateCliModelSharingConfig
       const broadcastStatus = deps?.broadcastCliModelsStatus ?? broadcastCliModelsStatus
-      updateConfig(toolId, patch)
+      updateConfig(validated.cliId, patch)
       broadcastStatus({ onlyIfChanged: false })
       return buildCliModelsState(deps)
     },
     refresh: async (toolId) => {
+      const validated = validateRegisteredHeadlessToolId(toolId, deps)
+      if (!validated.ok) {
+        return {
+          result: {
+            ok: false,
+            cliId: validated.cliId,
+            entry: null,
+            diff: { missingAllowedModels: [], newModelIds: [] },
+            error: validated.error
+          },
+          state: buildCliModelsState(deps)
+        }
+      }
       const refresh = deps?.refreshCliModels ?? refreshCliModels
-      const result = await refresh(toolId)
+      const result = await refresh(validated.cliId)
       return { result, state: buildCliModelsState(deps) }
     },
     markSeen: (toolId) => {
+      const validated = validateRegisteredHeadlessToolId(toolId, deps)
+      if (!validated.ok) {
+        throw new Error(validated.error)
+      }
       const markSeen = deps?.markCliModelsSeen ?? markCliModelsSeen
-      markSeen(toolId)
+      markSeen(validated.cliId)
       return buildCliModelsState(deps)
     },
     getSummary: () => (deps?.getCliModelsSummary ?? getCliModelsSummary)()

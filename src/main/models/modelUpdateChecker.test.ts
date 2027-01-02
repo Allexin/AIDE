@@ -550,6 +550,50 @@ describe('modelUpdateChecker first-fetch seeding, error preservation, summary, m
     expect(openCodeSummary?.newModelIds).toEqual(['opencode/fresh-model'])
   })
 
+  it('does not flag custom pinned claude-code slugs as missing or trigger alerts after Refresh (source: "aliases")', async () => {
+    initModelUpdateChecker({
+      getRegisteredTools: () => [makeTool('claude-code', 'Claude Code')],
+      getActivatedTools: () => ['claude-code'],
+      getCliModelSharingConfig: () =>
+        makeSharing({
+          restrictModels: true,
+          allowedModels: ['opus', 'claude-sonnet-4-5-20250929', 'claude-opus-4-1-20250805'],
+          autoCheckModels: false
+        }),
+      discoverCliModels: async () => ({
+        ok: true,
+        models: [
+          { id: 'opus', name: 'Opus' },
+          { id: 'sonnet', name: 'Sonnet' },
+          { id: 'haiku', name: 'Haiku' }
+        ],
+        source: 'aliases'
+      }),
+      now: () => 1_700_000_000_000,
+      initCatalogStore: () => {}
+    })
+
+    const refreshRes = await refreshCliModels('claude-code')
+    expect(refreshRes.ok).toBe(true)
+    expect(refreshRes.entry?.source).toBe('aliases')
+    expect(refreshRes.diff).toEqual({
+      missingAllowedModels: [],
+      newModelIds: []
+    })
+
+    const summary = getCliModelsSummary()
+    expect(summary.totalMissingAllowedCount).toBe(0)
+    expect(summary.totalNewModelsCount).toBe(0)
+    expect(summary.missingCliIds).toEqual([])
+    expect(summary.firstAffectedCliId).toBeNull()
+    expect(summary.hasAlerts).toBe(false)
+    expect(summary.clis[0]).toMatchObject({
+      cliId: 'claude-code',
+      missingAllowedModels: [],
+      newModelIds: []
+    })
+  })
+
   it('broadcasts cli-models:status-changed to all non-destroyed BrowserWindows and skips destroyed ones', () => {
     const winAlive1: MockBrowserWindow = {
       isDestroyed: () => false,

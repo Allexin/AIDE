@@ -1,6 +1,7 @@
 import type {
   CliModelCatalogSource,
   CliModelSharingConfig,
+  CliModelsState,
   CliModelsStateEntry,
   CliModelsSummary
 } from '../../../../shared/cliModelsTypes'
@@ -148,7 +149,8 @@ export function formatCliModelsStatusSensor(
  * catalog models with any user-selected `allowedModels` not present in the catalog.
  *
  * - Missing/unavailable allowed models remain visible and checked so the user can uncheck them.
- * - Transient fetch errors (`lastError !== null`) never mark models as unavailable.
+ * - Transient fetch errors (`lastError !== null`) and non-authoritative alias catalogs
+ *   (`source === 'aliases'`) never mark models as unavailable.
  * - Unseen models in `newModelIds` are flagged with `isNew: true`.
  * - Filters case-insensitively (including separator-normalized matching) across `id`, `name`, and `provider`.
  */
@@ -190,10 +192,10 @@ export function buildSharedModelRows(
     if (catalogIdSet.has(allowedId)) continue
 
     let unavailable = false
-    if (entry.lastError === null) {
+    if (entry.lastError === null && entry.source !== 'aliases') {
       if (missingSet.has(allowedId)) {
         unavailable = true
-      } else if (entry.models.length > 0 && entry.source !== 'aliases') {
+      } else if (entry.models.length > 0) {
         const isOpenCodeVariantWithBaseInCatalog =
           entry.cliId === 'open-code' &&
           allowedId.includes('#') &&
@@ -344,4 +346,28 @@ export function formatModelLastChecked(
     return 'Using built-in aliases'
   }
   return 'Not checked yet'
+}
+
+/**
+ * Merges an incoming `CliModelsState` snapshot over the previous renderer state while
+ * preserving per-CLI optimistic `config` updates that are still in flight
+ * (`updateSeq[cliId] > completedSeq[cliId]`).
+ */
+export function mergeCliModelsStateSnapshot(
+  prev: CliModelsState | null,
+  next: CliModelsState,
+  updateSeqByCli: Readonly<Record<string, number>>,
+  completedSeqByCli: Readonly<Record<string, number>>
+): CliModelsState {
+  if (!prev) return next
+  return {
+    ...next,
+    clis: next.clis.map((nextEntry) => {
+      const latestSeq = updateSeqByCli[nextEntry.cliId] ?? 0
+      const doneSeq = completedSeqByCli[nextEntry.cliId] ?? 0
+      if (latestSeq <= doneSeq) return nextEntry
+      const prevEntry = prev.clis.find((c) => c.cliId === nextEntry.cliId)
+      return prevEntry ? { ...nextEntry, config: prevEntry.config } : nextEntry
+    })
+  }
 }

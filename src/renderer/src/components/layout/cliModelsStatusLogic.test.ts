@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type {
   CliModelSharingConfig,
+  CliModelsState,
   CliModelsStateEntry,
   CliModelsSummary
 } from '../../../../shared/cliModelsTypes'
@@ -10,6 +11,7 @@ import {
   formatCliModelsStatusSensor,
   formatModelLastChecked,
   groupModelRowsByProvider,
+  mergeCliModelsStateSnapshot,
   toggleAllowedModelSelection
 } from './cliModelsStatusLogic'
 
@@ -273,12 +275,13 @@ describe('buildSharedModelRows', () => {
     })
   })
 
-  it('keeps claude-code custom pinned slugs visible without flagging them unavailable', () => {
+  it('keeps claude-code custom pinned slugs visible without flagging them unavailable even after Refresh or stale missingAllowedModels', () => {
     const entry = makeStateEntry({
       cliId: 'claude-code',
       cliName: 'Claude Code',
       supportsAutoCheck: false,
       source: 'aliases',
+      lastCheckedAt: 1_700_000_000_000,
       config: {
         restrictModels: true,
         allowedModels: ['opus', 'claude-sonnet-4-5-20250929'],
@@ -287,7 +290,9 @@ describe('buildSharedModelRows', () => {
       models: [
         { id: 'opus', name: 'Opus' },
         { id: 'sonnet', name: 'Sonnet' }
-      ]
+      ],
+      // Defense-in-depth: even if missingAllowedModels synthetically contained a custom slug on an alias catalog
+      missingAllowedModels: ['claude-sonnet-4-5-20250929']
     })
 
     const rows = buildSharedModelRows(entry)
@@ -510,5 +515,75 @@ describe('formatModelLastChecked', () => {
     const formatted = formatModelLastChecked(Date.UTC(2026, 4, 15, 14, 30))
     expect(formatted.startsWith('Last checked: ')).toBe(true)
     expect(formatted).toContain('2026')
+  })
+})
+
+describe('mergeCliModelsStateSnapshot', () => {
+  function makeCliModelsState(entries: CliModelsStateEntry[]): CliModelsState {
+    return {
+      clis: entries,
+      summary: makeSummary()
+    }
+  }
+
+  it('returns next state directly when prev is null', () => {
+    const next = makeCliModelsState([makeStateEntry({ cliId: 'codex' })])
+    expect(mergeCliModelsStateSnapshot(null, next, { codex: 1 }, { codex: 0 })).toBe(next)
+  })
+
+  it('preserves in-flight optimistic config while applying refreshed catalog metadata and updating completed CLIs', () => {
+    const prev = makeCliModelsState([
+      makeStateEntry({
+        cliId: 'codex',
+        config: { restrictModels: true, allowedModels: ['gpt-5-codex'], autoCheckModels: true },
+        models: [{ id: 'gpt-5-codex' }],
+        lastCheckedAt: 1000
+      }),
+      makeStateEntry({
+        cliId: 'open-code',
+        cliName: 'OpenCode',
+        config: { restrictModels: false, allowedModels: [], autoCheckModels: false },
+        models: [{ id: 'opencode/m1', provider: 'opencode' }],
+        newModelIds: ['opencode/m2']
+      })
+    ])
+
+    // Concurrent Refresh or Mark-as-seen returned stale pre-toggle config for codex,
+    // fresh catalog models/timestamps for codex, and updated config/newModelIds for open-code.
+    const next = makeCliModelsState([
+      makeStateEntry({
+        cliId: 'codex',
+        config: { restrictModels: false, allowedModels: [], autoCheckModels: false },
+        models: [{ id: 'gpt-5-codex' }, { id: 'gpt-5.3-codex' }],
+        newModelIds: ['gpt-5.3-codex'],
+        lastCheckedAt: 2000
+      }),
+      makeStateEntry({
+        cliId: 'open-code',
+        cliName: 'OpenCode',
+        config: { restrictModels: true, allowedModels: ['opencode/m1'], autoCheckModels: true },
+        models: [{ id: 'opencode/m1', provider: 'opencode' }],
+        newModelIds: []
+      })
+    ])
+
+    const merged = mergeCliModelsStateSnapshot(
+      prev,
+      next,
+      { codex: 2, 'open-code': 1 },
+      { codex: 1, 'open-code': 1 }
+    )
+
+    // codex has an in-flight update (2 > 1): keep optimistic config, adopt refreshed catalog & timestamp
+    expect(merged.clis[0]).toMatchObject({
+      cliId: 'codex',
+      config: { restrictModels: true, allowedModels: ['gpt-5-codex'], autoCheckModels: true },
+      models: [{ id: 'gpt-5-codex' }, { id: 'gpt-5.3-codex' }],
+      newModelIds: ['gpt-5.3-codex'],
+      lastCheckedAt: 2000
+    })
+
+    // open-code has no in-flight update (1 <= 1): adopt incoming entry as-is
+    expect(merged.clis[1]).toEqual(next.clis[1])
   })
 })

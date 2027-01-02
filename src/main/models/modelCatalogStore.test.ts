@@ -321,6 +321,32 @@ describe('computeCliModelDiff', () => {
     )
     expect(nonOpenCodeDiff.missingAllowedModels).toEqual(['opencode/hy4-flash-free#high'])
   })
+
+  it('excludes non-authoritative alias catalogs (source: "aliases") from missingAllowedModels detection', () => {
+    const claudeAliasesEntry: CliModelCacheEntry = {
+      models: [
+        { id: 'opus', name: 'Opus' },
+        { id: 'sonnet', name: 'Sonnet' },
+        { id: 'haiku', name: 'Haiku' },
+        { id: 'opus[1m]', name: 'Opus (1M)' }
+      ],
+      seenModelIds: ['opus', 'sonnet', 'haiku'],
+      lastCheckedAt: 1_700_000_000_000,
+      lastError: null,
+      source: 'aliases'
+    }
+
+    const diff = computeCliModelDiff(
+      claudeAliasesEntry,
+      ['opus', 'claude-sonnet-4-5-20250929', 'claude-opus-4-1-20250805'],
+      { cliId: 'claude-code' }
+    )
+
+    expect(diff).toEqual({
+      missingAllowedModels: [],
+      newModelIds: ['opus[1m]']
+    })
+  })
 })
 
 describe('lazy initialization before explicit initModelCatalogStore()', () => {
