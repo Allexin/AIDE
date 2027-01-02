@@ -322,3 +322,98 @@ describe('computeCliModelDiff', () => {
     expect(nonOpenCodeDiff.missingAllowedModels).toEqual(['opencode/hy4-flash-free#high'])
   })
 })
+
+describe('lazy initialization before explicit initModelCatalogStore()', () => {
+  it('preserves existing cached entries on disk when saving before explicit initModelCatalogStore()', async () => {
+    const filePath = join(userDataState.dir, MODEL_CATALOG_FILENAME)
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        clis: {
+          codex: {
+            models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }],
+            seenModelIds: ['gpt-5-codex'],
+            lastCheckedAt: 1000,
+            lastError: null,
+            source: 'cache'
+          }
+        }
+      }),
+      'utf8'
+    )
+
+    // Load a fresh uninitialized module instance and save another CLI without calling initModelCatalogStore().
+    vi.resetModules()
+    const freshStore = await import('./modelCatalogStore')
+
+    freshStore.saveCliModelCatalogSuccess(
+      'open-code',
+      [{ id: 'opencode/hy4-flash-free', name: 'Hy4 flash Free', provider: 'opencode' }],
+      { source: 'cli', checkedAt: 2000 }
+    )
+
+    // Both the pre-existing codex entry and the newly saved open-code entry must be present in memory and on disk.
+    expect(freshStore.getCliModelCatalog('codex')).toEqual({
+      models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }],
+      seenModelIds: ['gpt-5-codex'],
+      lastCheckedAt: 1000,
+      lastError: null,
+      source: 'cache'
+    })
+    expect(freshStore.getCliModelCatalog('open-code')).toEqual({
+      models: [{ id: 'opencode/hy4-flash-free', name: 'Hy4 flash Free', provider: 'opencode' }],
+      seenModelIds: ['opencode/hy4-flash-free'],
+      lastCheckedAt: 2000,
+      lastError: null,
+      source: 'cli'
+    })
+
+    const disk = JSON.parse(readFileSync(filePath, 'utf8'))
+    expect(Object.keys(disk.clis).sort()).toEqual(['codex', 'open-code'])
+    expect(disk.clis.codex.models).toEqual([{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }])
+  })
+
+  it('lazily loads persisted entries on first read, error save, or markSeen before explicit init', async () => {
+    const filePath = join(userDataState.dir, MODEL_CATALOG_FILENAME)
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        clis: {
+          codex: {
+            models: [{ id: 'gpt-5-codex' }, { id: 'gpt-5.2-codex' }],
+            seenModelIds: ['gpt-5-codex'],
+            lastCheckedAt: 1000,
+            lastError: null,
+            source: 'cache'
+          }
+        }
+      }),
+      'utf8'
+    )
+
+    // Pre-init read
+    vi.resetModules()
+    const readStore = await import('./modelCatalogStore')
+    expect(readStore.getCliModelCatalog('codex')?.models).toEqual([
+      { id: 'gpt-5-codex' },
+      { id: 'gpt-5.2-codex' }
+    ])
+    expect(Object.keys(readStore.getAllCliModelCatalogs())).toEqual(['codex'])
+
+    // Pre-init error save preserves existing cached models instead of wiping them
+    vi.resetModules()
+    const errStore = await import('./modelCatalogStore')
+    const afterErr = errStore.saveCliModelCatalogError('codex', 'network timeout', { checkedAt: 3000 })
+    expect(afterErr.models).toEqual([{ id: 'gpt-5-codex' }, { id: 'gpt-5.2-codex' }])
+    expect(afterErr.seenModelIds).toEqual(['gpt-5-codex'])
+    expect(afterErr.lastError).toBe('network timeout')
+
+    // Pre-init markSeen loads from disk and marks unseen models as seen
+    vi.resetModules()
+    const seenStore = await import('./modelCatalogStore')
+    const marked = seenStore.markCliModelCatalogSeen('codex')
+    expect(marked?.seenModelIds).toEqual(['gpt-5-codex', 'gpt-5.2-codex'])
+  })
+})

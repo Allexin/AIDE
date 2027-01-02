@@ -30,6 +30,7 @@ const VALID_SOURCES = new Set<CliModelCatalogSource>(['cli', 'cache', 'aliases']
 
 let storePath = ''
 let catalogs: Record<string, CliModelCacheEntry> = {}
+let initialized = false
 
 function sanitizeModelList(input: unknown): CliModelInfo[] {
   if (!Array.isArray(input)) return []
@@ -107,10 +108,13 @@ function cloneEntry(entry: CliModelCacheEntry): CliModelCacheEntry {
 }
 
 function resolveStorePath(): string {
-  if (!storePath) {
-    storePath = join(app.getPath('userData'), MODEL_CATALOG_FILENAME)
+  return storePath || join(app.getPath('userData'), MODEL_CATALOG_FILENAME)
+}
+
+function ensureInitialized(): void {
+  if (!initialized) {
+    initModelCatalogStore()
   }
-  return storePath
 }
 
 function persistCatalogStore(): void {
@@ -142,6 +146,7 @@ function persistCatalogStore(): void {
 export function initModelCatalogStore(customPath?: string): void {
   storePath = customPath ?? join(app.getPath('userData'), MODEL_CATALOG_FILENAME)
   catalogs = {}
+  initialized = true
 
   if (!existsSync(storePath)) {
     return
@@ -173,11 +178,14 @@ export function getModelCatalogStorePath(): string {
 }
 
 export function getCliModelCatalog(cliId: string): CliModelCacheEntry | null {
-  const entry = catalogs[cliId]
+  ensureInitialized()
+  const normalizedId = cliId.trim()
+  const entry = normalizedId ? catalogs[normalizedId] : undefined
   return entry ? cloneEntry(entry) : null
 }
 
 export function getAllCliModelCatalogs(): Record<string, CliModelCacheEntry> {
+  ensureInitialized()
   const result: Record<string, CliModelCacheEntry> = {}
   for (const [cliId, entry] of Object.entries(catalogs)) {
     result[cliId] = cloneEntry(entry)
@@ -196,8 +204,10 @@ export function saveCliModelCatalogSuccess(
   models: readonly CliModelInfo[],
   opts?: { source?: CliModelCatalogSource; checkedAt?: number }
 ): CliModelCacheEntry {
+  ensureInitialized()
+  const normalizedId = cliId.trim()
   const sanitizedModels = sanitizeModelList(models)
-  const prev = catalogs[cliId]
+  const prev = normalizedId ? catalogs[normalizedId] : undefined
   const isInitialDiscovery = !prev || (prev.seenModelIds.length === 0 && prev.models.length === 0)
   const seenModelIds = isInitialDiscovery
     ? sanitizedModels.map((m) => m.id)
@@ -214,8 +224,10 @@ export function saveCliModelCatalogSuccess(
     next.source = source
   }
 
-  catalogs[cliId] = next
-  persistCatalogStore()
+  if (normalizedId) {
+    catalogs[normalizedId] = next
+    persistCatalogStore()
+  }
   return cloneEntry(next)
 }
 
@@ -228,7 +240,9 @@ export function saveCliModelCatalogError(
   error: string,
   opts?: { checkedAt?: number }
 ): CliModelCacheEntry {
-  const prev = catalogs[cliId]
+  ensureInitialized()
+  const normalizedId = cliId.trim()
+  const prev = normalizedId ? catalogs[normalizedId] : undefined
   const message = error.trim() || 'Unknown error'
   const next: CliModelCacheEntry = {
     models: prev ? prev.models.map((m) => ({ ...m })) : [],
@@ -240,8 +254,10 @@ export function saveCliModelCatalogError(
     next.source = prev.source
   }
 
-  catalogs[cliId] = next
-  persistCatalogStore()
+  if (normalizedId) {
+    catalogs[normalizedId] = next
+    persistCatalogStore()
+  }
   return cloneEntry(next)
 }
 
@@ -249,7 +265,9 @@ export function saveCliModelCatalogError(
  * Marks all models currently cached for `cliId` as seen and persists to disk.
  */
 export function markCliModelCatalogSeen(cliId: string): CliModelCacheEntry | null {
-  const prev = catalogs[cliId]
+  ensureInitialized()
+  const normalizedId = cliId.trim()
+  const prev = normalizedId ? catalogs[normalizedId] : undefined
   if (!prev) return null
 
   const mergedSeen: string[] = []
@@ -271,7 +289,7 @@ export function markCliModelCatalogSeen(cliId: string): CliModelCacheEntry | nul
     ...prev,
     seenModelIds: mergedSeen
   }
-  catalogs[cliId] = next
+  catalogs[normalizedId] = next
   persistCatalogStore()
   return cloneEntry(next)
 }

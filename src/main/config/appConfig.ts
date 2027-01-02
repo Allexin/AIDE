@@ -370,7 +370,8 @@ export function updateToolConfig(toolId: string, values: Record<string, unknown>
 }
 
 export function getCliModelSharingConfig(toolId: string): CliModelSharingConfig {
-  const existing = config.cliModels?.[toolId]
+  const normalizedId = toolId.trim()
+  const existing = normalizedId ? config.cliModels?.[normalizedId] : undefined
   const sanitized = sanitizeCliModelSharingConfig(existing)
   return {
     ...sanitized,
@@ -382,14 +383,18 @@ export function updateCliModelSharingConfig(
   toolId: string,
   patch: Partial<CliModelSharingConfig>
 ): CliModelSharingConfig {
-  const current = getCliModelSharingConfig(toolId)
+  const normalizedId = toolId.trim()
+  if (!normalizedId) {
+    return sanitizeCliModelSharingConfig(undefined)
+  }
+  const current = getCliModelSharingConfig(normalizedId)
   const merged = sanitizeCliModelSharingConfig({
     ...current,
     ...patch
   })
   config.cliModels = {
     ...(config.cliModels ?? {}),
-    [toolId]: merged
+    [normalizedId]: merged
   }
   if (configPath) {
     writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')

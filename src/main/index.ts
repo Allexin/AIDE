@@ -9,6 +9,7 @@ import { initAccountStorage, registerAccountStorageShutdown } from './config/acc
 import { runFirstRunOnboarding } from './onboarding'
 import { getRegisteredTools } from './pty/cliTools/registry'
 import { initUpdater } from './updater/updater'
+import { initModelUpdateChecker, stopModelUpdateChecker } from './models/modelUpdateChecker'
 import { releaseLock } from './lock'
 import { createPickerWindow } from './windows/picker'
 import { openProjectAndTrack } from './windows/editor'
@@ -126,6 +127,7 @@ if (hasCommandLineHelpArg(userArgs)) {
   viewerService.install()
   webViewService.install()
   initUpdater()
+  initModelUpdateChecker()
   setupMenu(openProjects, (path, options) =>
     openProjectAndTrack(path, openProjects, () => remoteServer.refreshProjects(), options)
   )
@@ -164,6 +166,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  stopModelUpdateChecker()
   // Persist any session metadata learned this run; the cache writes are
   // debounced, so a quit can otherwise discard the last few minutes of scanning.
   flushSessionMetaCache()

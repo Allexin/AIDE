@@ -63,6 +63,7 @@ The interval is the point: heartbeats, sampling, refresh.
 - `pipelineServer` SSE heartbeat — keeps idle connections alive and reveals dead peers.
 - `diagnostics` memory sampling and the crash-log heartbeat.
 - `updater` — daily update check.
+- `models/modelUpdateChecker` — 24-hour background model catalog check for opt-in (`autoCheckModels`) activated headless CLIs (plus a startup check for stale `>24h` caches).
 - Renderer `AccountUsage` — usage refresh, faster while the window has focus.
 
 ## Scheduled at a known time

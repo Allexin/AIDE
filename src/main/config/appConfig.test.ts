@@ -328,4 +328,48 @@ describe('AppConfig cliModels sharing configuration', () => {
       autoCheckModels: true
     })
   })
+
+  it('trims toolId in getCliModelSharingConfig and updateCliModelSharingConfig to match sanitizeCliModelsMap', async () => {
+    const fs = await import('fs')
+    fs.mkdirSync(userDataState.dir, { recursive: true })
+    initAppConfig()
+
+    // Update with surrounding whitespace stores under trimmed key
+    const updated = updateCliModelSharingConfig('  codex  ', {
+      restrictModels: true,
+      allowedModels: ['gpt-5-codex']
+    })
+    expect(updated).toEqual({
+      restrictModels: true,
+      allowedModels: ['gpt-5-codex'],
+      autoCheckModels: false
+    })
+
+    // Both trimmed and padded lookups resolve the same entry
+    expect(getCliModelSharingConfig('codex')).toEqual(updated)
+    expect(getCliModelSharingConfig('\tcodex\n')).toEqual(updated)
+
+    // Subsequent update with trimmed key merges with the same entry (no duplicate keys)
+    updateCliModelSharingConfig('codex', { autoCheckModels: true })
+    expect(getCliModelSharingConfig('  codex  ')).toEqual({
+      restrictModels: true,
+      allowedModels: ['gpt-5-codex'],
+      autoCheckModels: true
+    })
+
+    // Blank/whitespace toolId is ignored and does not create an empty key
+    expect(updateCliModelSharingConfig('   ', { restrictModels: true })).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+    expect(getCliModelSharingConfig('   ')).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+
+    const saved = JSON.parse(readFileSync(join(userDataState.dir, 'aide-config.json'), 'utf8'))
+    expect(Object.keys(saved.cliModels)).toEqual(['codex'])
+  })
 })

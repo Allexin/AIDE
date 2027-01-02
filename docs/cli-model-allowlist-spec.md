@@ -1,6 +1,6 @@
 # Per-CLI Shared Models Allowlist, Model Update Checker & `models_list` MCP Tool
 
-Status: In progress (§1 core data model, allowlist matcher, and catalog cache store; §2 per-CLI model discovery adapters implemented)
+Status: In progress (§1 core data model, allowlist matcher, and catalog cache store; §2 per-CLI model discovery adapters; §3 background model update checker implemented)
 
 ## Overview
 
