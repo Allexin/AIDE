@@ -2,22 +2,15 @@ import { app } from 'electron'
 import { randomBytes } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
-import { normalizeModelForCheck, type CliModelInfo } from './modelAllowlist'
+import type {
+  CliModelCacheEntry,
+  CliModelCatalogSource,
+  CliModelDiff,
+  CliModelInfo
+} from '../../shared/cliModelsTypes'
+import { normalizeModelForCheck } from './modelAllowlist'
 
-export type CliModelCatalogSource = 'cli' | 'cache' | 'aliases'
-
-export interface CliModelCacheEntry {
-  models: CliModelInfo[]
-  seenModelIds: string[]
-  lastCheckedAt: number | null
-  lastError: string | null
-  source?: CliModelCatalogSource
-}
-
-export interface CliModelDiff {
-  missingAllowedModels: string[]
-  newModelIds: string[]
-}
+export type { CliModelCacheEntry, CliModelCatalogSource, CliModelDiff }
 
 interface CliModelCatalogFile {
   version: 1

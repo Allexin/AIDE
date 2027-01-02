@@ -16,9 +16,9 @@ import { runProcess } from '../pipeline/processRunner'
 import { assertToolAllowedInProject } from '../pty/cliTools/isolationGuard'
 import { getDbPath as getOpenCodeDbPath, getOpenCodeDataDir } from '../pty/cliTools/openCodeScanner'
 import { getToolById } from '../pty/cliTools/registry'
-import type { CliModelInfo } from './modelAllowlist'
+import type { CliModelCatalogSource, CliModelInfo } from '../../shared/cliModelsTypes'
 
-export type CliModelDiscoverySource = 'cli' | 'cache' | 'aliases'
+export type CliModelDiscoverySource = CliModelCatalogSource
 
 export type DiscoverCliModelsResult =
   | { ok: true; models: CliModelInfo[]; source: CliModelDiscoverySource }

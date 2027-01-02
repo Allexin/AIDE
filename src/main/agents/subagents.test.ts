@@ -1117,4 +1117,81 @@ describe('headless subagents', () => {
     expect(resumeBlocked.isError).toBe(true)
     expect(resumeBlocked.content[0].text).toContain('default model only')
   })
+
+  it('normalizes whitespace on options.model in direct SubagentService.spawn before validation and runner invocation', async () => {
+    const first = pending()
+    const followup = pending()
+    const whitespaceRun = pending()
+    const start = vi.fn<ConstructorParameters<typeof SubagentService>[1]>()
+      .mockReturnValueOnce(first.run)
+      .mockReturnValueOnce(followup.run)
+      .mockReturnValueOnce(whitespaceRun.run)
+
+    const checkedCalls: Array<{ cli: string; model: string | undefined }> = []
+    const configs: Record<string, { restrictModels: boolean; allowedModels: string[]; autoCheckModels: boolean }> = {
+      'open-code': {
+        restrictModels: true,
+        allowedModels: ['opencode/hy4-flash-free'],
+        autoCheckModels: false
+      },
+      'default-only': {
+        restrictModels: true,
+        allowedModels: [],
+        autoCheckModels: false
+      }
+    }
+    const modelChecker = vi.fn((cli: string, model: string | undefined) => {
+      checkedCalls.push({ cli, model })
+      return checkModelAllowed(cli, model, configs[cli])
+    })
+
+    const service = new SubagentService(() => runRoot, start, vi.fn(), undefined, modelChecker)
+
+    // Padded valid model is trimmed before checkModelAllowed, runner invocation, snapshot, and resume.
+    const trimmed = service.spawn(owner, {
+      cli: 'open-code',
+      task: 'Inspect with padded model',
+      model: '  opencode/hy4-flash-free  ',
+      timeoutMs: 5000
+    })
+    expect(trimmed.model).toBe('opencode/hy4-flash-free')
+    expect(checkedCalls[0]).toEqual({ cli: 'open-code', model: 'opencode/hy4-flash-free' })
+    expect(start).toHaveBeenNthCalledWith(1, 'open-code', expect.objectContaining({
+      model: 'opencode/hy4-flash-free'
+    }))
+
+    first.finish(success)
+    await service.wait(owner, [trimmed.id], 1000)
+    service.resume(owner, trimmed.id, 'Continue')
+    expect(checkedCalls[1]).toEqual({ cli: 'open-code', model: 'opencode/hy4-flash-free' })
+    expect(start).toHaveBeenNthCalledWith(2, 'open-code', expect.objectContaining({
+      model: 'opencode/hy4-flash-free',
+      resumeSessionId: 'session-1'
+    }))
+
+    // Whitespace-only model normalizes to undefined before checkModelAllowed and runner invocation.
+    const blank = service.spawn(owner, {
+      cli: 'default-only',
+      task: 'Inspect with blank model',
+      model: '   \t  ',
+      timeoutMs: 5000
+    })
+    expect(blank.model).toBeUndefined()
+    expect(checkedCalls[2]).toEqual({ cli: 'default-only', model: undefined })
+    expect(start).toHaveBeenNthCalledWith(3, 'default-only', expect.objectContaining({
+      model: undefined
+    }))
+
+    // Padded disallowed model is trimmed before validation and rejected without starting a runner.
+    expect(() =>
+      service.spawn(owner, {
+        cli: 'open-code',
+        task: 'Blocked',
+        model: '  opencode/blocked-model  ',
+        timeoutMs: 5000
+      })
+    ).toThrow('Model "opencode/blocked-model" is not allowed for CLI "open-code"')
+    expect(checkedCalls[3]).toEqual({ cli: 'open-code', model: 'opencode/blocked-model' })
+    expect(start).toHaveBeenCalledTimes(3)
+  })
 })

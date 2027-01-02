@@ -1,6 +1,7 @@
 import { app } from 'electron'
 import { join } from 'path'
 import { readFileSync, writeFileSync, existsSync } from 'fs'
+import type { CliModelSharingConfig } from '../../shared/cliModelsTypes'
 import type { FeatureLayer } from '../../shared/features'
 import type { GalleryMode } from '../../shared/mediaTypes'
 import type { SkillsConfig } from '../../shared/skillsTypes'
@@ -11,7 +12,7 @@ import {
   sanitizeFontSize,
   type TerminalFontConfig
 } from '../../shared/terminalFont'
-export type { SkillsConfig, TerminalFontConfig }
+export type { CliModelSharingConfig, SkillsConfig, TerminalFontConfig }
 
 export const DEFAULT_SKILLS_STALE_DAYS = 90
 export const MAX_SKILLS_STALE_DAYS = 3650
@@ -111,12 +112,6 @@ export interface RemoteConfig {
   remoteHost: string // external host:port or hostname shown in connect QR dialog
   buttonSize: 'small' | 'medium' | 'large'
   buttonRows: RemoteButtonRow[]
-}
-
-export interface CliModelSharingConfig {
-  restrictModels: boolean
-  allowedModels: string[]
-  autoCheckModels: boolean
 }
 
 export function sanitizeCliModelSharingConfig(

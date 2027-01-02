@@ -42,6 +42,9 @@ import {
 } from '../config/toolbarConfig'
 import { getWindowIsolationContext, openProjectAndTrack, setWindowIsolationContext } from '../windows/editor'
 import { buildSettingsAskAiTools, executeAskAiRemote } from './askAiRemote'
+import { createCliModelsIpcHandlers } from './cliModelsIpc'
+import { broadcastCliModelsStatus } from '../models/modelUpdateChecker'
+import type { CliModelSharingConfig } from '../../shared/cliModelsTypes'
 import { readProjectIsolationFlag, resolveProjectIsolationContext, type ProjectIsolationContext } from '../config/projectIsolation'
 import { featureBusy, memoryService, peerStore, pipelineManager, pipelineServer, pipelineView, planService, subagents } from '../pipeline'
 import { logEvent, registerIsolatedDiagnosticPath, unregisterIsolatedDiagnosticPath } from '../diagnostics'
@@ -813,6 +816,7 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
       if (!current.includes(toolId)) {
         setActivatedTools([...current, toolId])
         broadcastSkillsChanged()
+        broadcastCliModelsStatus({ onlyIfChanged: true })
       }
       rebuildMenu()
       return { ok: true }
@@ -827,8 +831,21 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     const next = current.filter((id) => id !== toolId)
     setActivatedTools(next)
     rebuildMenu()
-    if (next.length !== current.length) broadcastSkillsChanged()
+    if (next.length !== current.length) {
+      broadcastSkillsChanged()
+      broadcastCliModelsStatus({ onlyIfChanged: true })
+    }
   })
+
+  // ── CLI shared models (allowlist, catalog refresh, status summary) ────────────
+  const cliModelsIpc = createCliModelsIpcHandlers()
+  ipcMain.handle('cli-models:get-state', () => cliModelsIpc.getState())
+  ipcMain.handle('cli-models:update-config', (_e, toolId: string, patch: Partial<CliModelSharingConfig>) =>
+    cliModelsIpc.updateConfig(toolId, patch)
+  )
+  ipcMain.handle('cli-models:refresh', (_e, toolId: string) => cliModelsIpc.refresh(toolId))
+  ipcMain.handle('cli-models:mark-seen', (_e, toolId: string) => cliModelsIpc.markSeen(toolId))
+  ipcMain.handle('cli-models:get-summary', () => cliModelsIpc.getSummary())
 
   // ── CLI tools: set global default ─────────────────────────────────────────────
   ipcMain.handle('cli-tools:set-default', (_e, toolId: string) => {
@@ -1857,6 +1874,15 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     createSettingsWindow(senderWin ?? undefined, {
       tab: 'general',
       section: 'project-environment'
+    })
+  })
+
+  ipcMain.handle('settings:open-cli-models', (event, cliId?: string): void => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    const section = typeof cliId === 'string' && cliId.trim() ? cliId.trim() : undefined
+    createSettingsWindow(senderWin ?? undefined, {
+      tab: 'cli',
+      ...(section ? { section } : {})
     })
   })
   ipcMain.handle(

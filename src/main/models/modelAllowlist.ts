@@ -1,12 +1,6 @@
-import type { CliModelSharingConfig } from '../config/appConfig'
+import type { CliModelInfo, CliModelSharingConfig } from '../../shared/cliModelsTypes'
 
-export type { CliModelSharingConfig }
-
-export interface CliModelInfo {
-  id: string
-  name?: string
-  provider?: string
-}
+export type { CliModelInfo, CliModelSharingConfig }
 
 export type CheckModelAllowedResult =
   | { allowed: true }

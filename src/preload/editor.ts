@@ -1,7 +1,8 @@
 import { clipboard, contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { CliModelsSummary } from '../shared/cliModelsTypes'
 import type { SkillActionResult, SkillsScanResult } from '../shared/skillsTypes'
 import type { TerminalFontConfig } from '../shared/terminalFont'
-export type { TerminalFontConfig }
+export type { CliModelsSummary, TerminalFontConfig }
 
 export type EditorSaveMode = 'auto' | 'ask' | 'readonly'
 export type GalleryMode = 'hidden' | 'shown' | 'auto'
@@ -197,6 +198,11 @@ export interface EditorAPI {
   getCliTools: () => Promise<import('../shared/cliToolSelection').CliToolOptionItem[]>
   getActivatedTools: () => Promise<string[]>
   getDefaultToolId: () => Promise<string | null>
+
+  // CLI models
+  getCliModelsSummary: () => Promise<CliModelsSummary>
+  onCliModelsStatusChanged: (cb: (summary: CliModelsSummary) => void) => () => void
+  openCliModelsSettings: (cliId?: string) => Promise<void>
 
   // Accounts
   getAccountCurrentInfo: (toolId: string) => Promise<{ label: string; saved: boolean } | null>
@@ -570,6 +576,15 @@ const editorApi: EditorAPI = {
   getCliTools: () => ipcRenderer.invoke('cli-tools:list'),
   getActivatedTools: () => ipcRenderer.invoke('cli-tools:get-activated'),
   getDefaultToolId: () => ipcRenderer.invoke('project-settings:get-default-tool'),
+
+  // CLI models
+  getCliModelsSummary: () => ipcRenderer.invoke('cli-models:get-summary'),
+  onCliModelsStatusChanged: (cb) => {
+    const handler = (_: unknown, summary: CliModelsSummary): void => cb(summary)
+    ipcRenderer.on('cli-models:status-changed', handler)
+    return () => ipcRenderer.removeListener('cli-models:status-changed', handler)
+  },
+  openCliModelsSettings: (cliId?: string) => ipcRenderer.invoke('settings:open-cli-models', cliId),
 
   // Accounts
   getAccountCurrentInfo: (toolId: string) =>

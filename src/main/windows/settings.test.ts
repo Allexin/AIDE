@@ -13,6 +13,7 @@ interface MockSettingsWindowLike extends EventEmitter {
   webContents: EventEmitter & {
     setWindowOpenHandler: ReturnType<typeof vi.fn>
     send: ReturnType<typeof vi.fn>
+    isLoading: ReturnType<typeof vi.fn>
   }
   setTitle(next: string): void
   isDestroyed(): boolean
@@ -43,7 +44,8 @@ vi.mock('electron', async () => {
     parent: unknown
     webContents = Object.assign(new EE(), {
       setWindowOpenHandler: vi.fn(),
-      send: vi.fn()
+      send: vi.fn(),
+      isLoading: vi.fn(() => false)
     })
 
     constructor(options: Record<string, unknown>) {
@@ -231,5 +233,50 @@ describe('keyed Settings windows', () => {
       section: 'project-environment'
     })
     expect(winB.closeCount).toBe(0)
+  })
+
+  it('supports navigating to a specific CLI section via query params and settings:navigate IPC', () => {
+    const parent = makeParent('cli-nav')
+
+    // Initial creation with { tab: 'cli', section: cliId } passes query params
+    const win = createSettingsWindow(parent, {
+      tab: 'cli',
+      section: 'open-code'
+    }) as unknown as MockSettingsWindowLike & { loadFile: ReturnType<typeof vi.fn> }
+
+    expect(win.loadFile).toHaveBeenCalledWith(
+      expect.stringContaining('index.html'),
+      {
+        query: {
+          window: 'settings',
+          tab: 'cli',
+          section: 'open-code'
+        }
+      }
+    )
+
+    // Subsequent navigation on an already-open Settings window sends settings:navigate IPC immediately
+    const reopened = createSettingsWindow(parent, {
+      tab: 'cli',
+      section: 'codex'
+    }) as unknown as MockSettingsWindowLike
+
+    expect(reopened).toBe(win)
+    expect(win.focusCount).toBe(1)
+    expect(win.webContents.send).toHaveBeenCalledWith('settings:navigate', {
+      tab: 'cli',
+      section: 'codex'
+    })
+
+    // While loading, settings:navigate waits for did-finish-load before sending
+    win.webContents.send.mockClear()
+    win.webContents.isLoading.mockReturnValue(true)
+    createSettingsWindow(parent, { tab: 'cli', section: 'antigravity' })
+    expect(win.webContents.send).not.toHaveBeenCalled()
+    win.webContents.emit('did-finish-load')
+    expect(win.webContents.send).toHaveBeenCalledWith('settings:navigate', {
+      tab: 'cli',
+      section: 'antigravity'
+    })
   })
 })

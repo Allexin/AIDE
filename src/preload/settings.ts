@@ -3,6 +3,17 @@ import type { SettingsField } from '../shared/settingsTypes'
 import type { FeatureLayer, FeatureLayerPatch } from '../shared/features'
 import type { SkillsConfig } from '../shared/skillsTypes'
 import type {
+  CliModelCatalogSource,
+  CliModelDiff,
+  CliModelInfo,
+  CliModelSharingConfig,
+  CliModelStatusSummary,
+  CliModelsState,
+  CliModelsStateEntry,
+  CliModelsSummary,
+  RefreshCliModelsResult
+} from '../shared/cliModelsTypes'
+import type {
   RemoteInboundPeerInfo,
   RemoteOutboundPeerInfo,
   RemotePeerActionResult,
@@ -15,6 +26,15 @@ import type {
 export type {
   SettingsField,
   SkillsConfig,
+  CliModelInfo,
+  CliModelSharingConfig,
+  CliModelCatalogSource,
+  CliModelDiff,
+  CliModelStatusSummary,
+  CliModelsSummary,
+  CliModelsStateEntry,
+  CliModelsState,
+  RefreshCliModelsResult,
   RemoteOutboundPeerInfo,
   RemoteInboundPeerInfo,
   RemotePeersListResult,
@@ -110,7 +130,7 @@ export interface ProjectIsolationSwitchResult {
 
 export interface SettingsNavigationTarget {
   tab?: 'general' | 'features' | 'cli' | 'remote'
-  section?: 'project-environment'
+  section?: string
 }
 
 export interface SettingsAPI {
@@ -126,6 +146,11 @@ export interface SettingsAPI {
   saveWorkInstruction: (override: string | null) => Promise<void>
   getToolSettings: () => Promise<ToolSettingsEntry[]>
   updateToolSettings: (toolId: string, values: Record<string, unknown>) => Promise<void>
+  getCliModelsState: () => Promise<CliModelsState>
+  updateCliModelSharing: (toolId: string, patch: Partial<CliModelSharingConfig>) => Promise<CliModelsState>
+  refreshCliModels: (toolId: string) => Promise<{ result: RefreshCliModelsResult; state: CliModelsState }>
+  markCliModelsSeen: (toolId: string) => Promise<CliModelsState>
+  onCliModelsStatusChanged: (cb: (summary: CliModelsSummary) => void) => () => void
   getAccountTools: () => Promise<AccountToolEntry[]>
   getLoginIdentifier: (toolId: string) => Promise<string | null>
   resizeWindow: (height: number) => void
@@ -165,6 +190,15 @@ const settingsApi: SettingsAPI = {
   saveWorkInstruction: (override) => ipcRenderer.invoke('settings:save-work-instruction', override),
   getToolSettings: () => ipcRenderer.invoke('tool-settings:get-all'),
   updateToolSettings: (toolId, values) => ipcRenderer.invoke('tool-settings:update', toolId, values),
+  getCliModelsState: () => ipcRenderer.invoke('cli-models:get-state'),
+  updateCliModelSharing: (toolId, patch) => ipcRenderer.invoke('cli-models:update-config', toolId, patch),
+  refreshCliModels: (toolId) => ipcRenderer.invoke('cli-models:refresh', toolId),
+  markCliModelsSeen: (toolId) => ipcRenderer.invoke('cli-models:mark-seen', toolId),
+  onCliModelsStatusChanged: (cb) => {
+    const handler = (_: unknown, summary: CliModelsSummary): void => cb(summary)
+    ipcRenderer.on('cli-models:status-changed', handler)
+    return () => ipcRenderer.removeListener('cli-models:status-changed', handler)
+  },
   getAccountTools: () => ipcRenderer.invoke('accounts:get-tools'),
   getLoginIdentifier: (toolId) => ipcRenderer.invoke('accounts:get-login-identifier', toolId),
   resizeWindow: (height) => ipcRenderer.send('settings:resize', height),

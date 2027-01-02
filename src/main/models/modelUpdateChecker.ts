@@ -1,5 +1,13 @@
 import { BrowserWindow } from 'electron'
-import { getCliModelSharingConfig, type CliModelSharingConfig } from '../config/appConfig'
+import type {
+  CliModelCacheEntry,
+  CliModelDiff,
+  CliModelSharingConfig,
+  CliModelStatusSummary,
+  CliModelsSummary,
+  RefreshCliModelsResult
+} from '../../shared/cliModelsTypes'
+import { getCliModelSharingConfig } from '../config/appConfig'
 import { getActivatedTools } from '../config/appState'
 import { logEvent } from '../diagnostics'
 import { getRegisteredTools } from '../pty/cliTools/registry'
@@ -14,10 +22,10 @@ import {
   initModelCatalogStore,
   markCliModelCatalogSeen,
   saveCliModelCatalogError,
-  saveCliModelCatalogSuccess,
-  type CliModelCacheEntry,
-  type CliModelDiff
+  saveCliModelCatalogSuccess
 } from './modelCatalogStore'
+
+export type { CliModelStatusSummary, CliModelsSummary, RefreshCliModelsResult }
 
 export const MODEL_UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 export const CLI_MODELS_STATUS_CHANGED_CHANNEL = 'cli-models:status-changed'
@@ -27,38 +35,6 @@ export interface ModelUpdateCheckerTool {
   readonly name: string
   readonly headless?: unknown
   isInstalled(): Promise<boolean>
-}
-
-export interface CliModelStatusSummary {
-  cliId: string
-  cliName: string
-  restrictModels: boolean
-  allowedModelsCount: number
-  autoCheckModels: boolean
-  supportsAutoCheck: boolean
-  lastCheckedAt: number | null
-  lastError: string | null
-  modelCount: number
-  missingAllowedModels: string[]
-  newModelIds: string[]
-}
-
-export interface CliModelsSummary {
-  clis: CliModelStatusSummary[]
-  totalMissingAllowedCount: number
-  totalNewModelsCount: number
-  missingCliIds: string[]
-  newModelCliIds: string[]
-  firstAffectedCliId: string | null
-  hasAlerts: boolean
-}
-
-export interface RefreshCliModelsResult {
-  ok: boolean
-  cliId: string
-  entry: CliModelCacheEntry | null
-  diff: CliModelDiff
-  error: string | null
 }
 
 export interface ModelUpdateCheckerDeps {

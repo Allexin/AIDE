@@ -292,6 +292,13 @@ interface EditorAPI {
   getActivatedTools: () => Promise<string[]>
   getDefaultToolId: () => Promise<string | null>
 
+  // CLI models
+  getCliModelsSummary: () => Promise<import('../../shared/cliModelsTypes').CliModelsSummary>
+  onCliModelsStatusChanged: (
+    cb: (summary: import('../../shared/cliModelsTypes').CliModelsSummary) => void
+  ) => () => void
+  openCliModelsSettings: (cliId?: string) => Promise<void>
+
   // Accounts
   getAccountCurrentInfo: (toolId: string) => Promise<{ label: string; saved: boolean } | null>
   getUsageInfo: (toolId: string) => Promise<{ summary: string; tooltip: string; level: 'normal' | 'warn' | 'critical'; fetchedAt: number; hasLimit?: boolean } | null>
@@ -612,6 +619,19 @@ interface SettingsAPI {
   saveWorkInstruction: (override: string | null) => Promise<void>
   getToolSettings: () => Promise<Array<{ toolId: string; name: string; fields: SettingsField[]; values: Record<string, unknown> }>>
   updateToolSettings: (toolId: string, values: Record<string, unknown>) => Promise<void>
+  getCliModelsState: () => Promise<import('../../shared/cliModelsTypes').CliModelsState>
+  updateCliModelSharing: (
+    toolId: string,
+    patch: Partial<import('../../shared/cliModelsTypes').CliModelSharingConfig>
+  ) => Promise<import('../../shared/cliModelsTypes').CliModelsState>
+  refreshCliModels: (toolId: string) => Promise<{
+    result: import('../../shared/cliModelsTypes').RefreshCliModelsResult
+    state: import('../../shared/cliModelsTypes').CliModelsState
+  }>
+  markCliModelsSeen: (toolId: string) => Promise<import('../../shared/cliModelsTypes').CliModelsState>
+  onCliModelsStatusChanged: (
+    cb: (summary: import('../../shared/cliModelsTypes').CliModelsSummary) => void
+  ) => () => void
   getAccountTools: () => Promise<Array<{ id: string; name: string; hasAccountSystem: boolean; hasLoginIdentifier: boolean; unsupportedReason: string | null }>>
   getLoginIdentifier: (toolId: string) => Promise<string | null>
   resizeWindow: (height: number) => void
@@ -646,7 +666,7 @@ interface SettingsAPI {
   onNavigate: (
     cb: (target: {
       tab?: 'general' | 'features' | 'cli' | 'remote'
-      section?: 'project-environment'
+      section?: string
     }) => void
   ) => () => void
 }

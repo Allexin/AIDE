@@ -437,7 +437,8 @@ export class SubagentService {
     if (!allowed.allowed) {
       throw new ToolIsolationError(allowed.reason)
     }
-    const modelAllowed = this.checkModelAllowed?.(options.cli, options.model)
+    const model = options.model?.trim() || undefined
+    const modelAllowed = this.checkModelAllowed?.(options.cli, model)
     if (modelAllowed && !modelAllowed.allowed) {
       throw new Error(modelAllowed.reason)
     }
@@ -451,7 +452,7 @@ export class SubagentService {
       }
     }
     const agent: Subagent = {
-      id: randomUUID(), owner, cli: options.cli, model: options.model,
+      id: randomUUID(), owner, cli: options.cli, model,
       permissions: options.permissions ?? 'read-only', timeoutMs: options.timeoutMs,
       state: 'running', startedAt: Date.now(), notified: false, listeners: new Set()
     }

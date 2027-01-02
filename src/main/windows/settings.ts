@@ -6,7 +6,7 @@ import { appIconPath } from '../platform'
 
 export interface SettingsNavigationTarget {
   tab?: 'general' | 'features' | 'cli' | 'remote'
-  section?: 'project-environment'
+  section?: string
 }
 
 const settingsWindows = new Map<BrowserWindow | null, BrowserWindow>()
