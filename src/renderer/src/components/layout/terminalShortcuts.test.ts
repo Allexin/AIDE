@@ -156,13 +156,13 @@ describe('classifyTerminalShortcut', () => {
     const latinCtrlV = makeEvent({ ctrlKey: true, code: 'KeyV', key: 'v', keyCode: 86 })
     const cyrillicCtrlV = makeEvent({ ctrlKey: true, code: 'KeyV', key: 'м', keyCode: 86 })
 
-    it('triggers paste-or-image when unlocked on Latin and non-Latin layouts', () => {
+    it('triggers unified paste when unlocked on Latin and non-Latin layouts', () => {
       for (const ev of [latinCtrlV, cyrillicCtrlV]) {
         for (const isPlainShell of [false, true]) {
           expect(
             classifyTerminalShortcut(ev, makeCtx({ isPlainShell, isLocked: false }))
           ).toEqual({
-            action: 'paste-or-image',
+            action: 'paste',
             allowXterm: false,
             preventDefault: true
           })
@@ -184,34 +184,38 @@ describe('classifyTerminalShortcut', () => {
   })
 
   describe('Shift+Insert and Ctrl+Shift+V', () => {
-    const pasteTextEvents: TerminalKeyEventLike[] = [
+    const pasteAliasEvents: TerminalKeyEventLike[] = [
       makeEvent({ shiftKey: true, code: 'Insert', key: 'Insert', keyCode: 45 }),
       makeEvent({ shiftKey: true, code: 'Numpad0', key: 'Insert', keyCode: 45 }),
       makeEvent({ ctrlKey: true, shiftKey: true, code: 'KeyV', key: 'V', keyCode: 86 }),
       makeEvent({ ctrlKey: true, shiftKey: true, code: 'KeyV', key: 'М', keyCode: 86 })
     ]
 
-    it('triggers paste-text when unlocked', () => {
-      for (const ev of pasteTextEvents) {
-        expect(
-          classifyTerminalShortcut(ev, makeCtx({ isLocked: false }))
-        ).toEqual({
-          action: 'paste-text',
-          allowXterm: false,
-          preventDefault: true
-        })
+    it('triggers unified paste when unlocked in AI CLI and plain-shell tabs', () => {
+      for (const ev of pasteAliasEvents) {
+        for (const isPlainShell of [false, true]) {
+          expect(
+            classifyTerminalShortcut(ev, makeCtx({ isPlainShell, isLocked: false }))
+          ).toEqual({
+            action: 'paste',
+            allowXterm: false,
+            preventDefault: true
+          })
+        }
       }
     })
 
     it('suppresses when locked', () => {
-      for (const ev of pasteTextEvents) {
-        expect(
-          classifyTerminalShortcut(ev, makeCtx({ isLocked: true }))
-        ).toEqual({
-          action: 'suppress',
-          allowXterm: false,
-          preventDefault: true
-        })
+      for (const ev of pasteAliasEvents) {
+        for (const isPlainShell of [false, true]) {
+          expect(
+            classifyTerminalShortcut(ev, makeCtx({ isPlainShell, isLocked: true }))
+          ).toEqual({
+            action: 'suppress',
+            allowXterm: false,
+            preventDefault: true
+          })
+        }
       }
     })
   })

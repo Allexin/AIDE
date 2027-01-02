@@ -11,8 +11,8 @@ Make AIDE's integrated terminal feel intuitive to non-console users while protec
 - **REQ-1 (AI CLI `Ctrl+C` copy & exit protection):** In AI CLI tabs (`toolId !== 'plain-shell'`), `Ctrl+C` copies the current selection to the clipboard and clears the selection when text is selected; when nothing is selected, `Ctrl+C` is suppressed (does NOT send `\x03` to the PTY, preventing accidental exit to PowerShell/bash).
 - **REQ-2 (`plain-shell` `Ctrl+C` behavior):** In `plain-shell` tabs (`toolId === 'plain-shell'`), `Ctrl+C` copies and clears selection when text is selected, and forwards `\x03` (SIGINT) to the PTY when nothing is selected.
 - **REQ-3 (`Ctrl+Break` interrupt):** Pressing `Ctrl+Break` in any unlocked terminal tab (both AI CLI and `plain-shell`) explicitly writes `\x03` to the PTY as an intentional interrupt shortcut.
-- **REQ-4 (`Ctrl+V` text paste + image paste fallback):** Pressing `Ctrl+V` in an unlocked terminal tab pastes plain text via `terminal.paste(text)` when the clipboard contains non-empty text. When clipboard text is empty and the clipboard contains an image, in AI CLI tabs `Ctrl+V` forwards `\x16` to the PTY so CLIs (such as Claude Code) can read the clipboard image directly from the OS.
-- **REQ-5 (Classic & Linux clipboard aliases + keyboard layout independence):** `Ctrl+Insert` and `Ctrl+Shift+C` copy selection; `Shift+Insert` and `Ctrl+Shift+V` paste text. All letter shortcuts (`Ctrl+C`, `Ctrl+V`, `Ctrl+Shift+C`, `Ctrl+Shift+V`) match physical key codes (`e.code === 'KeyC'` / `'KeyV'`) so they work identically on non-Latin keyboard layouts (e.g., Russian).
+- **REQ-4 (Unified paste + per-CLI clipboard image paste):** Pressing `Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V`, or right-clicking without a selection in an unlocked terminal tab pastes plain text via `terminal.paste(text)` when the clipboard contains non-empty text. When clipboard text is empty and the clipboard contains an image, in AI CLI tabs (`toolId !== 'plain-shell'`) AIDE sends the active CLI's platform-appropriate image-paste trigger sequence (`CliTool.imagePasteSequence?()`, defaulting to `\x16` / `Ctrl+V`; on `win32`, `claude-code` and `qwen-code` use `\x1bv` / `Alt+V`) via a dedicated main-process `terminal:paste-image` IPC handler so each CLI reads the clipboard image natively from the OS.
+- **REQ-5 (Classic & Linux clipboard aliases + keyboard layout independence):** `Ctrl+Insert` and `Ctrl+Shift+C` copy selection; `Ctrl+V`, `Shift+Insert`, and `Ctrl+Shift+V` trigger the unified `paste` action (text or clipboard image). All letter shortcuts (`Ctrl+C`, `Ctrl+V`, `Ctrl+Shift+C`, `Ctrl+Shift+V`) match physical key codes (`e.code === 'KeyC'` / `'KeyV'`) so they work identically on non-Latin keyboard layouts (e.g., Russian).
 - **REQ-6 (Remote lock safety):** When a terminal tab is remotely locked (`isLocked === true`), copy shortcuts (`Ctrl+C`, `Ctrl+Insert`, `Ctrl+Shift+C`, right-click with selection) remain allowed, while all input-mutating actions (`Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V`, `Ctrl+Break`, right-click paste) are blocked.
 - **REQ-7 (Global editor & terminal base font sizes):** Settings → General exposes `Editor` font size (`editor.fontSize`, px, default `14`, clamped `8..32`) and `Terminal` base font size (`terminal.fontSize`, px, default `14`, clamped `8..32`), removing the hardcoded `fontSize: 14` from `TerminalPanel.tsx`.
 - **REQ-8 (Per-CLI terminal font scale & live updates):** Settings → CLI Settings exposes a common `Terminal font scale (%)` field for every activated CLI (default `100`, clamped `50..200`, step `5`), displaying the computed pixel size. Effective terminal font size is `clamp(Math.round(terminal.fontSize * scalePercent / 100), 8, 40)`. `plain-shell` uses `100%` of `terminal.fontSize`. Saving Settings updates all open Monaco editors and mounted xterm tabs live (including `fitAddon.fit()` + `terminalResize`) without restarting sessions.
@@ -47,28 +47,38 @@ Rules (evaluated on `keydown`; for handled shortcuts, return `false` for `keypre
 | `Ctrl+Insert` | `!hasSelection` | `suppress` | `false` |
 | `Ctrl+Shift+C` (`ctrl && shift && !alt && !meta && code === 'KeyC'`) | `hasSelection` | `copy` | `false` |
 | `Ctrl+Shift+C` | `!hasSelection` | `suppress` | `false` |
-| `Ctrl+V` (`ctrl && !shift && !alt && !meta && code === 'KeyV'`) | `!isLocked` | `paste-or-image` | `false` |
+| `Ctrl+V` (`ctrl && !shift && !alt && !meta && code === 'KeyV'`) | `!isLocked` | `paste` | `false` |
 | `Ctrl+V` | `isLocked` | `suppress` | `false` |
-| `Shift+Insert` (`!ctrl && shift && !alt && !meta && (code === 'Insert' \|\| key === 'Insert')`) | `!isLocked` | `paste-text` | `false` |
+| `Shift+Insert` (`!ctrl && shift && !alt && !meta && (code === 'Insert' \|\| key === 'Insert')`) | `!isLocked` | `paste` | `false` |
 | `Shift+Insert` | `isLocked` | `suppress` | `false` |
-| `Ctrl+Shift+V` (`ctrl && shift && !alt && !meta && code === 'KeyV'`) | `!isLocked` | `paste-text` | `false` |
+| `Ctrl+Shift+V` (`ctrl && shift && !alt && !meta && code === 'KeyV'`) | `!isLocked` | `paste` | `false` |
 | `Ctrl+Shift+V` | `isLocked` | `suppress` | `false` |
 | `Ctrl+Break` (`ctrl && !shift && !alt && !meta && (key === 'Cancel' \|\| keyCode === 3 \|\| code === 'Pause')`) | `!isLocked` | `send-interrupt` (`\x03`) | `false` |
 | `Ctrl+Break` | `isLocked` | `suppress` | `false` |
 
 ### 1.2 Preventing Double Paste & Handling Clipboard Images
 
-- **Preventing double paste:** When `Shift+Insert` or `Ctrl+V` is handled by `attachCustomKeyEventHandler`, call `e.preventDefault()` on `keydown` AND return `false` so Chromium does not also fire a native `paste` event into xterm's hidden `<textarea>`.
-- **Synchronous/reliable clipboard inspection for `paste-or-image`:** Expose a minimal clipboard read method on `window.editorApi` (in `src/preload/editor.ts` & `src/renderer/src/env.d.ts`, backed by Electron's `clipboard` module or IPC `terminal:read-clipboard`):
-  - Returns `{ text: string; hasImage: boolean }` (using `clipboard.readText()` and `!clipboard.readImage().isEmpty()`).
-  - For `paste-or-image` (`Ctrl+V`):
+- **Preventing double paste:** When `Ctrl+V`, `Shift+Insert`, or `Ctrl+Shift+V` is handled by `attachCustomKeyEventHandler`, call `e.preventDefault()` on `keydown` AND return `false` so Chromium does not also fire a native `paste` event into xterm's hidden `<textarea>`.
+- **Synchronous clipboard inspection & per-CLI image paste trigger:**
+  - Expose `terminalReadClipboard()` on `window.editorApi` (in `src/preload/editor.ts` & `src/renderer/src/env.d.ts`, backed by Electron's `clipboard` module) returning `{ text: string; hasImage: boolean }`.
+  - Add optional `imagePasteSequence?(platform?: NodeJS.Platform): string | null` on `CliTool` (`src/main/pty/cliTools/types.ts`) plus a pure helper `resolveImagePasteSequence(tool, platform?)` (default `'\x16'` when omitted; `null` disables image paste):
+    - `plainShellTool`: returns `null`.
+    - `claudeCodeTool`: returns `platform === 'win32' ? '\x1bv' : '\x16'` (`Alt+V` on native Windows where Claude Code binds `chat:imagePaste` to `Alt+V`; `Ctrl+V` elsewhere).
+    - `qwenCodeTool`: returns `platform === 'win32' ? '\x1bv' : '\x16'` (`Alt+V` on native Windows where Qwen Code's default Ink UI binds `pasteClipboardImage` to `meta+v`/`command+v`; `Ctrl+V` elsewhere).
+    - `antigravityTool`, `codexTool`, `openCodeTool`, `cursorAgentTool`, `devinTool`: omit `imagePasteSequence` and use the default `'\x16'`.
+  - Expose `terminalPasteImage: (tabId: string) => void` on `window.editorApi` (`src/preload/editor.ts` interface & object literal + `src/renderer/src/env.d.ts`) sending IPC `terminal:paste-image`.
+  - In `src/main/ipc/index.ts`, handle `terminal:paste-image`:
+    - Ignore invalid `tabId`, missing window/PTY, or remotely locked tabs (`remoteServer?.isTabLocked?.(tabId)`).
+    - Resolve the tab's `CliTool` via `pty.getTabTool(tabId)`.
+    - If `!tool || tool.id === 'plain-shell'`, do nothing.
+    - Compute `seq = resolveImagePasteSequence(tool)`. If `seq` is non-empty, write it to the PTY using the same input path as `terminal:write` (`pty.write(tabId, seq)`, `orchestrators.userInput(tabId, seq)`, `tabActivity.input(tabId, seq)`).
+  - In `TerminalTab`, share one `pasteFromClipboard()` helper used by `paste` (`Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V`) and right-click paste (`handleContextMenu` when `!isLockedRef.current` and `!terminal.hasSelection()`):
     - If `text.length > 0`: call `terminal.paste(text)`.
-    - Else if `hasImage && !isPlainShell`: write `'\x16'` via `window.editorApi.terminalWrite(tabId, '\x16')` so AI CLIs (like Claude Code) fetch the clipboard image natively.
+    - Else if `hasImage && toolIdRef.current !== 'plain-shell'`: call `window.editorApi.terminalPasteImage(tabId)`.
     - Else: no-op.
-  - For `paste-text` (`Shift+Insert`, `Ctrl+Shift+V`): if `text.length > 0`, call `terminal.paste(text)`.
 - **Right-click (`handleContextMenu`) alignment:**
   - If `terminal.hasSelection()`: copy and clear selection (allowed even when `isLocked`).
-  - Else: if `isLockedRef.current`, do nothing; otherwise read clipboard text and call `terminal.paste(text)`.
+  - Else: if `isLockedRef.current`, do nothing; otherwise call `pasteFromClipboard()`.
 - **Ctrl-hover link selection cleanup:** When `copy` runs, also clear `ctrlHoverRef.current` active state and `xterm-cursor-pointer` class (matching `handleContextMenu`).
 - **Wiring `toolId` into `TerminalTab`:** Pass `toolId={tab.toolId}` into `<TerminalTab>` in `TerminalPanel.tsx` and keep a `toolIdRef` (or prop) for the key handler.
 
@@ -77,7 +87,9 @@ Rules (evaluated on `keydown`; for handled shortcuts, return `false` for `keypre
 Add `src/renderer/src/components/layout/terminalShortcuts.test.ts` covering:
 - `Ctrl+C` with/without selection in AI CLI vs `plain-shell` vs locked tab.
 - `Ctrl+Break` (`Cancel`, `keyCode: 3`, `code: 'Pause'`) in AI CLI, `plain-shell`, and locked tab.
-- `Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V`, `Ctrl+Insert`, `Ctrl+Shift+C` on both Latin (`key: 'c'`) and non-Latin (`key: 'с'`, `code: 'KeyC'`) layouts, unlocked and locked.
+- `Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V` all resolving to unified `paste` when unlocked (both AI CLI and `plain-shell`) and `suppress` when locked, on both Latin (`key: 'v'`) and non-Latin (`key: 'м'`, `code: 'KeyV'`) layouts, plus `Ctrl+Insert` and `Ctrl+Shift+C`.
+- Per-CLI `imagePasteSequence` / `resolveImagePasteSequence` unit tests covering `claude-code` (`win32` → `'\x1bv'`, `linux`/`darwin` → `'\x16'`), `qwen-code` (`win32` → `'\x1bv'`, `linux`/`darwin` → `'\x16'`), `plain-shell` (`null`), and default `'\x16'` for all other registered AI CLIs (`antigravity`, `codex`, `opencode`, `cursor-agent`, `devin`).
+- `terminal:paste-image` IPC behavior unit tests (writes resolved sequence and records user input/activity; skips `plain-shell`, unknown tab, and remotely locked tabs).
 - Non-matching keys (`Ctrl+A`, `Esc`, plain `c`, `Insert` without modifiers) returning `passthrough` (`true`).
 
 ---

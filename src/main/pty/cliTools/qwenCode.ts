@@ -298,6 +298,10 @@ export const qwenCodeTool: CliTool = {
     return `qwen --resume ${sessionId}`
   },
 
+  imagePasteSequence(targetPlatform: NodeJS.Platform = process.platform): string {
+    return targetPlatform === 'win32' ? '\x1bv' : '\x16'
+  },
+
   checkStartupHealth(accumulated: string): 'ok' | 'dead' | 'pending' {
     if (
       accumulated.includes('command not found') ||

@@ -252,6 +252,7 @@ interface EditorAPI {
   terminalCreateNew: (toolId?: string) => Promise<SessionTabInfo | null>
   terminalResumeSession: (sessionId: string, toolId?: string) => Promise<SessionTabInfo | null>
   terminalWrite: (tabId: string, data: string) => void
+  terminalPasteImage: (tabId: string) => void
   terminalResize: (tabId: string, cols: number, rows: number) => void
   terminalCloseTab: (tabId: string) => void
   terminalOpenLink: (target: string) => Promise<OpenTerminalLinkResult>

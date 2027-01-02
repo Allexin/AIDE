@@ -181,6 +181,17 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
   useEffect(() => { focusedPanelRef.current = focusedPanel }, [focusedPanel])
   useEffect(() => { swapPanelsOnFocusRef.current = swapPanelsOnFocus }, [swapPanelsOnFocus])
 
+  const pasteFromClipboard = useCallback((): void => {
+    const terminal = terminalRef.current
+    if (!terminal) return
+    const { text, hasImage } = window.editorApi.terminalReadClipboard()
+    if (text.length > 0) {
+      terminal.paste(text)
+    } else if (hasImage && toolIdRef.current !== 'plain-shell') {
+      window.editorApi.terminalPasteImage(tabId)
+    }
+  }, [tabId])
+
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
@@ -373,22 +384,9 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
         case 'copy':
           copyTerminalSelection()
           break
-        case 'paste-or-image': {
-          const { text, hasImage } = window.editorApi.terminalReadClipboard()
-          if (text.length > 0) {
-            terminal.paste(text)
-          } else if (hasImage && !isPlainShell) {
-            window.editorApi.terminalWrite(tabId, '\x16')
-          }
+        case 'paste':
+          pasteFromClipboard()
           break
-        }
-        case 'paste-text': {
-          const { text } = window.editorApi.terminalReadClipboard()
-          if (text.length > 0) {
-            terminal.paste(text)
-          }
-          break
-        }
         case 'send-interrupt':
           window.editorApi.terminalWrite(tabId, '\x03')
           break
@@ -557,8 +555,7 @@ function TerminalTab({ tabId, toolId, isActive, isLocked, onMount, onUnmount, on
       terminal.element?.classList.remove('xterm-cursor-pointer')
     } else {
       if (isLockedRef.current) return
-      const { text } = window.editorApi.terminalReadClipboard()
-      if (text.length > 0) terminal.paste(text)
+      pasteFromClipboard()
     }
   }
 

@@ -67,6 +67,7 @@ import { searchProjectFileIndex } from '../filetree/fileIndex'
 import { startNativeDrag } from '../filetree/nativeDrag'
 import { ptyRegistry, pickerEditorMap, offerRestartAfterAccountChange } from '../pty/registry'
 import { assertToolAllowedInProject, getRegisteredTools, getToolById, getDefaultTool, orderToolsWithDefault } from '../pty/cliTools/registry'
+import { resolveImagePasteSequence } from '../pty/cliTools/types'
 import {
   accountScopeFromIsolation,
   closeProjectAccountStorage,
@@ -628,13 +629,35 @@ export function setupIpcHandlers(openProjects: Map<string, BrowserWindow>, remot
     return ptyMgr.resumeSessionTab(sessionId, toolId, getActivatedTools())
   })
 
+  const writeTerminalUserInput = (
+    ptyMgr: { write: (tabId: string, data: string) => void } | undefined,
+    tabId: string,
+    data: string
+  ): void => {
+    ptyMgr?.write(tabId, data)
+    orchestrators.userInput(tabId, data)
+    tabActivity.input(tabId, data)
+  }
+
   // ── Terminal: write data to PTY (fire-and-forget) ─────────────────────────────
   ipcMain.on('terminal:write', (event, tabId: string, data: string) => {
     const senderWin = BrowserWindow.fromWebContents(event.sender)
     if (!senderWin) return
-    ptyRegistry.get(senderWin)?.write(tabId, data)
-    orchestrators.userInput(tabId, data)
-    tabActivity.input(tabId, data)
+    writeTerminalUserInput(ptyRegistry.get(senderWin), tabId, data)
+  })
+
+  // ── Terminal: paste clipboard image into active AI CLI (fire-and-forget) ─────
+  ipcMain.on('terminal:paste-image', (event, tabId: unknown) => {
+    if (typeof tabId !== 'string' || tabId.length === 0) return
+    const senderWin = BrowserWindow.fromWebContents(event.sender)
+    if (!senderWin) return
+    if (remoteServer?.isTabLocked?.(tabId)) return
+    const ptyMgr = ptyRegistry.get(senderWin)
+    if (!ptyMgr) return
+    const tool = ptyMgr.getTabTool(tabId)
+    const seq = resolveImagePasteSequence(tool)
+    if (!seq) return
+    writeTerminalUserInput(ptyMgr, tabId, seq)
   })
 
   // ── Terminal: resize PTY (fire-and-forget) ────────────────────────────────────

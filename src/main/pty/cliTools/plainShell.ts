@@ -27,5 +27,9 @@ export const plainShellTool: CliTool = {
 
   hasAccountSystem(): boolean {
     return false
+  },
+
+  imagePasteSequence(): null {
+    return null
   }
 }

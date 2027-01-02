@@ -363,6 +363,10 @@ export const claudeCodeTool: CliTool = {
     return '\r'
   },
 
+  imagePasteSequence(platform: NodeJS.Platform = process.platform): string {
+    return platform === 'win32' ? '\x1bv' : '\x16'
+  },
+
   onHookEvent(binding: HookBinding): void {
     const payload = binding.payload
     if (!payload) return

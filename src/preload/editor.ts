@@ -159,6 +159,7 @@ export interface EditorAPI {
   terminalCreateNew: (toolId?: string) => Promise<SessionTabInfo | null>
   terminalResumeSession: (sessionId: string, toolId?: string) => Promise<SessionTabInfo | null>
   terminalWrite: (tabId: string, data: string) => void
+  terminalPasteImage: (tabId: string) => void
   terminalResize: (tabId: string, cols: number, rows: number) => void
   terminalCloseTab: (tabId: string) => void
   terminalOpenLink: (target: string) => Promise<OpenTerminalLinkResult>
@@ -440,6 +441,7 @@ const editorApi: EditorAPI = {
   terminalCreateNew: (toolId?: string) => ipcRenderer.invoke('terminal:create-new', toolId),
   terminalResumeSession: (sessionId, toolId?) => ipcRenderer.invoke('terminal:resume-session', sessionId, toolId),
   terminalWrite: (tabId, data) => ipcRenderer.send('terminal:write', tabId, data),
+  terminalPasteImage: (tabId) => ipcRenderer.send('terminal:paste-image', tabId),
   terminalResize: (tabId, cols, rows) => ipcRenderer.send('terminal:resize', tabId, cols, rows),
   terminalCloseTab: (tabId) => ipcRenderer.send('terminal:close-tab', tabId),
   terminalOpenLink: (target) => ipcRenderer.invoke('terminal:open-link', target),

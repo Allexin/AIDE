@@ -138,6 +138,11 @@ export interface CliTool {
   /** Terminal sequence used to submit an interactive command in the CLI's active keyboard mode. */
   interactiveSubmitSequence?(): string
 
+  /** Terminal key sequence that triggers this CLI's native clipboard image paste,
+   *  or null if the tool does not support clipboard image paste.
+   *  Omitted defaults to '\x16' (Ctrl+V). */
+  imagePasteSequence?(platform?: NodeJS.Platform): string | null
+
   /** Delay (ms) between a bracketed paste rendering and sending interactiveSubmitSequence().
    *  Needed for CLIs whose TUI treats an Enter arriving inside a paste-burst window as a newline
    *  (e.g. Codex on Windows ConPTY). See docs/timers.md. */
@@ -418,4 +423,16 @@ export interface UsageInfo {
   fetchedAt: number
   /** When false, there is no usage limit — callers should not color-code based on level. */
   hasLimit?: boolean
+}
+
+export const DEFAULT_IMAGE_PASTE_SEQUENCE = '\x16'
+
+/** Resolve the terminal sequence used to trigger clipboard image paste for a CLI tool.
+ *  Returns null for missing tools, plain-shell, or tools whose imagePasteSequence returns null. */
+export function resolveImagePasteSequence(
+  tool: Pick<CliTool, 'id' | 'imagePasteSequence'> | null | undefined,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (!tool || tool.id === 'plain-shell') return null
+  return tool.imagePasteSequence ? tool.imagePasteSequence(platform) : DEFAULT_IMAGE_PASTE_SEQUENCE
 }

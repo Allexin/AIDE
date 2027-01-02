@@ -74,8 +74,7 @@ export interface TerminalShortcutContext {
 
 export type TerminalShortcutAction =
   | 'copy'
-  | 'paste-or-image'
-  | 'paste-text'
+  | 'paste'
   | 'send-interrupt'
   | 'suppress'
   | 'passthrough'
@@ -147,19 +146,19 @@ export function classifyTerminalShortcut(
     return handledOnKeyDown(type, context.hasSelection ? 'copy' : 'suppress')
   }
 
-  // Ctrl+V: paste text or fall back to \x16 for clipboard images in AI CLIs (unless locked).
+  // Ctrl+V: unified paste (text or clipboard image in AI CLIs) unless locked.
   if (ctrl && !shift && code === 'KeyV') {
-    return handledOnKeyDown(type, context.isLocked ? 'suppress' : 'paste-or-image')
+    return handledOnKeyDown(type, context.isLocked ? 'suppress' : 'paste')
   }
 
-  // Shift+Insert: paste text (unless locked).
+  // Shift+Insert: unified paste (text or clipboard image in AI CLIs) unless locked.
   if (!ctrl && shift && isInsert) {
-    return handledOnKeyDown(type, context.isLocked ? 'suppress' : 'paste-text')
+    return handledOnKeyDown(type, context.isLocked ? 'suppress' : 'paste')
   }
 
-  // Ctrl+Shift+V: paste text (unless locked).
+  // Ctrl+Shift+V: unified paste (text or clipboard image in AI CLIs) unless locked.
   if (ctrl && shift && code === 'KeyV') {
-    return handledOnKeyDown(type, context.isLocked ? 'suppress' : 'paste-text')
+    return handledOnKeyDown(type, context.isLocked ? 'suppress' : 'paste')
   }
 
   // Ctrl+Break: explicit \x03 interrupt in any unlocked terminal tab.
