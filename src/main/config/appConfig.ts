@@ -113,6 +113,48 @@ export interface RemoteConfig {
   buttonRows: RemoteButtonRow[]
 }
 
+export interface CliModelSharingConfig {
+  restrictModels: boolean
+  allowedModels: string[]
+  autoCheckModels: boolean
+}
+
+export function sanitizeCliModelSharingConfig(
+  input: Partial<CliModelSharingConfig> | null | undefined
+): CliModelSharingConfig {
+  const restrictModels = typeof input?.restrictModels === 'boolean' ? input.restrictModels : false
+  const autoCheckModels = typeof input?.autoCheckModels === 'boolean' ? input.autoCheckModels : false
+  const allowedModels: string[] = []
+  if (Array.isArray(input?.allowedModels)) {
+    const seen = new Set<string>()
+    for (const entry of input.allowedModels) {
+      if (typeof entry !== 'string') continue
+      const trimmed = entry.trim()
+      if (!trimmed || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      allowedModels.push(trimmed)
+    }
+  }
+  return { restrictModels, allowedModels, autoCheckModels }
+}
+
+function sanitizeCliModelsMap(
+  input: unknown
+): Record<string, CliModelSharingConfig> | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return undefined
+  }
+  const result: Record<string, CliModelSharingConfig> = {}
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    const toolId = key.trim()
+    if (!toolId) continue
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      result[toolId] = sanitizeCliModelSharingConfig(value as Partial<CliModelSharingConfig>)
+    }
+  }
+  return result
+}
+
 export interface AppConfig {
   editor: EditorConfig
   terminal: TerminalConfig
@@ -129,6 +171,8 @@ export interface AppConfig {
   /** The global layer of the feature switches (src/shared/features.ts); a missing key leaves the built-in default. */
   features: FeatureLayer
   toolConfigs: Record<string, Record<string, unknown>>
+  /** Per-CLI shared model allowlist and auto-check settings (docs/cli-model-allowlist-spec.md). */
+  cliModels?: Record<string, CliModelSharingConfig>
 }
 
 const DEFAULTS: AppConfig = {
@@ -225,6 +269,7 @@ export function initAppConfig(): void {
     try {
       const raw = readFileSync(configPath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<AppConfig>
+      const sanitizedCliModels = sanitizeCliModelsMap(parsed.cliModels)
       config = {
         ...DEFAULTS,
         ...parsed,
@@ -256,6 +301,11 @@ export function initAppConfig(): void {
             completeAndWait: parsed.toolbar?.sounds?.completeAndWait ?? DEFAULTS.toolbar.sounds.completeAndWait
           }
         }
+      }
+      if (sanitizedCliModels !== undefined) {
+        config.cliModels = sanitizedCliModels
+      } else {
+        delete config.cliModels
       }
     } catch {
       config = structuredClone(DEFAULTS)
@@ -295,7 +345,18 @@ export function updateAppConfig(partial: Partial<AppConfig>): void {
       fontSize: sanitizeFontSize(partial.terminal.fontSize, DEFAULT_TERMINAL_FONT_SIZE)
     }
   }
+  if ('cliModels' in partial) {
+    const sanitized = sanitizeCliModelsMap(partial.cliModels)
+    if (sanitized !== undefined) {
+      next.cliModels = sanitized
+    } else {
+      delete next.cliModels
+    }
+  }
   config = { ...config, ...next }
+  if ('cliModels' in partial && next.cliModels === undefined) {
+    delete config.cliModels
+  }
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
 }
 
@@ -306,5 +367,36 @@ export function getToolConfig(toolId: string): Record<string, unknown> {
 export function updateToolConfig(toolId: string, values: Record<string, unknown>): void {
   config.toolConfigs = { ...config.toolConfigs, [toolId]: values }
   writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
+}
+
+export function getCliModelSharingConfig(toolId: string): CliModelSharingConfig {
+  const existing = config.cliModels?.[toolId]
+  const sanitized = sanitizeCliModelSharingConfig(existing)
+  return {
+    ...sanitized,
+    allowedModels: [...sanitized.allowedModels]
+  }
+}
+
+export function updateCliModelSharingConfig(
+  toolId: string,
+  patch: Partial<CliModelSharingConfig>
+): CliModelSharingConfig {
+  const current = getCliModelSharingConfig(toolId)
+  const merged = sanitizeCliModelSharingConfig({
+    ...current,
+    ...patch
+  })
+  config.cliModels = {
+    ...(config.cliModels ?? {}),
+    [toolId]: merged
+  }
+  if (configPath) {
+    writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
+  }
+  return {
+    ...merged,
+    allowedModels: [...merged.allowedModels]
+  }
 }
 

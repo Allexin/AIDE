@@ -15,10 +15,13 @@ import {
   DEFAULT_SKILLS_STALE_DAYS,
   MAX_SKILLS_STALE_DAYS,
   getAppConfig,
+  getCliModelSharingConfig,
   getTerminalFontConfig,
   initAppConfig,
+  sanitizeCliModelSharingConfig,
   sanitizeSkillsConfig,
   updateAppConfig,
+  updateCliModelSharingConfig,
   updateToolConfig
 } from './appConfig'
 import { CLI_FONT_SCALE_KEY } from '../../shared/terminalFont'
@@ -158,5 +161,171 @@ describe('AppConfig editor and terminal font size configuration', () => {
     })
     expect(getAppConfig().editor.fontSize).toBe(14)
     expect(getAppConfig().terminal).toEqual({ fontSize: 32 })
+  })
+})
+
+describe('AppConfig cliModels sharing configuration', () => {
+  it('sanitizes CliModelSharingConfig inputs cleanly', () => {
+    expect(sanitizeCliModelSharingConfig(undefined)).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+    expect(sanitizeCliModelSharingConfig(null)).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+    expect(
+      sanitizeCliModelSharingConfig({
+        restrictModels: 'yes' as unknown as boolean,
+        autoCheckModels: 1 as unknown as boolean,
+        allowedModels: ['  gpt-5  ', '', '  ', 'gpt-5', 42 as unknown as string, 'o3']
+      })
+    ).toEqual({
+      restrictModels: false,
+      allowedModels: ['gpt-5', 'o3'],
+      autoCheckModels: false
+    })
+    expect(
+      sanitizeCliModelSharingConfig({
+        restrictModels: true,
+        allowedModels: ['opencode/hy4-flash-free'],
+        autoCheckModels: true
+      })
+    ).toEqual({
+      restrictModels: true,
+      allowedModels: ['opencode/hy4-flash-free'],
+      autoCheckModels: true
+    })
+  })
+
+  it('preserves backwards compatibility with existing aide-config.json without cliModels and tolerates malformed cliModels', async () => {
+    const fs = await import('fs')
+    fs.mkdirSync(userDataState.dir, { recursive: true })
+
+    // Existing config file with no cliModels key
+    writeFileSync(
+      join(userDataState.dir, 'aide-config.json'),
+      JSON.stringify({ editor: { fontSize: 15 } }),
+      'utf8'
+    )
+    initAppConfig()
+    expect(getAppConfig().editor.fontSize).toBe(15)
+    expect(getAppConfig().cliModels).toBeUndefined()
+    expect(getCliModelSharingConfig('codex')).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+
+    // Malformed cliModels values in aide-config.json
+    writeFileSync(
+      join(userDataState.dir, 'aide-config.json'),
+      JSON.stringify({ cliModels: ['bad'] }),
+      'utf8'
+    )
+    initAppConfig()
+    expect(getAppConfig().cliModels).toBeUndefined()
+    expect(getCliModelSharingConfig('codex')).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+
+    // Partially malformed per-CLI entry
+    writeFileSync(
+      join(userDataState.dir, 'aide-config.json'),
+      JSON.stringify({
+        cliModels: {
+          codex: { restrictModels: true, allowedModels: ['gpt-5', 'gpt-5', '  '], autoCheckModels: 'nope' },
+          broken: 'invalid'
+        }
+      }),
+      'utf8'
+    )
+    initAppConfig()
+    expect(getCliModelSharingConfig('codex')).toEqual({
+      restrictModels: true,
+      allowedModels: ['gpt-5'],
+      autoCheckModels: false
+    })
+    expect(getCliModelSharingConfig('broken')).toEqual({
+      restrictModels: false,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+  })
+
+  it('persists partial updates via updateCliModelSharingConfig and returns defensive copies', async () => {
+    const fs = await import('fs')
+    fs.mkdirSync(userDataState.dir, { recursive: true })
+    initAppConfig()
+
+    const first = updateCliModelSharingConfig('open-code', {
+      restrictModels: true,
+      allowedModels: ['opencode/hy4-flash-free', '  anthropic/claude-opus-4-5  ']
+    })
+    expect(first).toEqual({
+      restrictModels: true,
+      allowedModels: ['opencode/hy4-flash-free', 'anthropic/claude-opus-4-5'],
+      autoCheckModels: false
+    })
+
+    // Mutating returned array does not affect stored config
+    first.allowedModels.push('mutated')
+    expect(getCliModelSharingConfig('open-code').allowedModels).toEqual([
+      'opencode/hy4-flash-free',
+      'anthropic/claude-opus-4-5'
+    ])
+
+    // Partial patch preserves existing fields and other CLIs
+    const second = updateCliModelSharingConfig('open-code', { autoCheckModels: true })
+    expect(second).toEqual({
+      restrictModels: true,
+      allowedModels: ['opencode/hy4-flash-free', 'anthropic/claude-opus-4-5'],
+      autoCheckModels: true
+    })
+
+    updateCliModelSharingConfig('codex', { restrictModels: true, allowedModels: [] })
+
+    const saved = JSON.parse(readFileSync(join(userDataState.dir, 'aide-config.json'), 'utf8'))
+    expect(saved.cliModels).toEqual({
+      'open-code': {
+        restrictModels: true,
+        allowedModels: ['opencode/hy4-flash-free', 'anthropic/claude-opus-4-5'],
+        autoCheckModels: true
+      },
+      codex: {
+        restrictModels: true,
+        allowedModels: [],
+        autoCheckModels: false
+      }
+    })
+
+    // Reload from disk reproduces identical values
+    initAppConfig()
+    expect(getCliModelSharingConfig('open-code')).toEqual({
+      restrictModels: true,
+      allowedModels: ['opencode/hy4-flash-free', 'anthropic/claude-opus-4-5'],
+      autoCheckModels: true
+    })
+    expect(getCliModelSharingConfig('codex')).toEqual({
+      restrictModels: true,
+      allowedModels: [],
+      autoCheckModels: false
+    })
+
+    // updateAppConfig sanitizes cliModels as well
+    updateAppConfig({
+      cliModels: {
+        devin: { restrictModels: false, allowedModels: ['devin-1', 'devin-1'], autoCheckModels: true }
+      }
+    })
+    expect(getCliModelSharingConfig('devin')).toEqual({
+      restrictModels: false,
+      allowedModels: ['devin-1'],
+      autoCheckModels: true
+    })
   })
 })
